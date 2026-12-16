@@ -18,6 +18,9 @@ could not control them, and the pointer could not leave this device while one is
 sign-in task that the installer creates starts it this way. The window always runs with
 normal rights, so that files can be dropped on it.
 
+Files are always read and written with the user's normal rights. Otherwise any program could
+have the background process fetch files for it that only administrators may see.
+
 | File | What it does |
 | --- | --- |
 | `router.rs` | Decides where each input event goes. Pure logic, no system calls. |

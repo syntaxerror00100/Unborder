@@ -719,7 +719,7 @@ impl platform::Handler for Arc<Engine> {
 
     fn dragged_out(&self, files: Vec<PathBuf>) {
         if let Some(dragged) = self.dragged.0.lock().unwrap().as_mut() {
-            dragged.files = Some(files);
+            dragged.files.get_or_insert(files); // Only the first answer counts.
         }
         self.dragged.1.notify_all();
     }

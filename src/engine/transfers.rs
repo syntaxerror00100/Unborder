@@ -133,6 +133,7 @@ impl Engine {
         let Some(bulk) = self.bulk_of(to) else { return };
         self.spawn("clipboard-send", move |e| {
             let send = || -> Result<()> {
+                platform::use_normal_rights()?;
                 if let Some(files) = e.dragged_files(to, token) {
                     return e.send_plan(to, id, Plan::new(&files?)?, &bulk);
                 }
@@ -184,7 +185,10 @@ impl Engine {
         };
         self.spawn("file-send", move |e| {
             let id = random_u64();
-            let result = Plan::new(&paths).and_then(|plan| e.send_plan(to, id, plan, &bulk));
+            let result = platform::use_normal_rights();
+            let result = result
+                .and_then(|_| Plan::new(&paths))
+                .and_then(|plan| e.send_plan(to, id, plan, &bulk));
             if let Err(error) = result {
                 log!("sending files: {error:#}");
                 let _ = bulk.send(Bulk::Stop { id });
@@ -328,6 +332,7 @@ impl Engine {
         total: u64,
         active: &mut Active,
     ) -> Result<()> {
+        platform::use_normal_rights()?;
         ensure!(
             !active.contains_key(&id) && active.len() < 32,
             "unexpected transfer"

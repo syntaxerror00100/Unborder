@@ -5,7 +5,10 @@ mod shell;
 
 pub use shell::*;
 
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut, slice};
+use anyhow::{Result, ensure};
+use std::{
+    cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut, slice,
+};
 use windows_sys::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, LocalFree},
@@ -13,19 +16,49 @@ use windows_sys::{
             Cryptography::{
                 CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
             },
-            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+            GetTokenInformation, ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+            TOKEN_QUERY, TokenElevation,
         },
         System::{
             Com::CoTaskMemFree,
-            Threading::{GetCurrentProcess, OpenProcessToken},
+            Threading::{
+                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, SHGetKnownFolderPath},
+            WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
         },
     },
     core::GUID,
 };
+
+/// Makes this thread handle files with the user's normal rights, even if the program runs as
+/// administrator. Other programs and devices decide which files those are, and must not reach
+/// any through us that they could not reach themselves. It also makes the user's network
+/// drives visible, which administrator programs do not see.
+pub fn use_normal_rights() -> Result<()> {
+    thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
+    if DONE.get() || !is_elevated() {
+        return Ok(());
+    }
+    // The desktop always runs with the user's normal rights.
+    unsafe {
+        let mut id = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &mut id);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        let mut token = null_mut();
+        let done = OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) != 0
+            && ImpersonateLoggedOnUser(token) != 0;
+        let error = std::io::Error::last_os_error();
+        CloseHandle(token);
+        CloseHandle(process);
+        ensure!(done, "the user's normal rights are not available: {error}");
+    }
+    DONE.set(true);
+    Ok(())
+}
 
 /// Must run before anything asks about screens or the pointer, so that every coordinate is
 /// in real pixels.
