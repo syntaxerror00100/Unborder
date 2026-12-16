@@ -40,7 +40,7 @@ FinishedLabel=Open Unborder on your other computers too. They find each other by
 
 [Tasks]
 Name: desktopicon; Description: "Put an icon on the desktop"; Flags: unchecked
-Name: elevated; Description: "Let connected devices also control programs that run as administrator"; Flags: unchecked
+Name: administrator; Description: "Let connected devices also control programs that run as administrator"
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -91,7 +91,7 @@ begin
   Task := Service.NewTask(0);
   Task.RegistrationInfo.Description := 'Connects this computer to your other devices when you sign in.';
   Task.Principal.GroupId := 'S-1-5-32-545'; { every user of this computer }
-  if WizardIsTaskSelected('elevated') then
+  if WizardIsTaskSelected('administrator') then
     Task.Principal.RunLevel := 1
   else
     Task.Principal.RunLevel := 0;

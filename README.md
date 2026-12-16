@@ -49,8 +49,8 @@ very corners of the screen, so it does not leave by accident.
 ## Limits
 
 - The lock screen and permission prompts cannot be controlled from another computer.
-- Programs that run as administrator can only be controlled if you chose that option in the
-  installer. Run the installer again to change it.
+- Programs that run as administrator can only be controlled if that option is on in the
+  installer. It is on unless you turn it off. Run the installer again to change it.
 - Files can be copied, pasted and sent, but not dragged from one screen to another.
 - Passwords copied from a password manager stay on that computer, if it marks them as private.
   Most do.
