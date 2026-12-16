@@ -9,7 +9,7 @@
 AppId={{8B0D8B7E-5B0B-4C39-9B5C-2F6B3D0B7A41}
 AppName=Unborder
 AppVersion={#Version}
-AppPublisher=Unborder contributors
+AppPublisher=syntaxerror00100
 AppPublisherURL=https://github.com/syntaxerror00100/Unborder
 VersionInfoVersion={#Version}
 DefaultDirName={autopf}\Unborder
