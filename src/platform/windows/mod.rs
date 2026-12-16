@@ -1,0 +1,178 @@
+pub mod clipboard;
+pub mod input;
+mod shell;
+
+pub use shell::*;
+
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut, slice};
+use windows_sys::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, LocalFree},
+        Security::{
+            Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+            },
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        },
+        System::{
+            Com::CoTaskMemFree,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, SHGetKnownFolderPath},
+        },
+    },
+    core::GUID,
+};
+
+/// Must run before anything asks about screens or the pointer, so that every coordinate is
+/// in real pixels.
+pub fn init() {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+pub fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+pub fn data_dir() -> PathBuf {
+    known_folder(&FOLDERID_LocalAppData).join("Unborder")
+}
+
+pub fn received_dir() -> PathBuf {
+    known_folder(&FOLDERID_Downloads).join("Unborder")
+}
+
+fn known_folder(id: &GUID) -> PathBuf {
+    unsafe {
+        let mut path = null_mut();
+        let found = SHGetKnownFolderPath(id, 0, null_mut(), &mut path) == 0;
+        let folder = if found {
+            from_wide(path)
+        } else {
+            std::env::temp_dir()
+        };
+        CoTaskMemFree(path.cast());
+        folder
+    }
+}
+
+/// Encrypts data so that only this user on this computer can read it.
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    crypt(data, |input, output| unsafe {
+        CryptProtectData(
+            input,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            output,
+        )
+    })
+}
+
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    crypt(data, |input, output| unsafe {
+        CryptUnprotectData(
+            input,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            output,
+        )
+    })
+}
+
+fn crypt(
+    data: &[u8],
+    call: impl Fn(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> i32,
+) -> Option<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    if call(&input, &mut output) == 0 {
+        return None;
+    }
+    unsafe {
+        let bytes = slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Some(bytes)
+    }
+}
+
+/// Whether this process runs as administrator.
+fn is_elevated() -> bool {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let size = size_of::<TOKEN_ELEVATION>() as u32;
+        let mut written = 0;
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size,
+            &mut written,
+        );
+        CloseHandle(token);
+        elevation.TokenIsElevated != 0
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Copies text into a fixed-size, zero-terminated field.
+fn copy_wide(field: &mut [u16], text: &str) {
+    let mut len = 0;
+    for c in text.chars() {
+        let mut units = [0; 2];
+        let units = c.encode_utf16(&mut units);
+        if len + units.len() >= field.len() {
+            break;
+        }
+        field[len..len + units.len()].copy_from_slice(units);
+        len += units.len();
+    }
+    field[len] = 0;
+}
+
+unsafe fn from_wide(text: *const u16) -> PathBuf {
+    unsafe {
+        let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+        OsString::from_wide(slice::from_raw_parts(text, len)).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_data_round_trips() {
+        let sealed = protect(b"secret").unwrap();
+        assert_ne!(sealed, b"secret");
+        assert_eq!(unprotect(&sealed).unwrap(), b"secret");
+        assert_eq!(unprotect(b"junk"), None);
+    }
+
+    #[test]
+    fn text_is_cut_to_fit() {
+        let mut field = [9u16; 4];
+        copy_wide(&mut field, "ab😀");
+        assert_eq!(field[..3], [97, 98, 0], "a surrogate pair is never split");
+    }
+}

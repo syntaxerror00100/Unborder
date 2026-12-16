@@ -1,0 +1,226 @@
+//! The notification area icon, notifications, and other small things the desktop provides.
+
+use super::{copy_wide, is_elevated, wide};
+use crate::platform::Handler;
+use std::{
+    path::Path,
+    process::Command,
+    ptr::{null, null_mut},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
+        Shutdown::LockWorkStation,
+    },
+    UI::{
+        Shell::{
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD,
+            NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+            ShellExecuteW,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const MENU_OPEN: usize = 1;
+const MENU_FILES: usize = 2;
+const MENU_QUIT: usize = 3;
+/// Resource number of the program icon, see build.rs.
+const ICON: u16 = 1;
+
+static HANDLER: OnceLock<Arc<dyn Handler>> = OnceLock::new();
+static WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Shows the icon and handles system events until the user quits.
+pub fn run(handler: Arc<dyn Handler>) {
+    let _ = HANDLER.set(handler);
+    unsafe {
+        let class = wide("UnborderMain");
+        let module = GetModuleHandleW(null());
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: module,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        });
+        // Sent to all windows when the taskbar starts, which may be after we do.
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            Relaxed,
+        );
+        let name = class.as_ptr();
+        let window = CreateWindowExW(
+            0,
+            name,
+            name,
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        WINDOW.store(window, Relaxed);
+        ChangeWindowMessageFilterEx(
+            window,
+            TASKBAR_CREATED.load(Relaxed),
+            MSGFLT_ALLOW,
+            null_mut(),
+        );
+        WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        notify_icon(NIM_ADD, |_| {});
+
+        let mut msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+        notify_icon(NIM_DELETE, |_| {});
+    }
+}
+
+/// Ends `run`. Can be called from any thread.
+pub fn quit() {
+    unsafe { PostMessageW(WINDOW.load(Relaxed), WM_CLOSE, 0, 0) };
+}
+
+/// Shows a notification. Clicking it opens the folder with received files.
+pub fn notify(title: &str, text: &str) {
+    notify_icon(NIM_MODIFY, |data| {
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+        copy_wide(&mut data.szInfoTitle, title);
+        copy_wide(&mut data.szInfo, text);
+    });
+}
+
+fn notify_icon(action: u32, change: impl Fn(&mut NOTIFYICONDATAW)) {
+    unsafe {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: WINDOW.load(Relaxed),
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: LoadIconW(GetModuleHandleW(null()), ICON as usize as *const u16),
+            ..std::mem::zeroed()
+        };
+        copy_wide(&mut data.szTip, "Unborder");
+        change(&mut data);
+        Shell_NotifyIconW(action, &data);
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let Some(handler) = HANDLER.get() else {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    };
+    match msg {
+        WM_TRAY => match l as u32 {
+            WM_LBUTTONUP => handler.open_window(),
+            WM_RBUTTONUP => show_menu(hwnd),
+            NIN_BALLOONUSERCLICK => handler.show_received(),
+            _ => {}
+        },
+        WM_COMMAND => match w & 0xFFFF {
+            MENU_OPEN => handler.open_window(),
+            MENU_FILES => handler.show_received(),
+            MENU_QUIT => unsafe { PostQuitMessage(0) },
+            _ => {}
+        },
+        WM_DISPLAYCHANGE | WM_DPICHANGED => handler.screens_changed(),
+        WM_WTSSESSION_CHANGE => match w as u32 {
+            WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => handler.locked(),
+            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => super::input::rehook(),
+            _ => {}
+        },
+        WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => super::input::rehook(),
+        WM_CLOSE => unsafe { PostQuitMessage(0) },
+        _ if msg == TASKBAR_CREATED.load(Relaxed) => notify_icon(NIM_ADD, |_| {}),
+        _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+    0
+}
+
+fn show_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        let add = |id, text: &str| AppendMenuW(menu, MF_STRING, id, wide(text).as_ptr());
+        add(MENU_OPEN, "Open Unborder");
+        add(MENU_FILES, "Show received files");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(MENU_QUIT, "Quit");
+        SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        // Without this the menu stays open when clicking elsewhere.
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, null());
+        DestroyMenu(menu);
+    }
+}
+
+/// The program's own icon.
+pub fn window_icon() -> Option<winit::window::Icon> {
+    use winit::platform::windows::IconExtWindows;
+    winit::window::Icon::from_resource(ICON, None).ok()
+}
+
+/// Starts this program again to show its window.
+pub fn launch_window() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // The window must not run as administrator, or files could not be dropped onto it.
+    // Starting it through the desktop gives it the user's normal rights.
+    let mut command = if is_elevated() {
+        Command::new("explorer.exe")
+    } else {
+        Command::new(&exe)
+    };
+    if is_elevated() {
+        command.arg(&exe);
+    }
+    if let Err(e) = command.spawn() {
+        crate::log!("opening the window failed: {e}");
+    }
+}
+
+/// Lets another process of ours come to the front. Only the foreground process may do this.
+pub fn allow_focus_handover() {
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
+pub fn lock_screen() {
+    unsafe { LockWorkStation() };
+}
+
+pub fn open_folder(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    let path = wide(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("explore").as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
+pub fn show_error(text: &str) {
+    let (text, title) = (wide(text), wide("Unborder"));
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+}

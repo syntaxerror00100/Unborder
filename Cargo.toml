@@ -1,0 +1,56 @@
+[package]
+name = "unborder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "One mouse, one keyboard and one clipboard across all your computers."
+license = "MIT"
+repository = "https://github.com/syntaxerror00100/Unborder"
+
+[dependencies]
+anyhow = "1"
+blake2 = "0.11"
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = ["accesskit", "clipboard"] }
+getrandom = "0.4"
+if-addrs = "0.16"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rfd = { version = "0.18", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+socket2 = "0.6"
+softbuffer = { version = "0.4", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

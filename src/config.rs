@@ -1,0 +1,176 @@
+//! Settings, paired devices and this device's identity, kept in one file.
+
+use crate::{
+    discovery,
+    id::{DeviceId, clean_name, decode_hex, encode_hex},
+    layout::Layout,
+    platform,
+    secure::Identity,
+};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub switch_at_edges: bool,
+    pub share_clipboard: bool,
+    /// Announce this device, and let others ask to pair.
+    pub discoverable: bool,
+    pub start_at_sign_in: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            switch_at_edges: true,
+            share_clipboard: true,
+            discoverable: true,
+            start_at_sign_in: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Paired {
+    pub name: String,
+    /// Where it was last seen, for networks that block discovery.
+    pub address: Option<SocketAddr>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub name: String,
+    /// Identity key, encrypted for the signed-in user.
+    key: String,
+    /// Local address to accept connections on. 0.0.0.0 means every network.
+    pub listen_on: Ipv4Addr,
+    pub port: u16,
+    /// Folder for received files. Downloads/Unborder if not set.
+    pub save_to: Option<PathBuf>,
+    pub settings: Settings,
+    pub paired: BTreeMap<DeviceId, Paired>,
+    pub layout: Layout,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: clean_name(&platform::computer_name()),
+            key: String::new(),
+            listen_on: Ipv4Addr::UNSPECIFIED,
+            port: discovery::PORT,
+            save_to: None,
+            settings: Settings::default(),
+            paired: BTreeMap::new(),
+            layout: Layout::default(),
+            path: PathBuf::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(dir: &Path) -> Result<(Self, Identity)> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("config.json");
+        let mut config = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                // Keep the unreadable file so nothing is lost silently.
+                crate::log!("config is damaged, starting fresh: {e}");
+                let _ = fs::rename(&path, dir.join("config.damaged.json"));
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+        config.path = path;
+
+        let identity = decode_hex(&config.key)
+            .and_then(|sealed| platform::unprotect(&sealed))
+            .and_then(|bytes| Identity::from_bytes(&bytes));
+        let identity = match identity {
+            Some(identity) => identity,
+            None => {
+                // First start, or the file was copied from another computer. Other devices
+                // know us by the old key, so those pairings cannot be kept.
+                let identity = Identity::generate();
+                let sealed =
+                    platform::protect(&identity.to_bytes()).context("protecting the key")?;
+                config.key = encode_hex(&sealed);
+                config.paired.clear();
+                config.layout = Layout::default();
+                identity
+            }
+        };
+        config.layout.cells.entry(identity.id).or_insert((0, 0));
+        config.save();
+        Ok((config, identity))
+    }
+
+    pub fn save(&self) {
+        let write = || -> Result<()> {
+            // Replace the file in one step so a crash cannot leave half of it behind.
+            let temp = self.path.with_extension("tmp");
+            fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
+            Ok(fs::rename(&temp, &self.path)?)
+        };
+        if let Err(e) = write() {
+            crate::log!("saving the config failed: {e:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("unborder-test-{:x}", crate::id::random_u64()))
+    }
+
+    #[test]
+    fn identity_and_pairings_survive_a_restart() {
+        let dir = temp_dir();
+        let (mut config, identity) = Config::load(&dir).unwrap();
+        let other = DeviceId([9; 32]);
+        config.paired.insert(
+            other,
+            Paired {
+                name: "Laptop".into(),
+                address: None,
+            },
+        );
+        config.settings.share_clipboard = false;
+        config.save();
+
+        let (again, same) = Config::load(&dir).unwrap();
+        assert_eq!(same.id, identity.id);
+        assert_eq!(again.paired[&other].name, "Laptop");
+        assert!(!again.settings.share_clipboard);
+
+        let text = fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(
+            !text.contains(&encode_hex(&identity.to_bytes()[..32])),
+            "key is not in clear text"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), b"{ not json").unwrap();
+        Config::load(&dir).unwrap();
+        assert!(dir.join("config.damaged.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

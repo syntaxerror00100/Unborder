@@ -1,0 +1,17 @@
+//! One mouse, one keyboard and one clipboard across all your computers.
+
+pub mod config;
+pub mod discovery;
+pub mod engine;
+pub mod geometry;
+pub mod id;
+pub mod ipc;
+pub mod layout;
+pub mod log;
+pub mod outbox;
+pub mod platform;
+pub mod proto;
+pub mod router;
+pub mod secure;
+pub mod transfer;
+pub mod ui;

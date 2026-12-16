@@ -1,0 +1,343 @@
+//! The arrangement of screens. Connected screens are windows onto one continuous landscape,
+//! so the picture itself shows which devices are joined up and which are not.
+
+use super::theme::{self, Palette};
+use crate::{
+    id::DeviceId,
+    ipc::{Command, DeviceView, View},
+    layout::Cell,
+};
+use egui::{
+    self, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, emath, epaint::Mesh, pos2, vec2,
+};
+
+/// Space between neighbouring screens.
+const GAP: f32 = 3.0;
+
+struct Tile<'a> {
+    id: DeviceId,
+    name: &'a str,
+    cell: Cell,
+    /// Nothing for this computer.
+    device: Option<&'a DeviceView>,
+}
+
+impl Tile<'_> {
+    fn is_on(&self) -> bool {
+        self.device.is_none_or(|d| d.online)
+    }
+}
+
+/// Shows the arrangement and returns what the user asked for.
+pub fn show(ui: &mut Ui, view: &View) -> Vec<Command> {
+    let mut commands = vec![];
+    let (canvas, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let Some(me) = view.id else { return commands };
+
+    let here = Tile {
+        id: me,
+        name: &view.name,
+        cell: view.cell,
+        device: None,
+    };
+    let others = view.devices.iter().map(|d| Tile {
+        id: d.id,
+        name: &d.name,
+        cell: d.cell,
+        device: Some(d),
+    });
+    let tiles: Vec<Tile> = std::iter::once(here).chain(others).collect();
+    let grid = Grid::fit(canvas, tiles.iter().map(|t| t.cell));
+    let p = theme::palette(ui.ctx());
+    let painter = ui.painter_at(canvas);
+
+    // Work out where everything is first, so that the dragged screen is drawn on top.
+    let mut placed = vec![];
+    let mut dragged = None;
+    for tile in &tiles {
+        let id = ui.scope_id().with(tile.id.0);
+        let home = grid.rect(tile.cell);
+        let time = if ui.ctx().is_being_dragged(id) {
+            0.0
+        } else {
+            0.18
+        };
+        let x = ui
+            .ctx()
+            .animate_value_with_time(id.with("x"), home.left(), time);
+        let y = ui
+            .ctx()
+            .animate_value_with_time(id.with("y"), home.top(), time);
+        let mut rect = Rect::from_min_size(pos2(x, y), home.size());
+
+        let sense = if tiles.len() > 1 {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, id, sense);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tile.name));
+        // The distance is no longer known once the button is released, so remember it.
+        let moved = response.total_drag_delta();
+        if let Some(offset) = moved {
+            ui.data_mut(|d| d.insert_temp(id, offset));
+        }
+        let dropped = response
+            .drag_stopped()
+            .then(|| ui.data(|d| d.get_temp(id)))
+            .flatten();
+        if let Some(offset) = moved.or(dropped) {
+            rect = rect.translate(offset);
+            let target = grid.cell_at(rect.center());
+            if dropped.is_some() {
+                // Continue from where it was let go instead of jumping back first.
+                ui.ctx()
+                    .animate_value_with_time(id.with("x"), rect.left(), 0.0);
+                ui.ctx()
+                    .animate_value_with_time(id.with("y"), rect.top(), 0.0);
+                if target != tile.cell {
+                    commands.push(Command::Move(tile.id, target));
+                }
+            } else {
+                dragged = Some((placed.len(), target));
+            }
+        }
+        placed.push((tile, rect, response));
+    }
+
+    if let Some((_, target)) = dragged {
+        let slot = grid.rect(target).shrink(1.0);
+        painter.rect_stroke(slot, 0.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
+    }
+    let on = placed
+        .iter()
+        .filter(|(t, ..)| t.is_on())
+        .map(|(_, rect, _)| *rect);
+    let scene = on.fold(Rect::NOTHING, Rect::union);
+    let order = (0..placed.len()).filter(|i| Some(*i) != dragged.map(|d| d.0));
+    for i in order.chain(dragged.map(|d| d.0)) {
+        let (tile, rect, response) = &placed[i];
+        draw(
+            &painter,
+            p,
+            tile,
+            *rect,
+            scene,
+            response.hovered() || response.has_focus(),
+        );
+        let pointer_is_here = view.focus.unwrap_or(me) == tile.id;
+        if pointer_is_here && tiles.len() > 1 {
+            draw_pointer(&painter, rect.right_top() + vec2(-28.0, 14.0));
+        }
+    }
+
+    if tiles.len() == 1 {
+        let text = "Your other computers appear here once they are connected.";
+        let at = placed[0].1.center_bottom() + vec2(0.0, 18.0);
+        painter.text(
+            at,
+            Align2::CENTER_TOP,
+            text,
+            FontId::proportional(14.0),
+            p.muted,
+        );
+    }
+
+    for (tile, _, response) in placed {
+        let response = response.on_hover_cursor(CursorIcon::Grab);
+        if let Some(device) = tile.device {
+            menu(&response, device, &mut commands);
+        }
+    }
+    commands
+}
+
+fn menu(response: &egui::Response, device: &DeviceView, commands: &mut Vec<Command>) {
+    let clicked = response.clicked() || response.secondary_clicked();
+    let open = clicked.then_some(egui::SetOpenCommand::Bool(true));
+    egui::Popup::menu(response)
+        .open_memory(open)
+        .at_pointer_fixed()
+        .show(|ui| {
+            ui.set_min_width(150.0);
+            if let Some(latency) = device.latency.filter(|_| device.online) {
+                let text = format!("Connected, {:.1} ms away", latency as f32 / 1000.0);
+                ui.label(theme::muted(ui, text));
+                if ui.button("Send files…").clicked() {
+                    commands.push(Command::SendFiles(device.id, vec![]));
+                    ui.close();
+                }
+            } else {
+                ui.label(theme::muted(
+                    ui,
+                    "Not connected. It reconnects when it is on.",
+                ));
+            }
+            if ui.button("Remove").clicked() {
+                commands.push(Command::Unpair(device.id));
+                ui.close();
+            }
+        });
+}
+
+fn draw(painter: &Painter, p: &Palette, tile: &Tile, rect: Rect, scene: Rect, lit: bool) {
+    let (name_color, detail_color);
+    if tile.is_on() {
+        landscape(&painter.with_clip_rect(rect), p, rect, scene);
+        shade_for_text(painter, p.hills[3], rect);
+        (name_color, detail_color) = (Color32::WHITE, Color32::from_white_alpha(205));
+        if lit {
+            let stroke = Stroke::new(2.0, Color32::from_white_alpha(170));
+            painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+        }
+    } else {
+        painter.rect_filled(rect, 0.0, p.ground);
+        let stroke = Stroke::new(1.5, if lit { p.muted } else { p.line });
+        painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+        (name_color, detail_color) = (p.muted, p.muted);
+    }
+    let detail = match tile.device {
+        None => "This computer",
+        Some(device) if device.online => "Connected",
+        Some(_) => "Off or out of reach",
+    };
+    let mut at = rect.left_bottom() + vec2(12.0, -10.0);
+    let font = FontId::proportional(12.0);
+    at.y = painter
+        .text(at, Align2::LEFT_BOTTOM, detail, font, detail_color)
+        .top()
+        - 1.0;
+    let font = theme::semibold(14.0);
+    let mut name = egui::text::LayoutJob::simple_singleline(tile.name.into(), font, name_color);
+    name.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0);
+    let name = painter.layout_job(name);
+    painter.galley(at - vec2(0.0, name.size().y), name, name_color);
+}
+
+/// Darkens the lower part of a screen, because a screen high up shows only bright sky.
+fn shade_for_text(painter: &Painter, color: Color32, rect: Rect) {
+    let mut shade = Mesh::default();
+    let top = rect.bottom() - 78.0f32.min(rect.height());
+    for (y, color) in [
+        (top, Color32::TRANSPARENT),
+        (rect.bottom() - 38.0, color.gamma_multiply(0.72)),
+        (rect.bottom(), color.gamma_multiply(0.9)),
+    ] {
+        shade.colored_vertex(pos2(rect.left(), y), color);
+        shade.colored_vertex(pos2(rect.right(), y), color);
+    }
+    for n in [0, 2] {
+        shade.add_triangle(n, n + 1, n + 2);
+        shade.add_triangle(n + 1, n + 2, n + 3);
+    }
+    painter.add(shade);
+}
+
+/// Draws the part of the landscape that is visible through `view`. `scene` is the area
+/// around all connected screens, so the same hill continues from one to the next.
+pub fn landscape(painter: &Painter, p: &Palette, view: Rect, scene: Rect) {
+    let mut sky = Mesh::default();
+    for (corner, color) in [
+        (view.left_top(), p.sky[0]),
+        (view.right_top(), p.sky[0]),
+        (view.right_bottom(), p.sky[1]),
+        (view.left_bottom(), p.sky[1]),
+    ] {
+        // The horizon glows a little above the nearest hills.
+        let t = emath::remap(
+            corner.y,
+            scene.top()..=scene.top() + scene.height() * 0.7,
+            0.0..=1.0,
+        );
+        let shade = p.sky[0].lerp_to_gamma(p.sky[1], t.clamp(0.0, 1.0));
+        sky.colored_vertex(corner, if scene.is_positive() { shade } else { color });
+    }
+    sky.add_triangle(0, 1, 2);
+    sky.add_triangle(0, 2, 3);
+    painter.add(sky);
+
+    for (i, color) in p.hills.iter().enumerate() {
+        let i = i as f32;
+        let base = scene.top() + scene.height() * (0.46 + 0.13 * i);
+        let height = scene.height().min(160.0) * (0.15 - 0.015 * i);
+        let ridge = |x: f32| {
+            let x = (x - scene.center().x) / (62.0 + 16.0 * i) + i * 2.3;
+            base - height * (0.6 * x.sin() + 0.3 * (2.3 * x + i).sin() + 0.1 * (5.9 * x).sin())
+        };
+        let mut hill = Mesh::default();
+        let steps = (view.width() / 3.0).ceil().max(1.0) as u32;
+        for step in 0..=steps {
+            let x = emath::lerp(view.x_range(), step as f32 / steps as f32);
+            hill.colored_vertex(pos2(x, ridge(x)), *color);
+            hill.colored_vertex(pos2(x, view.bottom().max(ridge(x))), *color);
+            if step > 0 {
+                let n = step * 2;
+                hill.add_triangle(n - 2, n - 1, n);
+                hill.add_triangle(n - 1, n, n + 1);
+            }
+        }
+        painter.add(hill);
+    }
+}
+
+fn draw_pointer(painter: &Painter, tip: Pos2) {
+    let points = [
+        (0.0, 0.0),
+        (0.0, 15.5),
+        (3.6, 12.2),
+        (6.2, 17.6),
+        (8.6, 16.5),
+        (6.1, 11.2),
+        (10.9, 11.0),
+    ];
+    let outline: Vec<Pos2> = points.iter().map(|(x, y)| tip + vec2(*x, *y)).collect();
+    // Two convex parts; the outline on top hides the seam.
+    for part in [vec![0, 1, 2, 5, 6], vec![2, 3, 4, 5]] {
+        let part = part.into_iter().map(|i| outline[i]).collect();
+        painter.add(Shape::convex_polygon(part, Color32::WHITE, Stroke::NONE));
+    }
+    let ink = Color32::from_rgb(0x12, 0x27, 0x33);
+    painter.add(Shape::closed_line(outline, Stroke::new(1.2, ink)));
+}
+
+/// Maps cells to positions, with the whole arrangement centred and as large as fits.
+struct Grid {
+    origin: Pos2,
+    step: Vec2,
+}
+
+impl Grid {
+    fn fit(canvas: Rect, cells: impl Iterator<Item = Cell> + Clone) -> Self {
+        let range = |values: &mut dyn Iterator<Item = i32>| {
+            values.fold((i32::MAX, i32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
+        };
+        let (left, right) = range(&mut cells.clone().map(|c| c.0));
+        let (top, bottom) = range(&mut cells.map(|c| c.1));
+        let (columns, rows) = ((right - left + 1) as f32, (bottom - top + 1) as f32);
+        // Leave room around the edge to drag a screen to a new side.
+        let width = ((canvas.width() - 120.0) / columns)
+            .min((canvas.height() - 70.0) / rows / 0.6)
+            .clamp(60.0, 230.0);
+        let step = vec2(width, width * 0.6);
+        let size = vec2(columns * step.x, rows * step.y);
+        let corner = canvas.center() - size / 2.0;
+        Self {
+            origin: corner - vec2(left as f32 * step.x, top as f32 * step.y),
+            step,
+        }
+    }
+
+    fn rect(&self, cell: Cell) -> Rect {
+        let min = self.origin + vec2(cell.0 as f32 * self.step.x, cell.1 as f32 * self.step.y);
+        Rect::from_min_size(min, self.step - Vec2::splat(GAP))
+    }
+
+    fn cell_at(&self, p: Pos2) -> Cell {
+        let offset = p - self.origin;
+        (
+            (offset.x / self.step.x).floor() as i32,
+            (offset.y / self.step.y).floor() as i32,
+        )
+    }
+}

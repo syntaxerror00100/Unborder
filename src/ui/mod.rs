@@ -1,0 +1,515 @@
+//! The window. It only shows the engine's `View` and sends back `Command`s.
+
+mod desk;
+mod raster;
+mod theme;
+mod window;
+
+use crate::{
+    id::DeviceId,
+    ipc::{self, Command, PairingView, ToWindow, TransferView, View},
+};
+use anyhow::Result;
+use egui::{
+    self, Align, CentralPanel, Context, Frame, Key, Layout, Margin, Panel, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, ViewportBuilder, ViewportCommand, vec2,
+};
+use std::{
+    io::BufReader,
+    net::TcpStream,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+/// Height of a nearby device and of a transfer, and how many devices show without scrolling.
+const ROW: f32 = 42.0;
+const TRANSFER: f32 = 46.0;
+const MAX_ROWS: usize = 3;
+
+/// Shows the window until it is closed.
+pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()> {
+    let view = loop {
+        match ipc::read_line(&mut updates)? {
+            ToWindow::View(view) => break *view,
+            ToWindow::Focus => {}
+            ToWindow::Close => return Ok(()), // Another window just came to the front.
+        }
+    };
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut window = Window {
+        name: view.name.clone(),
+        view: Arc::new(Mutex::new(view)),
+        commands: Arc::new(Mutex::new(commands)),
+        settings_open: false,
+        address: None,
+        dropped: None,
+    };
+
+    let (shared, context) = (window.view.clone(), ctx.clone());
+    thread::spawn(move || {
+        while let Ok(message) = ipc::read_line(&mut updates) {
+            match message {
+                ToWindow::View(view) => *shared.lock().unwrap() = *view,
+                ToWindow::Focus => {
+                    context.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    context.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                ToWindow::Close => break,
+            }
+            context.request_repaint();
+        }
+        // The background process has ended, and there is nothing to show without it.
+        context.send_viewport_cmd(ViewportCommand::Close);
+    });
+
+    let builder = ViewportBuilder::default()
+        .with_title("Unborder")
+        .with_inner_size([820.0, 600.0])
+        .with_min_inner_size([560.0, 460.0]);
+    window::run(ctx, builder, |ui| window.show(ui))
+}
+
+struct Window {
+    view: Arc<Mutex<View>>,
+    commands: Arc<Mutex<TcpStream>>,
+    settings_open: bool,
+    /// Text in the field for connecting by address, while it is shown.
+    address: Option<String>,
+    /// This device's name while it is being edited.
+    name: String,
+    /// Files waiting for the user to choose where they go.
+    dropped: Option<Vec<PathBuf>>,
+}
+
+impl Window {
+    fn show(&mut self, ui: &mut Ui) {
+        let view = self.view.lock().unwrap().clone();
+        let ctx = ui.ctx().clone();
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, theme::palette(&ctx).ground);
+
+        self.header(ui, &view);
+        if self.settings_open {
+            self.settings(ui, &view);
+        } else {
+            self.footer(ui, &view);
+            CentralPanel::no_frame().show(ui, |ui| {
+                for command in desk::show(ui, &view) {
+                    match command {
+                        Command::SendFiles(id, files) if files.is_empty() => self.choose_files(id),
+                        command => self.send(command),
+                    }
+                }
+            });
+        }
+        self.files(&ctx, &view);
+        if let Some(pairing) = &view.pairing {
+            self.pairing(&ctx, pairing);
+        }
+    }
+
+    fn send(&self, command: Command) {
+        // If this fails the background process is gone, and the window closes by itself.
+        let _ = ipc::write_line(&mut self.commands.lock().unwrap(), &command);
+    }
+
+    fn header(&mut self, ui: &mut Ui, view: &View) {
+        let p = theme::palette(ui.ctx());
+        Panel::top("header")
+            .frame(margin(20, 14))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let title = if self.settings_open {
+                        "Settings"
+                    } else {
+                        "Unborder"
+                    };
+                    ui.label(RichText::new(title).heading());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.settings_open {
+                            "Done"
+                        } else {
+                            "Settings"
+                        };
+                        let escape = self.settings_open && ui.input(|i| i.key_pressed(Key::Escape));
+                        if theme::quiet_button(ui, label).clicked() || escape {
+                            self.settings_open = !self.settings_open;
+                            self.name = view.name.clone();
+                        }
+                    });
+                });
+                if let Some(notice) = &view.notice {
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(p.surface)
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(14, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::quiet_button(ui, "Dismiss").clicked() {
+                                        self.send(Command::DismissNotice);
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(notice).wrap());
+                                    });
+                                });
+                            });
+                        });
+                }
+            });
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Nearby devices and transfers
+
+    fn footer(&mut self, ui: &mut Ui, view: &View) {
+        let p = theme::palette(ui.ctx());
+        let frame = margin(20, 14).fill(p.surface);
+        let shown = view.nearby.len().clamp(1, MAX_ROWS) as f32 * ROW;
+        let height = 28.0 + 42.0 + shown + view.transfers.len() as f32 * TRANSFER;
+        let panel = Panel::bottom("footer")
+            .frame(frame)
+            .resizable(false)
+            .exact_size(height);
+        panel.show_separator_line(false).show(ui, |ui| {
+            ui.set_min_height(ui.available_height());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for transfer in &view.transfers {
+                self.transfer(ui, view, transfer);
+            }
+            row(ui, 34.0, |ui| {
+                ui.label(RichText::new("Nearby").font(theme::semibold(15.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.by_address(ui));
+            });
+            ui.add_space(8.0);
+            if view.nearby.is_empty() {
+                let text = if view.settings.discoverable {
+                    "Open Unborder on another computer on this network. It shows up here by itself."
+                } else {
+                    "This computer is hidden, so others cannot find it. You can change that in Settings."
+                };
+                ui.label(theme::muted(ui, text));
+            }
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for device in &view.nearby {
+                    row(ui, ROW, |ui| {
+                        let (icon, _) = ui.allocate_exact_size(vec2(28.0, 18.0), Sense::hover());
+                        let stroke = Stroke::new(1.5, p.muted);
+                        ui.painter().rect_stroke(icon, 0.0, stroke, StrokeKind::Inside);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&device.name).font(theme::semibold(14.0)));
+                        ui.label(theme::muted(ui, &device.address));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::primary_button(ui, "Connect").clicked() {
+                                self.send(Command::Pair(device.id));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    fn by_address(&mut self, ui: &mut Ui) {
+        let Some(address) = &mut self.address else {
+            if theme::quiet_button(ui, "Connect by IP address").clicked() {
+                self.address = Some(String::new());
+            }
+            return;
+        };
+        let cancel = theme::quiet_button(ui, "Cancel").clicked();
+        let connect = theme::button(ui, "Connect").clicked();
+        let field = TextEdit::singleline(address)
+            .hint_text("192.168.1.20")
+            .desired_width(140.0);
+        let field = ui.add(field.margin(vec2(10.0, 7.0)));
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if ui.ctx().memory(|m| m.focused()).is_none() && address.is_empty() {
+            field.request_focus();
+        }
+        if cancel {
+            self.address = None;
+        } else if (connect || entered) && !address.trim().is_empty() {
+            let address = std::mem::take(&mut self.address).unwrap_or_default();
+            self.send(Command::PairAddress(address));
+        }
+    }
+
+    fn transfer(&self, ui: &mut Ui, view: &View, transfer: &TransferView) {
+        let p = theme::palette(ui.ctx());
+        let name = view.devices.iter().find(|d| d.id == transfer.device);
+        let name = name.map_or("another device", |d| d.name.as_str());
+        let action = if transfer.incoming {
+            "Receiving"
+        } else {
+            "Sending"
+        };
+        let way = if transfer.incoming { "from" } else { "to" };
+        let part = (transfer.done as f32 / transfer.total.max(1) as f32).min(1.0);
+        row(ui, TRANSFER - 16.0, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::quiet_button(ui, "Stop").clicked() {
+                    self.send(Command::StopTransfer(transfer.id));
+                }
+                ui.label(theme::muted(ui, format!("{:.0}%", part * 100.0)));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = format!("{action} {} {way} {name}", transfer.label);
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+        });
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+        ui.painter().rect_filled(bar, 2.0, p.line);
+        let done = Rect::from_min_size(bar.min, vec2(bar.width() * part, bar.height()));
+        ui.painter().rect_filled(done, 2.0, p.accent);
+        ui.add_space(12.0);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Pairing
+
+    fn pairing(&self, ctx: &Context, pairing: &PairingView) {
+        let name = &pairing.name;
+        let Some(code) = &pairing.code else {
+            // An incoming request is only worth showing once there is something to compare.
+            if !pairing.incoming {
+                dialog(ctx, |ui| {
+                    ui.label(RichText::new(format!("Connecting to {name}")).heading());
+                    ui.add_space(6.0);
+                    ui.add(egui::Spinner::new());
+                    ui.add_space(10.0);
+                    if theme::button(ui, "Cancel").clicked() {
+                        self.send(Command::CancelPairing);
+                    }
+                });
+            }
+            return;
+        };
+        dialog(ctx, |ui| {
+            let title = if pairing.incoming {
+                format!("{name} wants to connect")
+            } else {
+                format!("Connect to {name}")
+            };
+            ui.label(RichText::new(title).heading());
+            ui.label("Check that both screens show the same number.");
+            ui.add_space(8.0);
+            show_code(ui, code);
+            ui.add_space(8.0);
+            row(ui, 32.0, |ui| {
+                if pairing.confirmed {
+                    ui.add(egui::Spinner::new());
+                    ui.label(format!("Now confirm on {name}."));
+                } else if theme::primary_button(ui, "Numbers match").clicked() {
+                    self.send(Command::ConfirmPairing);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, "Cancel").clicked() {
+                        self.send(Command::CancelPairing);
+                    }
+                });
+            });
+        });
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Files
+
+    fn choose_files(&self, id: DeviceId) {
+        let commands = self.commands.clone();
+        thread::spawn(move || {
+            if let Some(files) = rfd::FileDialog::new().set_title("Send files").pick_files() {
+                let command = Command::SendFiles(id, files);
+                let _ = ipc::write_line(&mut commands.lock().unwrap(), &command);
+            }
+        });
+    }
+
+    /// Files can be dropped anywhere on the window.
+    fn files(&mut self, ctx: &Context, view: &View) {
+        let online: Vec<_> = view.devices.iter().filter(|d| d.online).collect();
+        let (hovering, dropped) = ctx.input(|i| {
+            let dropped: Vec<_> = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_owned())
+                .collect();
+            (!i.raw.hovered_files.is_empty(), dropped)
+        });
+        if hovering {
+            dialog(ctx, |ui| {
+                let text = match online[..] {
+                    [] => "Connect a device first".into(),
+                    [device] => format!("Drop to send to {}", device.name),
+                    _ => "Drop to send".into(),
+                };
+                ui.label(RichText::new(text).heading());
+            });
+        }
+        if !dropped.is_empty() {
+            match online[..] {
+                [] => {}
+                [device] => self.send(Command::SendFiles(device.id, dropped)),
+                _ => self.dropped = Some(dropped),
+            }
+        }
+        if let Some(files) = self.dropped.take() {
+            let mut keep = true;
+            dialog(ctx, |ui| {
+                ui.label(RichText::new("Send to").heading());
+                ui.add_space(4.0);
+                for device in &online {
+                    if theme::button(ui, &device.name).clicked() {
+                        self.send(Command::SendFiles(device.id, files.clone()));
+                        keep = false;
+                    }
+                }
+                ui.add_space(4.0);
+                if theme::quiet_button(ui, "Cancel").clicked() {
+                    keep = false;
+                }
+            });
+            self.dropped = keep.then_some(files);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Settings
+
+    fn settings(&mut self, ui: &mut Ui, view: &View) {
+        CentralPanel::no_frame()
+            .frame(margin(20, 4))
+            .show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.set_max_width(540.0);
+                    ui.label("Name shown to other devices");
+                    let field = TextEdit::singleline(&mut self.name)
+                        .desired_width(260.0)
+                        .char_limit(40);
+                    let field = ui.add(field.margin(vec2(10.0, 7.0)));
+                    if field.lost_focus() && self.name != view.name {
+                        self.send(Command::Rename(self.name.clone()));
+                    }
+                    ui.add_space(12.0);
+
+                    let mut s = view.settings.clone();
+                    theme::toggle(
+                        ui,
+                        &mut s.switch_at_edges,
+                        "Switch screens at the edge",
+                        "Push the pointer past the edge to move to the next device.",
+                    );
+                    theme::toggle(
+                        ui,
+                        &mut s.share_clipboard,
+                        "Share the clipboard",
+                        "Copy on one device and paste on another, including images and files.",
+                    );
+                    theme::toggle(
+                        ui,
+                        &mut s.discoverable,
+                        "Visible to nearby devices",
+                        "Turn this off to hide this computer and refuse new devices.",
+                    );
+                    theme::toggle(
+                        ui,
+                        &mut s.start_at_sign_in,
+                        "Start when you sign in",
+                        "Your devices reconnect by themselves.",
+                    );
+                    if s != view.settings {
+                        // Show the change right away; the engine confirms it a moment later.
+                        self.view.lock().unwrap().settings = s.clone();
+                        self.send(Command::Change(s));
+                    }
+
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Keyboard shortcuts").font(theme::semibold(15.0)));
+                    egui::Grid::new("shortcuts")
+                        .spacing([24.0, 8.0])
+                        .show(ui, |ui| {
+                            for (keys, action) in [
+                                (
+                                    "Ctrl + Alt + Shift + Arrow",
+                                    "Move to the device on that side",
+                                ),
+                                ("Ctrl + Alt + Shift + Home", "Bring the pointer back here"),
+                                ("Ctrl + Alt + Shift + L", "Lock all devices"),
+                            ] {
+                                ui.label(RichText::new(keys).font(theme::semibold(13.5)));
+                                ui.label(action);
+                                ui.end_row();
+                            }
+                        });
+
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if theme::button(ui, "Show received files").clicked() {
+                            self.send(Command::ShowReceived);
+                        }
+                        ui.label(theme::muted(
+                            ui,
+                            concat!("Version ", env!("CARGO_PKG_VERSION")),
+                        ));
+                    });
+                    ui.add_space(16.0);
+                });
+            });
+    }
+}
+
+fn row(ui: &mut Ui, height: f32, content: impl FnOnce(&mut Ui)) {
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(size);
+        content(ui);
+    });
+}
+
+fn margin(x: i8, y: i8) -> Frame {
+    Frame::new().inner_margin(Margin::symmetric(x, y))
+}
+
+fn dialog(ctx: &Context, content: impl FnOnce(&mut Ui)) {
+    let p = theme::palette(ctx);
+    let frame = Frame::new()
+        .fill(p.surface)
+        .corner_radius(10)
+        .stroke(Stroke::new(1.0, p.line))
+        .inner_margin(Margin::same(24));
+    let backdrop = p.ground.gamma_multiply(0.8);
+    egui::Modal::new(egui::Id::unique("dialog"))
+        .frame(frame)
+        .backdrop_color(backdrop)
+        .show(ctx, |ui| {
+            ui.set_width(340.0);
+            content(ui);
+        });
+}
+
+/// The code sits on the same landscape as the screens: these two are about to be joined.
+fn show_code(ui: &mut Ui, code: &str) {
+    let p = theme::palette(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 108.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, code));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, p.hills[3]);
+    let scene = Rect::from_min_size(rect.min - vec2(0.0, 24.0), rect.size());
+    desk::landscape(&painter, p, rect, scene);
+    let digits = format!("{} {}", &code[..code.len() / 2], &code[code.len() / 2..]);
+    let font = theme::semibold(46.0);
+    let white = egui::Color32::WHITE;
+    painter.text(
+        rect.center() + vec2(0.0, 16.0),
+        egui::Align2::CENTER_CENTER,
+        digits,
+        font,
+        white,
+    );
+}

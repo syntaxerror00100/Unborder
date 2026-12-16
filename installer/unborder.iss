@@ -1,0 +1,141 @@
+; Makes the installer, with Inno Setup 6. Build the program first, then run:
+;   ISCC.exe installer\unborder.iss
+; The result is target\installer\Unborder-setup.exe.
+
+#define Exe "..\target\release\unborder.exe"
+#define Version GetStringFileInfo(Exe, "ProductVersion")
+
+[Setup]
+AppId={{8B0D8B7E-5B0B-4C39-9B5C-2F6B3D0B7A41}
+AppName=Unborder
+AppVersion={#Version}
+AppPublisher=Unborder contributors
+AppPublisherURL=https://github.com/syntaxerror00100/Unborder
+VersionInfoVersion={#Version}
+DefaultDirName={autopf}\Unborder
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+; Needed for the firewall rules, and so that only administrators can replace the program.
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+WizardStyle=modern
+SetupIconFile=..\assets\icon.ico
+WizardSmallImageFile=..\assets\icon.png
+UninstallDisplayIcon={app}\unborder.exe
+UninstallDisplayName=Unborder
+OutputDir=..\target\installer
+OutputBaseFilename=Unborder-setup
+; Running copies are closed below, in every session.
+CloseApplications=no
+
+[Messages]
+WizardSelectTasks=Install Unborder
+SelectTasksDesc=One mouse, one keyboard and one clipboard across all your computers.
+SelectTasksLabel2=Unborder starts when you sign in and reconnects your devices by itself. Install it on each computer you want to use together.
+FinishedHeadingLabel=Unborder is installed
+FinishedLabel=Open Unborder on your other computers too. They find each other by themselves on the same network.
+
+[Tasks]
+Name: desktopicon; Description: "Put an icon on the desktop"; Flags: unchecked
+Name: elevated; Description: "Let connected devices also control programs that run as administrator"; Flags: unchecked
+
+[Files]
+Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "License.txt"; Flags: ignoreversion
+Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; DestName: "Third-party licenses.txt"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Unborder"; Filename: "{app}\unborder.exe"
+Name: "{autodesktop}\Unborder"; Filename: "{app}\unborder.exe"; Tasks: desktopicon
+
+[Run]
+; At home and at work, other devices may connect from anywhere in the network. Elsewhere
+; only from the same local network. Unknown devices cannot do anything but ask to pair.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=Unborder dir=in action=allow program=""{app}\unborder.exe"" profile=private,domain"; Flags: runhidden; StatusMsg: "Allowing connections from your other computers..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=Unborder dir=in action=allow program=""{app}\unborder.exe"" profile=public remoteip=localsubnet"; Flags: runhidden
+Filename: "{app}\unborder.exe"; Description: "Open Unborder"; Flags: postinstall nowait skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{sys}\schtasks.exe"; Parameters: "/delete /f /tn Unborder"; Flags: runhidden; RunOnceId: "Task"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=Unborder"; Flags: runhidden; RunOnceId: "Firewall"
+
+[Code]
+const
+  WM_CLOSE = $0010;
+
+{ Asks a running copy to quit, which also tells the other devices, and then makes sure. }
+procedure StopRunningCopies;
+var
+  Code: Integer;
+  Window: HWND;
+begin
+  Window := FindWindowByClassName('UnborderMain');
+  if Window <> 0 then begin
+    PostMessage(Window, WM_CLOSE, 0, 0);
+    Sleep(1000);
+  end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im unborder.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+{ Starts Unborder now, and whenever somebody signs in. The task scheduler can also start it with
+  administrator rights without asking every time, which other ways of starting cannot. }
+procedure CreateSignInTask;
+var
+  Service, Task, Action: Variant;
+begin
+  Service := CreateOleObject('Schedule.Service');
+  Service.Connect;
+  Task := Service.NewTask(0);
+  Task.RegistrationInfo.Description := 'Connects this computer to your other devices when you sign in.';
+  Task.Principal.GroupId := 'S-1-5-32-545'; { every user of this computer }
+  if WizardIsTaskSelected('elevated') then
+    Task.Principal.RunLevel := 1
+  else
+    Task.Principal.RunLevel := 0;
+  Task.Settings.DisallowStartIfOnBatteries := False;
+  Task.Settings.StopIfGoingOnBatteries := False;
+  Task.Settings.ExecutionTimeLimit := 'PT0S'; { no limit }
+  Task.Settings.MultipleInstances := 0; { one for each user }
+  Task.Settings.Priority := 4; { normal; the default is below normal }
+  Task.Triggers.Create(9); { at sign-in }
+  Action := Task.Actions.Create(0);
+  Action.Path := ExpandConstant('{app}\unborder.exe');
+  Action.Arguments := '--sign-in';
+  Task := Service.GetFolder('\').RegisterTaskDefinition('Unborder', Task, 6, Unassigned, Unassigned, 4, Unassigned);
+  Task.Run(Unassigned);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  StopRunningCopies;
+  { Remove the rules of an earlier version, so that they do not pile up. }
+  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name=Unborder', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    try
+      CreateSignInTask;
+    except
+      SuppressibleMsgBox('Unborder is installed, but it cannot start by itself when you sign in.' + #13#10#13#10 + GetExceptionMessage, mbError, MB_OK, IDOK);
+    end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopRunningCopies;
+end;

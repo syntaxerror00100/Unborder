@@ -1,0 +1,93 @@
+# How Unborder works
+
+## Parts
+
+There is one program with two roles.
+
+- `unborder.exe --background` watches input, keeps the connections, and shows the icon in
+  the notification area. It is what runs all day, so it is small: about 3 MB of memory and
+  no processor time while nothing happens.
+- `unborder.exe` shows the window. It is a separate process that only displays what the
+  background process tells it and sends back what the user clicked. A problem in the window
+  cannot interrupt the mouse. They talk over a local connection, protected by a token that
+  only the same user can read.
+
+| File | What it does |
+| --- | --- |
+| `router.rs` | Decides where each input event goes. Pure logic, no system calls. |
+| `engine.rs`, `engine/` | Connections, pairing, transfers, and what the window shows. |
+| `secure.rs` | The encrypted link and the pairing code. |
+| `discovery.rs` | Finds nearby devices. |
+| `proto.rs` | All messages between devices. |
+| `outbox.rs` | Messages waiting to be sent. Merges pointer movement if the network is slow. |
+| `transfer.rs` | Files and large clipboard contents. |
+| `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
+| `platform/` | Everything that depends on the operating system. |
+| `ui/` | The window. |
+
+## Pairing
+
+The goal is that pairing takes one click and one look, without typing anything, and is still
+safe on a network with strangers in it.
+
+1. Every device announces its name in the local network with small broadcast messages.
+2. Clicking **Connect** opens an encrypted connection (Noise XX with X25519, ChaCha20-Poly1305
+   and BLAKE2s). At this point it is private, but it is not yet certain who is at the other
+   end.
+3. Both devices derive six digits from that exact connection and show them. Somebody in the
+   middle would need two separate connections, and those have different digits.
+4. People confirm on both sides, and each device stores the public key of the other one.
+   From then on the keys identify the devices. No code is ever needed again, and a device
+   with another key is turned away, whatever it calls itself.
+
+Six digits would be too few if an attacker could try many connections until the digits
+happen to match. So each side first commits to a random number and only then learns the
+other's. That leaves a single blind guess, with a chance of one in a million, and the people
+at the screens would see it fail.
+
+A stranger can ask to pair, but nothing else. Only one request is shown at a time. After one
+that is declined, others are refused for a while, and longer each time. With **Visible to
+nearby devices** off, the device does not announce itself and refuses all requests.
+
+The private key is stored encrypted with the user's Windows account.
+
+## Connections
+
+Each pair of devices keeps two connections: one for input and small messages, and one for
+files and clipboard contents. A large file therefore never delays the pointer.
+
+Paired devices connect as soon as they see each other's announcement, or at the last known
+address. If both try at once, the newest connection wins. A device that has been silent for
+four seconds counts as gone, and all keys and buttons it was holding down are released.
+
+## Input
+
+The device whose mouse is being moved does all the thinking. It knows the screen sizes and
+the arrangement, calculates where the pointer is on the other device, and sends that
+position. The other devices only replay what they receive. This keeps the delay low: about a
+quarter of a millisecond is added between the mouse and the network.
+
+While the pointer is elsewhere, the local one rests under a tiny invisible window without a
+cursor. If the program ends unexpectedly, that window disappears and the pointer is back.
+
+## Clipboard
+
+Copying only announces what is available. The contents are fetched when something is pasted,
+so copying a large file costs nothing until it is needed. Short text is sent right away.
+Contents that a password manager marks as private keep that mark.
+
+## The window
+
+The window is drawn by the processor (`ui/raster.rs`), not the graphics card. It is small and
+only redrawn when something changes. Using the graphics card would take hundreds of megabytes
+of memory, and leaves the window empty on computers without a suitable driver.
+
+## Supporting another operating system
+
+1. Add a folder next to `src/platform/windows` with the same public functions: `input`,
+   `clipboard`, and the small ones from `mod.rs` and `shell.rs`.
+2. Select it in `src/platform/mod.rs`.
+
+Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`
+looks for the Windows typeface and otherwise uses a bundled one. Keys are sent with their
+Windows key codes and set-1 scan codes, so another system has to translate those.

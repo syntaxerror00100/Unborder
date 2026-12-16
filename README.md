@@ -1,1 +1,96 @@
 # Unborder
+
+One mouse, one keyboard and one clipboard across all your computers.
+
+Push the pointer past the edge of one screen and it continues on the next computer. The
+keyboard goes with it. Copy on one computer, paste on another. Nothing goes through the
+internet, and there is no account.
+
+![The Unborder window with four computers side by side](assets/screenshot.png)
+
+## Install
+
+Run `Unborder-setup.exe` on each computer, on Windows 10 (version 1809) or later, 64-bit.
+
+Unborder starts when you sign in and lives in the notification area. The installer also
+allows it through the firewall.
+
+## Connect two computers
+
+1. Open Unborder on both. Each one shows up under **Nearby** on the other.
+2. Click **Connect** on one of them.
+3. Both screens show the same six digits. Click **Numbers match** on both.
+
+That is all, and only once. From then on they reconnect by themselves whenever both are on,
+also after a restart. Repeat this for every computer you want to add.
+
+Then drag the screens in the window so they are arranged the way they stand on your desk.
+
+If a computer does not show up, use **Connect by IP address**. Some guest and company
+networks do not let computers find each other.
+
+## Use
+
+| To do this | Do this |
+| --- | --- |
+| Move to another computer | Push the pointer past the edge of the screen |
+| Move with the keyboard | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>arrow</kbd> |
+| Bring the pointer back | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Home</kbd> |
+| Lock all computers | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> |
+| Copy text, images or files | Copy and paste as usual |
+| Send files | Drop them on the window, or click a computer and choose **Send files…** |
+| Remove a computer | Click it and choose **Remove** |
+
+Files you send arrive in `Downloads\Unborder`.
+
+The pointer does not switch while you drag something, while a game holds on to it, or in the
+very corners of the screen, so it does not leave by accident.
+
+## Limits
+
+- The lock screen and permission prompts cannot be controlled from another computer.
+- Programs that run as administrator can only be controlled if you chose that option in the
+  installer. Run the installer again to change it.
+- Files can be copied, pasted and sent, but not dragged from one screen to another.
+- Pasting is limited to 256 MB of text or image data. Files have no limit.
+- Controlling other computers from inside a virtual machine or a remote session is not
+  reliable. The other way round works.
+
+## If something does not work
+
+- **Computers do not find each other.** Check that both are in the same network and that
+  **Visible to nearby devices** is on. If you did not use the installer, allow
+  `unborder.exe` through the firewall.
+- **A paired computer stays offline.** Check that Unborder is running there.
+- **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
+  to it, in `config.json`. Set `save_to` there to receive files in another folder.
+
+## Build
+
+You need [Rust](https://rustup.rs) 1.89 or later.
+
+```
+cargo build --release
+cargo test
+```
+
+To make the installer, get [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run:
+
+```
+ISCC.exe installer\unborder.iss
+```
+
+After changing dependencies, update the license list with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about):
+
+```
+cargo about generate about.hbs -o THIRD-PARTY.txt
+```
+
+[DESIGN.md](DESIGN.md) explains how it works, why pairing is safe, and how to support
+another operating system.
+
+## License
+
+[MIT](LICENSE). The components it is built with are listed in
+[THIRD-PARTY.txt](THIRD-PARTY.txt).
