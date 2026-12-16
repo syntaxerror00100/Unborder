@@ -1,5 +1,5 @@
-//! The arrangement of screens. Connected screens are windows onto one continuous landscape,
-//! so the picture itself shows which devices are joined up and which are not.
+//! The arrangement of computers. One landscape continues across all connected screens, so
+//! the picture itself shows which devices are joined up and which are not.
 
 use super::theme::{self, Palette};
 use crate::{
@@ -12,8 +12,10 @@ use egui::{
     StrokeKind, Ui, Vec2, emath, epaint::Mesh, pos2, vec2,
 };
 
-/// Space between neighbouring screens.
-const GAP: f32 = 3.0;
+/// Space between neighbouring computers.
+const GAP: f32 = 8.0;
+/// Height of a computer compared to its width, with the stand.
+const ASPECT: f32 = 0.7;
 
 struct Tile<'a> {
     id: DeviceId,
@@ -113,7 +115,7 @@ pub fn show(ui: &mut Ui, view: &View) -> Vec<Command> {
     let on = placed
         .iter()
         .filter(|(t, ..)| t.is_on())
-        .map(|(_, rect, _)| *rect);
+        .map(|(_, rect, _)| screen_of(*rect));
     let scene = on.fold(Rect::NOTHING, Rect::union);
     let order = (0..placed.len()).filter(|i| Some(*i) != dragged.map(|d| d.0));
     for i in order.chain(dragged.map(|d| d.0)) {
@@ -128,13 +130,13 @@ pub fn show(ui: &mut Ui, view: &View) -> Vec<Command> {
         );
         let pointer_is_here = view.focus.unwrap_or(me) == tile.id;
         if pointer_is_here && tiles.len() > 1 {
-            draw_pointer(&painter, rect.right_top() + vec2(-28.0, 14.0));
+            draw_pointer(&painter, screen_of(*rect).right_top() + vec2(-24.0, 12.0));
         }
     }
 
     if tiles.len() == 1 {
         let text = "Your other computers appear here once they are connected.";
-        let at = placed[0].1.center_bottom() + vec2(0.0, 18.0);
+        let at = placed[0].1.center_bottom() + vec2(0.0, 20.0);
         painter.text(
             at,
             Align2::CENTER_TOP,
@@ -181,28 +183,62 @@ fn menu(response: &egui::Response, device: &DeviceView, commands: &mut Vec<Comma
         });
 }
 
+/// The part of a computer that shows something.
+fn screen_of(computer: Rect) -> Rect {
+    let mut monitor = computer;
+    monitor.max.y -= computer.height() * 0.15;
+    monitor.shrink(bezel(computer))
+}
+
+fn bezel(computer: Rect) -> f32 {
+    (computer.width() * 0.024).clamp(2.0, 5.0)
+}
+
+/// Draws a monitor on its stand, around `screen_of` the same area.
+pub fn computer(painter: &Painter, rect: Rect, casing: Color32) {
+    let (bezel, screen) = (bezel(rect), screen_of(rect));
+    let monitor = screen.expand(bezel);
+    let stroke = Stroke::new(bezel, casing);
+    painter.rect_stroke(monitor, bezel * 1.4, stroke, StrokeKind::Inside);
+
+    let (x, unit) = (rect.center().x, rect.width() / 100.0);
+    let foot = Rect::from_min_max(
+        pos2(x - 17.0 * unit, rect.bottom() - 2.6 * unit),
+        pos2(x + 17.0 * unit, rect.bottom()),
+    );
+    let neck = vec![
+        pos2(x - 5.5 * unit, monitor.bottom() - 0.5),
+        pos2(x + 5.5 * unit, monitor.bottom() - 0.5),
+        pos2(x + 7.5 * unit, foot.top() + 0.5),
+        pos2(x - 7.5 * unit, foot.top() + 0.5),
+    ];
+    let shade = casing.gamma_multiply(0.75);
+    painter.add(Shape::convex_polygon(neck, shade, Stroke::NONE));
+    painter.rect_filled(foot, 1.3 * unit, casing);
+}
+
 fn draw(painter: &Painter, p: &Palette, tile: &Tile, rect: Rect, scene: Rect, lit: bool) {
-    let (name_color, detail_color);
+    let screen = screen_of(rect);
+    let (name_color, detail_color, casing);
     if tile.is_on() {
-        landscape(&painter.with_clip_rect(rect), p, rect, scene);
-        shade_for_text(painter, p.hills[3], rect);
+        // Reaches a little under the casing, so that nothing shines through in between.
+        let picture = screen.expand(1.0);
+        landscape(&painter.with_clip_rect(picture), p, picture, scene);
+        shade_for_text(painter, p.hills[3], picture);
         (name_color, detail_color) = (Color32::WHITE, Color32::from_white_alpha(205));
-        if lit {
-            let stroke = Stroke::new(2.0, Color32::from_white_alpha(170));
-            painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
-        }
+        casing = p.casing;
     } else {
-        painter.rect_filled(rect, 0.0, p.ground);
-        let stroke = Stroke::new(1.5, if lit { p.muted } else { p.line });
-        painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+        painter.rect_filled(screen, 0.0, p.line.gamma_multiply(0.35));
         (name_color, detail_color) = (p.muted, p.muted);
+        casing = p.line;
     }
+    computer(painter, rect, if lit { p.accent } else { casing });
     let detail = match tile.device {
         None => "This computer",
         Some(device) if device.online => "Connected",
         Some(_) => "Off or out of reach",
     };
-    let mut at = rect.left_bottom() + vec2(12.0, -10.0);
+    let mut at = screen.left_bottom() + vec2(10.0, -8.0);
     let font = FontId::proportional(12.0);
     at.y = painter
         .text(at, Align2::LEFT_BOTTOM, detail, font, detail_color)
@@ -210,7 +246,7 @@ fn draw(painter: &Painter, p: &Palette, tile: &Tile, rect: Rect, scene: Rect, li
         - 1.0;
     let font = theme::semibold(14.0);
     let mut name = egui::text::LayoutJob::simple_singleline(tile.name.into(), font, name_color);
-    name.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0);
+    name.wrap = egui::text::TextWrapping::truncate_at_width(screen.width() - 20.0);
     let name = painter.layout_job(name);
     painter.galley(at - vec2(0.0, name.size().y), name, name_color);
 }
@@ -317,9 +353,9 @@ impl Grid {
         let (columns, rows) = ((right - left + 1) as f32, (bottom - top + 1) as f32);
         // Leave room around the edge to drag a screen to a new side.
         let width = ((canvas.width() - 120.0) / columns)
-            .min((canvas.height() - 70.0) / rows / 0.6)
-            .clamp(60.0, 230.0);
-        let step = vec2(width, width * 0.6);
+            .min((canvas.height() - 70.0) / rows / ASPECT)
+            .clamp(60.0, 200.0);
+        let step = vec2(width, width * ASPECT);
         let size = vec2(columns * step.x, rows * step.y);
         let corner = canvas.center() - size / 2.0;
         Self {

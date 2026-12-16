@@ -12,7 +12,7 @@ use crate::{
 use anyhow::Result;
 use egui::{
     self, Align, CentralPanel, Context, Frame, Key, Layout, Margin, Panel, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, ViewportBuilder, ViewportCommand, vec2,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, ViewportBuilder, ViewportCommand, vec2,
 };
 use std::{
     io::BufReader,
@@ -194,12 +194,13 @@ impl Window {
                 };
                 ui.label(theme::muted(ui, text));
             }
-            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // Without a minimum of its own, because that could be more than there is room for.
+            let list = ScrollArea::vertical().min_scrolled_height(0.0);
+            list.auto_shrink(false).show(ui, |ui| {
                 for device in &view.nearby {
                     row(ui, ROW, |ui| {
-                        let (icon, _) = ui.allocate_exact_size(vec2(28.0, 18.0), Sense::hover());
-                        let stroke = Stroke::new(1.5, p.muted);
-                        ui.painter().rect_stroke(icon, 0.0, stroke, StrokeKind::Inside);
+                        let (icon, _) = ui.allocate_exact_size(vec2(30.0, 22.0), Sense::hover());
+                        desk::computer(ui.painter(), icon, p.muted);
                         ui.add_space(4.0);
                         ui.label(RichText::new(&device.name).font(theme::semibold(14.0)));
                         ui.label(theme::muted(ui, &device.address));
