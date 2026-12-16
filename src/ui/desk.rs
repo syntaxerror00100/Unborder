@@ -9,7 +9,11 @@ use crate::{
 };
 use egui::{
     self, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, emath, epaint::Mesh, pos2, vec2,
+    StrokeKind, Ui, Vec2, emath,
+    epaint::Mesh,
+    pos2,
+    text::{LayoutJob, TextWrapping},
+    vec2,
 };
 
 /// Space between neighbouring computers.
@@ -223,8 +227,9 @@ fn draw(painter: &Painter, p: &Palette, tile: &Tile, rect: Rect, scene: Rect, li
     if tile.is_on() {
         // Reaches a little under the casing, so that nothing shines through in between.
         let picture = screen.expand(1.0);
-        landscape(&painter.with_clip_rect(picture), p, picture, scene);
-        shade_for_text(painter, p.hills[3], picture);
+        let inside = painter.with_clip_rect(picture);
+        landscape(&inside, p, picture, scene);
+        shade_for_text(&inside, p.hills[3], picture);
         (name_color, detail_color) = (Color32::WHITE, Color32::from_white_alpha(205));
         casing = p.casing;
     } else {
@@ -239,16 +244,20 @@ fn draw(painter: &Painter, p: &Palette, tile: &Tile, rect: Rect, scene: Rect, li
         Some(_) => "Off or out of reach",
     };
     let mut at = screen.left_bottom() + vec2(10.0, -8.0);
-    let font = FontId::proportional(12.0);
-    at.y = painter
-        .text(at, Align2::LEFT_BOTTOM, detail, font, detail_color)
-        .top()
-        - 1.0;
-    let font = theme::semibold(14.0);
-    let mut name = egui::text::LayoutJob::simple_singleline(tile.name.into(), font, name_color);
-    name.wrap = egui::text::TextWrapping::truncate_at_width(screen.width() - 20.0);
-    let name = painter.layout_job(name);
-    painter.galley(at - vec2(0.0, name.size().y), name, name_color);
+    let lines = [
+        (detail, FontId::proportional(12.0), detail_color),
+        (tile.name, theme::semibold(14.0), name_color),
+    ];
+    // With many computers in a small window there is only room for the name.
+    let skip = if screen.width() < 116.0 { 1 } else { 0 };
+    for (text, font, color) in lines.into_iter().skip(skip) {
+        let mut line = LayoutJob::simple_singleline(text.into(), font, color);
+        line.wrap = TextWrapping::truncate_at_width(screen.width() - 20.0);
+        let line = painter.layout_job(line);
+        at.y -= line.size().y;
+        painter.galley(at, line, color);
+        at.y -= 1.0;
+    }
 }
 
 /// Darkens the lower part of a screen, because a screen high up shows only bright sky.
