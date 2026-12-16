@@ -6,7 +6,9 @@ Push the pointer past the edge of one screen and it continues on the next comput
 keyboard goes with it. Copy on one computer, paste on another. Nothing goes through the
 internet, and there is no account.
 
-![The Unborder window with four computers side by side](assets/screenshot.png)
+[Download it, or try it out on the website](https://syntaxerror00100.github.io/Unborder/).
+
+![The Unborder window with four computers side by side](docs/window-day.png)
 
 ## Install
 
@@ -91,7 +93,7 @@ After changing dependencies, update the license list with
 cargo about generate about.hbs -o THIRD-PARTY.txt
 ```
 
-[DESIGN.md](DESIGN.md) explains how it works, why pairing is safe, and how to support
+The website is `docs/index.html`. [DESIGN.md](DESIGN.md) explains how it works, why pairing is safe, and how to support
 another operating system.
 
 ## License

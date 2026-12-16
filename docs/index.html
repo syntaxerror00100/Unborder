@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unborder: one mouse for all your computers</title>
+<meta name="description" content="Push the pointer past the edge of one screen and it continues on the next computer. Share one mouse, keyboard and clipboard, and drag files across. Free and open source, for Windows.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#E6EDF0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#13222A" media="(prefers-color-scheme: dark)">
+<meta property="og:title" content="Unborder: one mouse for all your computers">
+<meta property="og:description" content="Push the pointer past the edge of one screen and it continues on the next computer.">
+<meta property="og:image" content="https://syntaxerror00100.github.io/Unborder/window-day.png">
+<meta property="og:url" content="https://syntaxerror00100.github.io/Unborder/">
+<link rel="icon" href="icon.png">
+<link rel="preload" href="familjen-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face {
+  font-family: "Familjen Grotesk";
+  src: url("familjen-grotesk.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+/* The same colours as in the program: daybreak, and the same hills at night. */
+:root {
+  --ground: #E6EDF0; --surface: #F8FAFB; --ink: #15303B; --muted: #4D6772; --line: #C6D3D9;
+  --accent: #1C5F73; --on-accent: #FFFFFF; --casing: #21404C; --stand: #566D77;
+  --sky-top: #9CC8DC; --sky-low: #FBE3C6;
+  --hill-1: #8FB6C5; --hill-2: #5C90A4; --hill-3: #326679; --hill-4: #194454;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #13222A; --surface: #1B2D36; --ink: #E3EDF1; --muted: #9DB3BC; --line: #2F4651;
+    --accent: #86C7DA; --on-accent: #0C1E26; --casing: #587480; --stand: #425963;
+    --sky-top: #1C3A55; --sky-low: #6C7F9A;
+    --hill-1: #47677F; --hill-2: #2F4E63; --hill-3: #1F394A; --hill-4: #122733;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  background: var(--ground); color: var(--ink);
+  font: 400 1.125rem/1.55 "Familjen Grotesk", "Segoe UI", system-ui, sans-serif;
+}
+.page { max-width: 76rem; margin-inline: auto; padding-inline: clamp(1.25rem, 4vw, 3rem); }
+h1, h2, h3 { font-weight: 600; text-wrap: balance; }
+h1 { font-size: clamp(2.75rem, 6.6vw, 5rem); line-height: 1; letter-spacing: -0.035em; }
+h2 { font-size: clamp(1.9rem, 3.6vw, 2.75rem); line-height: 1.08; letter-spacing: -0.025em; }
+h3 { font-size: 1.125rem; }
+p, li, dd { max-width: 60ch; text-wrap: pretty; }
+a { color: var(--accent); text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+img { display: block; max-width: 100%; height: auto; }
+kbd {
+  font: inherit; font-size: 0.9em; padding: 0.05em 0.4em; white-space: nowrap;
+  border: 1px solid var(--line); border-radius: 5px; background: var(--surface);
+}
+
+.top { display: flex; justify-content: space-between; align-items: center; padding-block: 1.5rem; }
+.name { display: flex; align-items: center; gap: 0.6rem; font-size: 1.25rem; font-weight: 600; }
+.name img { width: 32px; height: 32px; }
+
+.intro { display: grid; gap: 1.5rem 4rem; padding-block: clamp(1.5rem, 4vw, 3rem) clamp(1.75rem, 4vw, 3rem); }
+.lede { font-size: 1.25rem; line-height: 1.5; }
+.get { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1.25rem; margin-top: 1.5rem; }
+.download {
+  display: inline-block; padding: 0.8rem 1.4rem; border-radius: 8px;
+  background: var(--accent); color: var(--on-accent); font-weight: 600; text-decoration: none;
+}
+.download:hover { background: color-mix(in srgb, var(--accent) 86%, var(--ink)); }
+.small { font-size: 1rem; color: var(--muted); }
+@media (min-width: 60rem) {
+  .intro { grid-template-columns: 7fr 5fr; align-items: end; }
+}
+
+/* The two computers you can try it on. */
+.stage { display: block; width: 100%; height: auto; overflow: visible; user-select: none; -webkit-user-select: none; }
+.stage text { font-family: inherit; fill: #fff; }
+.stage .who { font-size: 22px; font-weight: 600; }
+.stage .state { font-size: 17px; opacity: 0.82; }
+.stage .file {
+  font-size: 15px; font-weight: 500; text-anchor: middle;
+  paint-order: stroke; stroke: #194454B0; stroke-width: 3px; stroke-linejoin: round;
+}
+.casing { fill: none; stroke: var(--casing); }
+.solid { fill: var(--casing); }
+.stand { fill: var(--stand); }
+@media (hover: hover) { .stage.live { cursor: none; } }
+.try { margin-top: 1rem; color: var(--muted); }
+.touch { display: none; }
+@media (hover: none) { .touch { display: inline; } .mouse { display: none; } }
+@media (max-width: 45rem) {
+  .stage .who { font-size: 32px; }
+  .stage .state, .stage .file { display: none; }
+}
+
+section { padding-block: clamp(3.5rem, 9vw, 7rem) 0; }
+.pair { display: grid; gap: 2.5rem 5rem; align-items: center; }
+.pair ol { margin-block: 1.75rem; padding-left: 1.4rem; display: grid; gap: 0.75rem; }
+.pair li { padding-left: 0.4rem; }
+.pair li::marker { font-weight: 600; color: var(--accent); }
+.pair img { border-radius: 10px; width: 390px; }
+@media (min-width: 60rem) {
+  .pair { grid-template-columns: 1fr auto; }
+}
+
+.window { margin-top: 2rem; border-radius: 10px; border: 1px solid var(--line); }
+.does { display: grid; gap: 1.75rem 3.5rem; margin-top: 2.5rem; }
+.does dt { font-weight: 600; }
+.does dd { color: var(--muted); }
+.does dd kbd { color: var(--ink); }
+@media (min-width: 45rem) { .does { grid-template-columns: 1fr 1fr; } }
+@media (min-width: 64rem) { .does { grid-template-columns: 1fr 1fr 1fr; } }
+
+.split { display: grid; gap: 1.5rem 5rem; }
+.split p + p { margin-top: 1rem; }
+.split ul { padding-left: 1.2rem; display: grid; gap: 0.6rem; }
+@media (min-width: 60rem) { .split { grid-template-columns: 5fr 7fr; } }
+
+footer {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem 2rem;
+  margin-top: clamp(4rem, 10vw, 7rem); padding-block: 1.75rem 2.5rem; border-top: 1px solid var(--line);
+}
+footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <span class="name"><img src="icon.png" alt="">Unborder</span>
+    <a href="https://github.com/syntaxerror00100/Unborder">Source code</a>
+  </header>
+
+  <main>
+    <div class="intro">
+      <h1>One mouse for all your computers</h1>
+      <div>
+        <p class="lede">Push the pointer past the edge of one screen and it continues on the next computer. The keyboard and the clipboard go with it.</p>
+        <div class="get">
+          <a class="download" href="https://github.com/syntaxerror00100/Unborder/releases/latest/download/Unborder-setup.exe">Download for Windows</a>
+          <span class="small">Free, 4.2 MB, version 0.1.0</span>
+        </div>
+      </div>
+    </div>
+
+    <svg class="stage" id="stage" viewBox="59 0 1045 414" role="img" aria-label="A monitor and a laptop next to each other. One landscape continues across both screens, and the pointer moves from one to the other.">
+      <defs>
+        <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" style="stop-color: var(--sky-top)"/><stop offset="0.7" style="stop-color: var(--sky-low)"/>
+        </linearGradient>
+        <linearGradient id="shade" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" style="stop-color: var(--hill-4); stop-opacity: 0"/><stop offset="1" style="stop-color: var(--hill-4); stop-opacity: 0.9"/>
+        </linearGradient>
+        <clipPath id="screens"><rect x="70" y="30" width="572" height="322"/><rect x="718" y="168" width="344" height="216"/></clipPath>
+      </defs>
+      <g clip-path="url(#screens)">
+        <rect x="70" y="30" width="992" height="354" fill="url(#sky)"/>
+        <path d="M70 384L70 203.4L78 205.1L86 206.1L94 206.3L102 205.9L110 205.1L118 204.1L126 203.0L134 202.1L142 201.5L150 201.2L158 201.4L166 202.1L174 203.1L182 204.3L190 205.6L198 206.8L206 207.8L214 208.5L222 208.7L230 208.4L238 207.7L246 206.7L254 205.5L262 204.2L270 203.2L278 202.4L286 202.2L294 202.7L302 203.8L310 205.7L318 208.3L326 211.3L334 214.7L342 218.3L350 221.8L358 225.0L366 227.8L374 229.9L382 231.4L390 232.1L398 232.2L406 231.8L414 230.9L422 229.8L430 228.5L438 227.3L446 226.3L454 225.6L462 225.0L470 224.7L478 224.5L486 224.2L494 223.7L502 222.9L510 221.4L518 219.4L526 216.5L534 212.9L542 208.6L550 203.7L558 198.4L566 192.8L574 187.3L582 181.9L590 177.0L598 172.7L606 169.1L614 166.3L622 164.2L630 162.8L638 162.0L646 161.5L654 161.2L662 161.0L670 160.6L678 160.1L686 159.3L694 158.3L702 157.2L710 155.9L718 154.8L726 153.9L734 153.4L742 153.6L750 154.3L758 155.8L766 157.9L774 160.7L782 163.9L790 167.4L798 170.9L806 174.4L814 177.4L822 180.0L830 181.8L838 183.0L846 183.4L854 183.2L862 182.5L870 181.4L878 180.2L886 179.0L894 177.9L902 177.3L910 177.0L918 177.2L926 177.9L934 178.9L942 180.1L950 181.4L958 182.6L966 183.6L974 184.2L982 184.5L990 184.2L998 183.6L1006 182.7L1014 181.6L1022 180.6L1030 179.7L1038 179.4L1046 179.6L1054 180.6L1062 182.3V384Z" style="fill: var(--hill-1)"/>
+        <path d="M70 384L70 254.6L78 253.0L86 251.3L94 249.2L102 246.9L110 244.3L118 241.4L126 238.3L134 235.0L142 231.6L150 228.2L158 224.9L166 221.8L174 218.9L182 216.4L190 214.3L198 212.7L206 211.6L214 211.0L222 210.8L230 211.1L238 211.7L246 212.6L254 213.6L262 214.8L270 215.9L278 217.0L286 217.9L294 218.6L302 219.1L310 219.3L318 219.3L326 219.1L334 218.7L342 218.3L350 217.8L358 217.4L366 217.1L374 217.0L382 217.1L390 217.5L398 218.1L406 219.0L414 220.1L422 221.4L430 222.8L438 224.2L446 225.5L454 226.7L462 227.6L470 228.2L478 228.4L486 228.3L494 227.8L502 226.8L510 225.6L518 224.0L526 222.2L534 220.3L542 218.4L550 216.5L558 214.8L566 213.3L574 212.2L582 211.5L590 211.1L598 211.2L606 211.6L614 212.4L622 213.5L630 214.8L638 216.2L646 217.8L654 219.3L662 220.7L670 222.1L678 223.2L686 224.2L694 225.1L702 225.8L710 226.4L718 227.1L726 227.7L734 228.5L742 229.5L750 230.7L758 232.3L766 234.3L774 236.6L782 239.3L790 242.3L798 245.7L806 249.3L814 253.0L822 256.8L830 260.5L838 264.1L846 267.4L854 270.4L862 273.0L870 275.1L878 276.8L886 278.0L894 278.7L902 279.0L910 279.0L918 278.7L926 278.2L934 277.6L942 276.9L950 276.3L958 275.8L966 275.4L974 275.1L982 274.9L990 274.9L998 274.9L1006 274.9L1014 274.9L1022 274.7L1030 274.2L1038 273.5L1046 272.5L1054 271.1L1062 269.4V384Z" style="fill: var(--hill-2)"/>
+        <path d="M70 384L70 251.5L78 251.2L86 251.2L94 251.6L102 252.2L110 253.2L118 254.4L126 255.9L134 257.7L142 259.6L150 261.6L158 263.7L166 265.9L174 268.0L182 270.2L190 272.2L198 274.1L206 275.9L214 277.6L222 279.1L230 280.5L238 281.8L246 283.0L254 284.1L262 285.2L270 286.3L278 287.5L286 288.7L294 290.0L302 291.4L310 293.0L318 294.7L326 296.6L334 298.6L342 300.7L350 302.9L358 305.2L366 307.5L374 309.7L382 311.8L390 313.8L398 315.7L406 317.3L414 318.7L422 319.7L430 320.5L438 321.0L446 321.1L454 320.9L462 320.5L470 319.7L478 318.8L486 317.7L494 316.4L502 315.1L510 313.7L518 312.3L526 311.0L534 309.8L542 308.6L550 307.7L558 306.8L566 306.2L574 305.7L582 305.3L590 305.0L598 304.8L606 304.7L614 304.6L622 304.4L630 304.2L638 303.9L646 303.5L654 303.0L662 302.3L670 301.4L678 300.4L686 299.2L694 298.0L702 296.6L710 295.3L718 293.9L726 292.5L734 291.2L742 290.1L750 289.1L758 288.3L766 287.7L774 287.4L782 287.3L790 287.5L798 287.9L806 288.5L814 289.3L822 290.3L830 291.3L838 292.5L846 293.6L854 294.6L862 295.6L870 296.5L878 297.1L886 297.6L894 297.8L902 297.8L910 297.6L918 297.1L926 296.4L934 295.5L942 294.5L950 293.3L958 292.0L966 290.7L974 289.3L982 288.0L990 286.8L998 285.7L1006 284.6L1014 283.7L1022 282.9L1030 282.2L1038 281.6L1046 281.1L1054 280.7L1062 280.2V384Z" style="fill: var(--hill-3)"/>
+        <path d="M70 384L70 344.6L78 345.0L86 345.4L94 345.7L102 345.8L110 345.9L118 345.9L126 345.8L134 345.6L142 345.3L150 345.0L158 344.6L166 344.3L174 343.9L182 343.5L190 343.2L198 343.0L206 342.9L214 342.8L222 342.8L230 343.0L238 343.2L246 343.6L254 344.0L262 344.5L270 345.1L278 345.8L286 346.5L294 347.2L302 347.8L310 348.4L318 349.0L326 349.4L334 349.7L342 349.9L350 349.9L358 349.7L366 349.3L374 348.8L382 348.0L390 347.1L398 346.0L406 344.7L414 343.3L422 341.8L430 340.2L438 338.5L446 336.7L454 335.0L462 333.2L470 331.5L478 329.8L486 328.2L494 326.6L502 325.2L510 323.9L518 322.6L526 321.5L534 320.5L542 319.6L550 318.8L558 318.0L566 317.3L574 316.6L582 315.9L590 315.2L598 314.5L606 313.8L614 313.0L622 312.1L630 311.2L638 310.2L646 309.1L654 307.9L662 306.7L670 305.4L678 304.1L686 302.8L694 301.5L702 300.3L710 299.1L718 298.0L726 297.0L734 296.1L742 295.5L750 294.9L758 294.6L766 294.5L774 294.6L782 294.9L790 295.3L798 296.0L806 296.9L814 297.9L822 299.1L830 300.4L838 301.8L846 303.2L854 304.7L862 306.2L870 307.7L878 309.2L886 310.5L894 311.9L902 313.1L910 314.2L918 315.2L926 316.1L934 316.9L942 317.6L950 318.2L958 318.7L966 319.2L974 319.6L982 320.0L990 320.4L998 320.8L1006 321.3L1014 321.8L1022 322.4L1030 323.1L1038 323.8L1046 324.7L1054 325.6L1062 326.6V384Z" style="fill: var(--hill-4)"/>
+        <rect x="70" y="232" width="572" height="120" fill="url(#shade)"/>
+        <rect x="718" y="284" width="344" height="100" fill="url(#shade)"/>
+        <text class="who" x="94" y="306">Studio PC</text><text class="state" x="94" y="330">This computer</text>
+        <text class="who" x="742" y="342">Work laptop</text><text class="state" x="742" y="366">Connected</text>
+        <g id="photo" transform="translate(190 120)">
+          <rect x="-60" y="-50" width="120" height="110" fill="transparent"/>
+          <rect x="-38" y="-28" width="76" height="56" rx="3" fill="#fff"/>
+          <rect x="-33" y="-23" width="66" height="46" fill="#F3B562"/>
+          <circle cx="14" cy="-8" r="8" fill="#FFF3D6"/>
+          <path d="M-33 23V8L-16 -8L4 12L14 3L33 18V23Z" fill="#B4543A"/>
+          <text class="file" y="48">holiday.jpg</text>
+        </g>
+        <path id="pointer" transform="translate(300 190)" d="M0 0V31L7.2 24.4L12.4 35.2L17.2 33L12.2 22.4L21.8 22Z" fill="#fff" stroke="#122733" stroke-width="2.2" stroke-linejoin="round"/>
+      </g>
+      <rect class="casing" x="65" y="25" width="582" height="332" rx="11" stroke-width="12"/>
+      <path class="stand" d="M325 363H387L399 402H313Z"/><rect class="solid" x="258" y="400" width="196" height="13" rx="6.5"/>
+      <rect class="casing" x="713" y="163" width="354" height="226" rx="10" stroke-width="11"/>
+      <path class="solid" d="M676 395H1104V399Q1104 413 1088 413H692Q676 413 676 399Z"/><path class="stand" d="M846 395H934Q932 402 924 402H856Q848 402 846 395Z"/>
+    </svg>
+    <p class="try" id="try"><span class="mouse">Try it: move your mouse from one screen to the other, and drag the photo along.</span><span class="touch">Try it: drag the photo to the other computer.</span></p>
+
+    <section class="pair">
+      <div>
+        <h2>Connect once, by comparing six digits</h2>
+        <ol>
+          <li>Open Unborder on both computers. They find each other on your network.</li>
+          <li>Click <b>Connect</b> on one of them.</li>
+          <li>Both show the same six digits. Click <b>Numbers match</b> on both.</li>
+        </ol>
+        <p>There is nothing to type and no account. From then on they reconnect by themselves whenever both are on, also after a restart.</p>
+      </div>
+      <picture>
+        <source srcset="code-night.png" media="(prefers-color-scheme: dark)">
+        <img src="code-day.png" width="780" height="538" alt="The window that asks whether both screens show the same number, 482 913, with the buttons Numbers match and Cancel." loading="lazy">
+      </picture>
+    </section>
+
+    <section>
+      <h2>Arrange them the way they stand on your desk</h2>
+      <picture>
+        <source srcset="window-night.png" media="(prefers-color-scheme: dark)">
+        <img class="window" src="window-day.png" width="1636" height="956" alt="The Unborder window: four computers side by side, three connected and one switched off, and below them a nearby computer with a Connect button." loading="lazy">
+      </picture>
+      <dl class="does">
+        <div><dt>Keyboard</dt><dd>What you type goes to the computer the pointer is on.</dd></div>
+        <div><dt>Clipboard</dt><dd>Copy text, images or files on one computer and paste them on another.</dd></div>
+        <div><dt>Files</dt><dd>Drag them past the edge and drop them in any folder there.</dd></div>
+        <div><dt>Shortcuts</dt><dd><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> and an arrow key switches without the mouse. With <kbd>L</kbd> it locks all computers.</dd></div>
+        <div><dt>No surprises</dt><dd>The pointer stays put while you move a window or select text, or while a game holds on to it.</dd></div>
+        <div><dt>Light</dt><dd>It uses about 3 MB of memory in the background, and no processor time while nothing happens.</dd></div>
+      </dl>
+    </section>
+
+    <section class="split">
+      <h2>Nothing leaves your network</h2>
+      <div>
+        <p>Your computers talk to each other directly, and everything between them is encrypted. There is no server in between, and Unborder collects nothing.</p>
+        <p>Other people on the same network can ask to connect, but nothing happens unless you confirm the digits. Passwords copied from a password manager stay on that computer, if it marks them as private. Most do.</p>
+        <p><a href="https://github.com/syntaxerror00100/Unborder/blob/main/DESIGN.md">How it works, and why pairing is safe</a></p>
+      </div>
+    </section>
+
+    <section class="split" id="install">
+      <h2>Before you install</h2>
+      <div>
+        <ul>
+          <li>You need Windows 10 (version 1809) or later, 64-bit, on every computer you want to use.</li>
+          <li>The installer is not signed yet, so Windows may warn about an unknown publisher.</li>
+          <li>Connected computers can also control programs that run as administrator. You can turn that off in the installer.</li>
+          <li>The lock screen and permission prompts cannot be controlled from another computer.</li>
+          <li>This is an early version. If something does not work, please <a href="https://github.com/syntaxerror00100/Unborder/issues">report it</a>.</li>
+        </ul>
+        <div class="get">
+          <a class="download" href="https://github.com/syntaxerror00100/Unborder/releases/latest/download/Unborder-setup.exe">Download for Windows</a>
+          <a href="https://github.com/syntaxerror00100/Unborder/releases/latest">Release notes and checksum</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="small">
+    <span>Made by <a href="https://github.com/syntaxerror00100">syntaxerror00100</a></span>
+    <nav aria-label="More">
+      <a href="https://github.com/syntaxerror00100/Unborder">Source code</a>
+      <a href="https://github.com/syntaxerror00100/Unborder/blob/main/LICENSE">MIT license</a>
+      <a href="familjen-grotesk-license.txt">Typeface license</a>
+    </nav>
+  </footer>
+</div>
+
+<script>
+// Moves the pointer across the two screens, the way the program does it.
+(() => {
+  const stage = document.getElementById("stage"), photo = document.getElementById("photo");
+  const pointer = document.getElementById("pointer"), hint = document.getElementById("try");
+  const LEFT = 59, WIDTH = 1045, HEIGHT = 414, BETWEEN = 680; // As in the viewBox.
+  const screens = [
+    { name: "Studio PC", x: 70, y: 30, w: 572, h: 322, from: LEFT, to: BETWEEN },
+    { name: "Work laptop", x: 718, y: 168, w: 344, h: 216, from: BETWEEN, to: LEFT + WIDTH },
+  ];
+  const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+  let file = { x: 190, y: 120 }, home = screens[0], held = null;
+
+  const raw = e => {
+    const r = stage.getBoundingClientRect();
+    return { x: LEFT + (e.clientX - r.left) / r.width * WIDTH, y: (e.clientY - r.top) / r.height * HEIGHT };
+  };
+  const screenAt = p => screens[p.x < BETWEEN ? 0 : 1];
+  // Leaving one screen at its edge means arriving at the edge of the next, at the same height.
+  const cross = p => {
+    const s = screenAt(p);
+    return {
+      x: s.x + clamp((p.x - s.from) / (s.to - s.from), 0, 1) * s.w,
+      y: s.y + clamp(p.y / HEIGHT, 0, 1) * s.h,
+    };
+  };
+  // A finger covers the exact spot it points at, so there the photo simply follows it.
+  const follow = p => {
+    const s = screenAt(p);
+    return { x: clamp(p.x, s.x, s.x + s.w), y: clamp(p.y, s.y, s.y + s.h) };
+  };
+  const put = (element, p) => element.setAttribute("transform", `translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})`);
+  const show = p => {
+    put(pointer, p);
+    if (held) put(photo, file = { x: p.x - held.x, y: p.y - held.y });
+  };
+  const take = p => {
+    if (Math.abs(p.x - file.x) > 60 || Math.abs(p.y - file.y) > 60) return false;
+    held = { x: p.x - file.x, y: p.y - file.y };
+    photo.style.opacity = 0.75;
+    return true;
+  };
+  const drop = p => {
+    if (!held) return;
+    const s = screens.find(s => p.x >= s.x && p.x <= s.x + s.w);
+    held = null;
+    photo.style.opacity = 1;
+    // Keep all of it visible, and the names of the computers readable.
+    put(photo, file = { x: clamp(file.x, s.x + 56, s.x + s.w - 56), y: clamp(file.y, s.y + 42, s.y + s.h - 132) });
+    if (s !== home) hint.textContent = `holiday.jpg is on ${s.name} now.`;
+    home = s;
+  };
+
+  let demo = 0;
+  const stopDemo = () => {
+    if (!demo) return;
+    cancelAnimationFrame(demo);
+    demo = 0;
+    if (held) drop({ x: file.x + held.x, y: file.y + held.y });
+  };
+  stage.classList.add("live");
+  stage.addEventListener("pointermove", e => {
+    if (e.pointerType === "touch" && !held) return;
+    stopDemo();
+    show((e.pointerType === "touch" ? follow : cross)(raw(e)));
+  });
+  stage.addEventListener("pointerdown", e => {
+    const touch = e.pointerType === "touch";
+    if (touch && !photo.contains(e.target)) return;
+    stopDemo();
+    const p = (touch ? follow : cross)(raw(e));
+    if (take(p)) {
+      stage.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    }
+    show(p);
+  });
+  // Without this, the finger would scroll the page or go back to the previous one.
+  photo.addEventListener("touchstart", e => e.preventDefault(), { passive: false });
+  for (const type of ["pointerup", "pointercancel"])
+    stage.addEventListener(type, e => drop((e.pointerType === "touch" ? follow : cross)(raw(e))));
+
+  // Shows it once by itself: fetch the photo and take it to the laptop.
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const path = [[0, 300, 235], [700, 152, 168], [950, 152, 168], [2300, 900, 150], [2600, 900, 150], [3200, 985, 250]];
+  const play = start => now => {
+    const t = now - start, i = path.findIndex(step => step[0] > t);
+    const at = i < 0 ? path.at(-1) : (() => {
+      const [a, b] = [path[i - 1], path[i]];
+      let k = (t - a[0]) / (b[0] - a[0]);
+      k = k * k * (3 - 2 * k);
+      return [0, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+    })();
+    const p = cross({ x: at[1], y: at[2] });
+    if (!held && t > 800 && t < 2400) { held = { x: p.x - file.x, y: p.y - file.y }; photo.style.opacity = 0.75; }
+    if (held && t >= 2450) { drop(p); }
+    show(p);
+    demo = i < 0 ? 0 : requestAnimationFrame(play(start));
+  };
+  new IntersectionObserver((entries, observer) => {
+    if (!entries[0].isIntersecting) return;
+    observer.disconnect();
+    setTimeout(() => { if (!stage.matches(":hover")) demo = requestAnimationFrame(now => play(now)(now)); }, 900);
+  }, { threshold: 0.6 }).observe(stage);
+})();
+</script>
+</body>
+</html>
