@@ -116,8 +116,20 @@ pub struct ClipOffer {
     pub token: u64,
     pub kinds: Vec<ClipKind>,
     pub text: Option<String>,
-    /// Came from a password manager or similar: keep it out of clipboard history.
+    /// Came from a password manager or similar, which asked to keep it on its own device.
     pub sensitive: bool,
+}
+
+impl ClipOffer {
+    /// What other devices may know about it. If it is private, only that something was
+    /// copied, so that they do not go on offering what was copied before.
+    pub fn without_private(mut self) -> Self {
+        if self.sensitive {
+            self.kinds.clear();
+            self.text = None;
+        }
+        self
+    }
 }
 
 /// Messages on the bulk link. `id` names one transfer; several can be interleaved.
@@ -156,4 +168,22 @@ pub enum Bulk {
     Stop {
         id: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_contents_are_not_offered() {
+        let offer = |sensitive| ClipOffer {
+            token: 1,
+            kinds: vec![ClipKind::Text, ClipKind::Html],
+            text: Some("hunter2".into()),
+            sensitive,
+        };
+        assert_eq!(offer(false).without_private(), offer(false));
+        let private = offer(true).without_private();
+        assert!(private.kinds.is_empty() && private.text.is_none());
+    }
 }

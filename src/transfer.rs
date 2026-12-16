@@ -217,6 +217,7 @@ pub struct Incoming {
     pub progress: Arc<Progress>,
     root: PathBuf,
     memory: Vec<u8>,
+    memory_limit: u64,
     open: Option<OpenFile>,
     /// Top-level names as sent, and where they ended up.
     tops: HashMap<String, PathBuf>,
@@ -231,11 +232,13 @@ struct OpenFile {
 }
 
 impl Incoming {
-    pub fn new(progress: Arc<Progress>, root: PathBuf) -> Self {
+    /// `memory_limit` is how much may arrive that is not a file.
+    pub fn new(progress: Arc<Progress>, root: PathBuf, memory_limit: u64) -> Self {
         Self {
             progress,
             root,
             memory: vec![],
+            memory_limit,
             open: None,
             tops: HashMap::new(),
         }
@@ -271,7 +274,7 @@ impl Incoming {
         let Some(open) = &mut self.open else {
             ensure!(self.tops.is_empty(), "data without a file");
             ensure!(
-                (self.memory.len() + bytes.len()) as u64 <= MAX_IN_MEMORY,
+                (self.memory.len() + bytes.len()) as u64 <= self.memory_limit,
                 "too large"
             );
             self.memory.extend_from_slice(bytes);
@@ -432,7 +435,7 @@ mod tests {
         send_files(plan, &Progress::new(1, String::new(), 200_000), &tx).unwrap();
 
         let progress = Progress::new(1, String::new(), 200_000);
-        let mut incoming = Incoming::new(progress.clone(), to.clone());
+        let mut incoming = Incoming::new(progress.clone(), to.clone(), 0);
         while !apply(&mut incoming, rx.recv().unwrap()).unwrap() {}
         assert_eq!(
             incoming.finish().unwrap(),
@@ -463,7 +466,7 @@ mod tests {
             "...",
             "",
         ];
-        let mut incoming = Incoming::new(Progress::new(1, String::new(), 0), root.clone());
+        let mut incoming = Incoming::new(Progress::new(1, String::new(), 0), root.clone(), 0);
         for path in hostile {
             let resolved = incoming.resolve(path).unwrap();
             let rest = resolved.strip_prefix(&root).expect(path);
@@ -487,15 +490,27 @@ mod tests {
     }
 
     #[test]
+    fn memory_is_limited() {
+        let incoming = |limit| {
+            let progress = Progress::new(1, String::new(), 10);
+            Incoming::new(progress, temp_dir(), limit)
+        };
+        assert!(incoming(0).data(b"x").is_err(), "nobody asked for this");
+        let mut paste = incoming(4);
+        paste.data(b"1234").unwrap();
+        assert!(paste.data(b"5").is_err());
+    }
+
+    #[test]
     fn lying_about_sizes_is_refused_and_leaves_nothing_behind() {
         let root = temp_dir();
-        let mut incoming = Incoming::new(Progress::new(1, String::new(), 10), root.clone());
+        let mut incoming = Incoming::new(Progress::new(1, String::new(), 10), root.clone(), 0);
         incoming.file("a.txt", 5, 0).unwrap();
         assert!(incoming.data(&[0; 6]).is_err());
         drop(incoming);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 
-        let mut incoming = Incoming::new(Progress::new(1, String::new(), 10), root.clone());
+        let mut incoming = Incoming::new(Progress::new(1, String::new(), 10), root.clone(), 0);
         assert!(incoming.data(&[0; 11]).is_err());
         fs::remove_dir_all(root).unwrap();
     }

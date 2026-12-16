@@ -690,7 +690,7 @@ impl platform::Handler for Arc<Engine> {
     fn copied(&self, offer: ClipOffer) {
         if self.config().settings.share_clipboard {
             *self.clip_source.lock().unwrap() = None;
-            self.broadcast(&Msg::Clipboard(offer), None);
+            self.broadcast(&Msg::Clipboard(offer.without_private()), None);
         }
     }
 

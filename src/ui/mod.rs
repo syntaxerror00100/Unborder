@@ -65,7 +65,7 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
     });
 
     let builder = ViewportBuilder::default()
-        .with_title("Unborder")
+        .with_title(concat!("Unborder ", env!("CARGO_PKG_VERSION")))
         .with_inner_size([820.0, 600.0])
         .with_min_inner_size([560.0, 460.0]);
     window::run(ctx, builder, |ui| window.show(ui))

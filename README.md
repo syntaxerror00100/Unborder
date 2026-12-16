@@ -52,6 +52,8 @@ very corners of the screen, so it does not leave by accident.
 - Programs that run as administrator can only be controlled if you chose that option in the
   installer. Run the installer again to change it.
 - Files can be copied, pasted and sent, but not dragged from one screen to another.
+- Passwords copied from a password manager stay on that computer, if it marks them as private.
+  Most do.
 - Pasting is limited to 256 MB of text or image data. Files have no limit.
 - Controlling other computers from inside a virtual machine or a remote session is not
   reliable. The other way round works.

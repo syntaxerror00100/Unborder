@@ -74,7 +74,8 @@ cursor. If the program ends unexpectedly, that window disappears and the pointer
 
 Copying only announces what is available. The contents are fetched when something is pasted,
 so copying a large file costs nothing until it is needed. Short text is sent right away.
-Contents that a password manager marks as private keep that mark.
+Contents that a program marks as private, as password managers do, never leave the device.
+The others only learn that something was copied, and empty their clipboard.
 
 ## The window
 

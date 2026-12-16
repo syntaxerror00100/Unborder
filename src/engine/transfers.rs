@@ -49,6 +49,7 @@ impl Engine {
         if !self.config().settings.share_clipboard {
             return;
         }
+        let offer = offer.without_private();
         {
             let mut source = self.clip_source.lock().unwrap();
             if source.is_some_and(|(token, _)| token == offer.token) {
@@ -278,19 +279,22 @@ impl Engine {
         let progress = Progress::new(id, clean_name(&label), total);
         let is_paste = {
             let mut pulls = self.pulls.lock().unwrap();
-            let pull = pulls.get_mut(&id).filter(|p| p.from == from);
+            let pull = pulls.get_mut(&id);
+            let pull = pull.filter(|p| p.from == from && p.progress.is_none());
             pull.map(|p| p.progress = Some(progress.clone())).is_some()
         };
-        let root = if is_paste {
+        let (root, memory_limit) = if is_paste {
             if total > MAX_IN_MEMORY {
                 let name = self.name_of(from);
                 let hint = format!("Use Send files on {name} instead.");
                 platform::notify("This is too large to paste", &hint);
                 bail!("too large to paste");
             }
-            self.dir.join(PASTE_FOLDER).join(format!("{id:016x}"))
+            let root = self.dir.join(PASTE_FOLDER).join(format!("{id:016x}"));
+            (root, MAX_IN_MEMORY)
         } else {
-            self.received_dir()
+            // Nobody asked for this, so it can only be files.
+            (self.received_dir(), 0)
         };
         // Only files have a label. Other clipboard contents are not worth showing.
         if !label.is_empty() {
@@ -302,7 +306,7 @@ impl Engine {
             self.transfers.lock().unwrap().push(transfer);
             self.refresh();
         }
-        active.insert(id, Incoming::new(progress, root));
+        active.insert(id, Incoming::new(progress, root, memory_limit));
         Ok(())
     }
 

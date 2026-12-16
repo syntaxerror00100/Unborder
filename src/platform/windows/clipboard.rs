@@ -139,6 +139,9 @@ pub fn read(token: u64, kind: ClipKind) -> Option<Received> {
         return None;
     }
     let _open = Open::new(null_mut())?;
+    if is_private() {
+        return None; // Copied a moment ago and not announced yet.
+    }
     match kind {
         ClipKind::Text => read_text().map(|t| Received::Bytes(t.into_bytes())),
         ClipKind::Files => Some(Received::Files(read_files())),
@@ -183,7 +186,7 @@ fn announce_copy(hwnd: HWND) {
         token: random_u64(),
         kinds,
         text: text.filter(|t| t.len() <= INLINE_TEXT),
-        sensitive: has(registered("ExcludeClipboardContentFromMonitorProcessing")),
+        sensitive: is_private(),
     };
     drop(_open);
     CURRENT.store(offer.token, Relaxed);
@@ -198,10 +201,6 @@ fn accept_offer(hwnd: HWND, offer: ClipOffer) {
     let Some(_open) = Open::new(hwnd) else { return };
     unsafe {
         EmptyClipboard();
-        if offer.sensitive {
-            let marker = registered("ExcludeClipboardContentFromMonitorProcessing");
-            put(marker, &[0]);
-        }
         for kind in &offer.kinds {
             match (kind, &offer.text) {
                 (ClipKind::Text, Some(text)) => put_text(text),
@@ -258,6 +257,15 @@ impl Drop for Open {
     fn drop(&mut self) {
         unsafe { CloseClipboard() };
     }
+}
+
+/// Whether the program that copied this asked to keep it on this device. Password managers
+/// do. The clipboard must be open.
+fn is_private() -> bool {
+    let excluded = registered("ExcludeClipboardContentFromMonitorProcessing");
+    let excluded = unsafe { IsClipboardFormatAvailable(excluded) } != 0;
+    let shareable = read_bytes(registered("CanUploadToCloudClipboard"));
+    excluded || shareable.is_some_and(|value| value.starts_with(&[0; 4]))
 }
 
 fn read_bytes(format: u32) -> Option<Vec<u8>> {
