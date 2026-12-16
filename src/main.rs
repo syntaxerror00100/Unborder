@@ -12,10 +12,15 @@ use std::{
 };
 use unborder::{config::Config, engine::Engine, ipc, log, platform, ui};
 
+/// Set this to run a separate copy with its own identity, for example for testing.
+const HOME: &str = "UNBORDER_HOME";
+/// This file exists while a window is waiting for the background process to start.
+const WANTED: &str = "wanted";
+
 fn main() {
     platform::init();
-    // Set this to run a separate copy with its own identity, for example for testing.
-    let dir = env::var_os("UNBORDER_HOME").map_or_else(platform::data_dir, PathBuf::from);
+    let home = env::var_os(HOME);
+    let dir = home.map_or_else(platform::data_dir, PathBuf::from);
     let result = match env::args().nth(1).as_deref() {
         Some("--background") => run_background(&dir, false),
         Some("--sign-in") => run_background(&dir, true),
@@ -34,7 +39,8 @@ fn run_background(dir: &Path, at_sign_in: bool) -> Result<()> {
         return Ok(()); // Already running.
     }
     log::start(dir);
-    if at_sign_in && !Config::load(dir)?.0.settings.start_at_sign_in {
+    let wanted = std::fs::remove_file(dir.join(WANTED)).is_ok();
+    if at_sign_in && !wanted && !Config::load(dir)?.0.settings.start_at_sign_in {
         return Ok(());
     }
     let engine = Engine::start(dir, platform::input::desktop())?;
@@ -52,10 +58,16 @@ fn show_window(dir: &Path) -> Result<()> {
     platform::allow_focus_handover();
     let mut connection = ipc::connect(dir);
     if connection.is_err() {
-        Command::new(env::current_exe()?)
-            .arg("--background")
-            .spawn()?;
-        for _ in 0..100 {
+        std::fs::create_dir_all(dir)?;
+        File::create(dir.join(WANTED))?;
+        let started = env::var_os(HOME).is_none() && platform::start_as_installed();
+        for attempt in 0..150 {
+            // If that did not help after 3 seconds, start it without special rights.
+            if attempt == if started { 60 } else { 0 } {
+                Command::new(env::current_exe()?)
+                    .arg("--background")
+                    .spawn()?;
+            }
             sleep(Duration::from_millis(50));
             connection = ipc::connect(dir);
             if connection.is_ok() {

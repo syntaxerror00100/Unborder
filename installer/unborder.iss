@@ -105,6 +105,9 @@ begin
   Action.Path := ExpandConstant('{app}\unborder.exe');
   Action.Arguments := '--sign-in';
   Task := Service.GetFolder('\').RegisterTaskDefinition('Unborder', Task, 6, Unassigned, Unassigned, 4, Unassigned);
+  { Everybody may start it, so that Unborder has the same rights when it is opened again after
+    quitting. Only administrators may change it. }
+  Task.SetSecurityDescriptor('D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;BU)', 0);
   Task.Run(Unassigned);
 end;
 

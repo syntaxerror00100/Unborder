@@ -59,6 +59,9 @@ pub struct Engine {
     pulls: Mutex<HashMap<u64, transfers::Pull>>,
     /// Token of the current clipboard offer, and the device it came from.
     clip_source: Mutex<Option<(u64, DeviceId)>>,
+    /// The same for files being dragged here.
+    drag_source: Mutex<Option<(u64, DeviceId)>>,
+    dragged: (Mutex<Option<transfers::Dragged>>, Condvar),
     window: view::Window,
     /// Set to make `maintain` look for devices right away.
     look: (Mutex<bool>, Condvar),
@@ -123,6 +126,8 @@ impl Engine {
             transfers: Default::default(),
             pulls: Default::default(),
             clip_source: Default::default(),
+            drag_source: Default::default(),
+            dragged: Default::default(),
             window: Default::default(),
             look: Default::default(),
             greeting: 0.into(),
@@ -621,6 +626,17 @@ impl Engine {
                 self.refresh();
             }
             Msg::Clipboard(offer) => self.offered(id, offer),
+            Msg::Drag { token, x, y } => {
+                *self.drag_source.lock().unwrap() = Some((token, id));
+                if platform::drag::begin(token, (x, y)) {
+                    let press = Input::Button {
+                        button: Button::Left,
+                        down: true,
+                    };
+                    held.track(press);
+                    platform::input::inject(press);
+                }
+            }
             Msg::Lock => platform::lock_screen(),
             Msg::Unpair => {
                 let name = self.name_of(id);
@@ -669,11 +685,14 @@ impl Engine {
 
 impl platform::Handler for Arc<Engine> {
     fn input(&self, event: Event) -> Outcome {
-        let outcome = self
-            .router
-            .lock()
-            .unwrap()
-            .handle(event, platform::input::is_pointer_confined);
+        let outcome = self.router.lock().unwrap().handle(
+            event,
+            platform::input::is_pointer_confined,
+            platform::drag::is_dragging,
+        );
+        if let Some((to, token)) = outcome.drag {
+            *self.dragged.0.lock().unwrap() = Some(transfers::Dragged::new(to, token));
+        }
         if outcome.swallow {
             self.stay_awake();
         }
@@ -696,6 +715,13 @@ impl platform::Handler for Arc<Engine> {
 
     fn paste(&self, token: u64, kind: ClipKind) -> Option<Received> {
         self.fetch(token, kind)
+    }
+
+    fn dragged_out(&self, files: Vec<PathBuf>) {
+        if let Some(dragged) = self.dragged.0.lock().unwrap().as_mut() {
+            dragged.files = Some(files);
+        }
+        self.dragged.1.notify_all();
     }
 
     fn screens_changed(&self) {
@@ -756,6 +782,9 @@ impl Held {
     }
 
     fn release(&mut self) {
+        if self.buttons.contains(&Button::Left) {
+            platform::drag::cancel(); // Otherwise this would drop the files.
+        }
         for key in self.keys.drain() {
             platform::input::inject(Input::Key { key, down: false });
         }

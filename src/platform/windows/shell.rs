@@ -3,6 +3,7 @@
 use super::{copy_wide, is_elevated, wide};
 use crate::platform::Handler;
 use std::{
+    os::windows::process::CommandExt,
     path::Path,
     process::Command,
     ptr::{null, null_mut},
@@ -17,6 +18,7 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
         Shutdown::LockWorkStation,
+        Threading::CREATE_NO_WINDOW,
     },
     UI::{
         Shell::{
@@ -194,6 +196,16 @@ pub fn launch_window() {
     if let Err(e) = command.spawn() {
         crate::log!("opening the window failed: {e}");
     }
+}
+
+/// Starts the background process the way the installer has set it up, which can be with
+/// administrator rights. False if there is no such setup.
+pub fn start_as_installed() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/run", "/tn", "Unborder"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Lets another process of ours come to the front. Only the foreground process may do this.

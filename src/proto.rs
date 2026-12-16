@@ -4,7 +4,7 @@ use crate::{geometry::Desktop, layout::Layout};
 use serde::{Deserialize, Serialize};
 
 /// Bump when a change would confuse an older version.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// First message on every link.
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +96,13 @@ pub enum Msg {
     Lock,
     Unpair,
     Name(String),
+    /// Follows `Enter`: the pointer brings files along. Their names and contents can be
+    /// fetched like those of a clipboard offer, once they are dropped.
+    Drag {
+        token: u64,
+        x: i32,
+        y: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

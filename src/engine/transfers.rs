@@ -34,8 +34,28 @@ pub struct Transfer {
 /// Clipboard contents on their way here.
 pub struct Pull {
     pub from: DeviceId,
+    /// How many bytes may arrive.
+    limit: u64,
     done: mpsc::Sender<Option<Received>>,
     progress: Option<Arc<Progress>>,
+}
+
+/// Files on their way to another device with the pointer.
+pub struct Dragged {
+    to: DeviceId,
+    token: u64,
+    /// Only known once they have been let go.
+    pub files: Option<Vec<PathBuf>>,
+}
+
+impl Dragged {
+    pub fn new(to: DeviceId, token: u64) -> Self {
+        Self {
+            to,
+            token,
+            files: None,
+        }
+    }
 }
 
 type Active = HashMap<u64, Incoming>;
@@ -61,10 +81,19 @@ impl Engine {
         platform::clipboard::set_offer(offer);
     }
 
-    /// Fetches what another device offered. Blocks the program that is pasting.
+    /// Fetches what another device offered, or what was dragged here from it. Blocks the
+    /// program that is asking.
     pub(super) fn fetch(&self, token: u64, kind: ClipKind) -> Option<Received> {
-        let source = *self.clip_source.lock().unwrap();
-        let (_, from) = source.filter(|(current, _)| *current == token)?;
+        let is_it = |source: &(u64, DeviceId)| source.0 == token;
+        let dragged = self.drag_source.lock().unwrap().filter(is_it);
+        let copied = self.clip_source.lock().unwrap().filter(is_it);
+        let (_, from) = dragged.or(copied)?;
+        // The system gives up on programs that take too long to paste.
+        let limit = if dragged.is_some() {
+            u64::MAX
+        } else {
+            MAX_IN_MEMORY
+        };
         let bulk = self.bulk_of(from)?;
         let id = random_u64();
         let (done, result) = mpsc::channel();
@@ -72,6 +101,7 @@ impl Engine {
             id,
             Pull {
                 from,
+                limit,
                 done,
                 progress: None,
             },
@@ -103,6 +133,9 @@ impl Engine {
         let Some(bulk) = self.bulk_of(to) else { return };
         self.spawn("clipboard-send", move |e| {
             let send = || -> Result<()> {
+                if let Some(files) = e.dragged_files(to, token) {
+                    return e.send_plan(to, id, Plan::new(&files?)?, &bulk);
+                }
                 ensure!(
                     e.config().settings.share_clipboard,
                     "clipboard sharing is off"
@@ -117,6 +150,29 @@ impl Engine {
                 let _ = bulk.send(Bulk::Stop { id });
             }
         });
+    }
+
+    /// The files that were dragged to this device, if that is what `token` refers to. They
+    /// are let go here and there at the same time, so it can take a moment to learn them.
+    fn dragged_files(&self, to: DeviceId, token: u64) -> Option<Result<Vec<PathBuf>>> {
+        let (dragged, changed) = &self.dragged;
+        let is_it =
+            |d: &Option<Dragged>| d.as_ref().is_some_and(|d| d.to == to && d.token == token);
+        let dragged = dragged.lock().unwrap();
+        if !is_it(&dragged) {
+            return None;
+        }
+        let (dragged, _) = changed
+            .wait_timeout_while(dragged, Duration::from_secs(1), |d| {
+                is_it(d) && d.as_ref().is_some_and(|d| d.files.is_none())
+            })
+            .unwrap();
+        let files = dragged.as_ref().and_then(|d| d.files.clone());
+        Some(
+            files
+                .filter(|_| is_it(&dragged))
+                .context("these are not files"),
+        )
     }
 
     // -----------------------------------------------------------------------------------
@@ -277,14 +333,17 @@ impl Engine {
             "unexpected transfer"
         );
         let progress = Progress::new(id, clean_name(&label), total);
-        let is_paste = {
+        let limit = {
             let mut pulls = self.pulls.lock().unwrap();
             let pull = pulls.get_mut(&id);
             let pull = pull.filter(|p| p.from == from && p.progress.is_none());
-            pull.map(|p| p.progress = Some(progress.clone())).is_some()
+            pull.map(|p| {
+                p.progress = Some(progress.clone());
+                p.limit
+            })
         };
-        let (root, memory_limit) = if is_paste {
-            if total > MAX_IN_MEMORY {
+        let (root, memory_limit) = if let Some(limit) = limit {
+            if total > limit {
                 let name = self.name_of(from);
                 let hint = format!("Use Send files on {name} instead.");
                 platform::notify("This is too large to paste", &hint);

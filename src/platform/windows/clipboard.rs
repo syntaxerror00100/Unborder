@@ -231,7 +231,11 @@ fn render(format: u32) {
             put_text(&String::from_utf8_lossy(&bytes));
         }
         Some(Received::Bytes(bytes)) if kind != ClipKind::Files => put(format, &bytes),
-        Some(Received::Files(files)) if kind == ClipKind::Files => put_files(&files),
+        Some(Received::Files(files)) if kind == ClipKind::Files => {
+            if let Some(list) = file_list(&files) {
+                unsafe { SetClipboardData(CF_HDROP as u32, list) };
+            }
+        }
         _ => {}
     }
 }
@@ -297,11 +301,14 @@ fn read_text() -> Option<String> {
 }
 
 fn read_files() -> Vec<PathBuf> {
+    files_in(unsafe { GetClipboardData(CF_HDROP as u32) })
+}
+
+pub(super) fn files_in(drop: HDROP) -> Vec<PathBuf> {
+    if drop.is_null() {
+        return vec![];
+    }
     unsafe {
-        let drop: HDROP = GetClipboardData(CF_HDROP as u32);
-        if drop.is_null() {
-            return vec![];
-        }
         let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
         (0..count)
             .map(|i| {
@@ -314,6 +321,18 @@ fn read_files() -> Vec<PathBuf> {
 }
 
 fn put(format: u32, bytes: &[u8]) {
+    let Some(handle) = allocate(bytes) else {
+        return;
+    };
+    unsafe {
+        // On success the system takes ownership of the memory.
+        if SetClipboardData(format, handle).is_null() {
+            GlobalFree(handle);
+        }
+    }
+}
+
+fn allocate(bytes: &[u8]) -> Option<HGLOBAL> {
     unsafe {
         let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
         let data = if handle.is_null() {
@@ -322,15 +341,12 @@ fn put(format: u32, bytes: &[u8]) {
             GlobalLock(handle)
         };
         if data.is_null() {
-            return;
+            return None;
         }
         data.cast::<u8>()
             .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         GlobalUnlock(handle);
-        // On success the system takes ownership of the memory.
-        if SetClipboardData(format, handle).is_null() {
-            GlobalFree(handle);
-        }
+        Some(handle)
     }
 }
 
@@ -339,7 +355,8 @@ fn put_text(text: &str) {
     put(CF_UNICODETEXT as u32, &bytes);
 }
 
-fn put_files(files: &[PathBuf]) {
+/// A list of files the way programs expect it.
+pub(super) fn file_list(files: &[PathBuf]) -> Option<HGLOBAL> {
     let header = DROPFILES {
         pFiles: size_of::<DROPFILES>() as u32,
         fWide: 1,
@@ -356,5 +373,5 @@ fn put_files(files: &[PathBuf]) {
         );
     }
     bytes.extend([0, 0]);
-    put(CF_HDROP as u32, &bytes);
+    allocate(&bytes)
 }

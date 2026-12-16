@@ -12,6 +12,12 @@ There is one program with two roles.
   cannot interrupt the mouse. They talk over a local connection, protected by a token that
   only the same user can read.
 
+The background process runs as administrator unless that was turned off in the installer. The
+system shields administrator programs from all others: with normal rights, other devices
+could not control them, and the pointer could not leave this device while one is in front. The
+sign-in task that the installer creates starts it this way. The window always runs with
+normal rights, so that files can be dropped on it.
+
 | File | What it does |
 | --- | --- |
 | `router.rs` | Decides where each input event goes. Pure logic, no system calls. |
@@ -77,6 +83,13 @@ so copying a large file costs nothing until it is needed. Short text is sent rig
 Contents that a program marks as private, as password managers do, never leave the device.
 The others only learn that something was copied, and empty their clipboard.
 
+## Dragging files
+
+When something is dragged past the edge, the drag goes on under the invisible window
+mentioned above until the button is released. The system then tells that window which files
+they were. Meanwhile the other device starts a drag of its own at the pointer, so the files
+can be dropped on anything there. Their contents are fetched the same way as when pasting.
+
 ## The window
 
 The window is drawn by the processor (`ui/raster.rs`), not the graphics card. It is small and
@@ -86,7 +99,7 @@ of memory, and leaves the window empty on computers without a suitable driver.
 ## Supporting another operating system
 
 1. Add a folder next to `src/platform/windows` with the same public functions: `input`,
-   `clipboard`, and the small ones from `mod.rs` and `shell.rs`.
+   `clipboard`, `drag`, and the small ones from `mod.rs` and `shell.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`

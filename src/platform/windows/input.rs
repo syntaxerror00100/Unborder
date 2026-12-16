@@ -39,7 +39,7 @@ const OURS: usize = 0x554E_4252;
 const WM_REHOOK: u32 = WM_APP + 1;
 const MONITORINFOF_PRIMARY: u32 = 1;
 
-static HANDLER: OnceLock<Arc<dyn Handler>> = OnceLock::new();
+pub(super) static HANDLER: OnceLock<Arc<dyn Handler>> = OnceLock::new();
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static COVER: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 
@@ -245,6 +245,10 @@ unsafe fn create_cover() -> HWND {
                 SetCursor(null_mut());
                 return 1;
             }
+            if msg == WM_DROPFILES {
+                super::drag::dropped_on_cover(w as _);
+                return 0;
+            }
             DefWindowProcW(hwnd, msg, w, l)
         }
     }
@@ -258,6 +262,7 @@ unsafe fn create_cover() -> HWND {
             ..std::mem::zeroed()
         });
         let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let style = style | WS_EX_ACCEPTFILES;
         let cover = CreateWindowExW(
             style,
             class.as_ptr(),
@@ -273,21 +278,29 @@ unsafe fn create_cover() -> HWND {
             null(),
         );
         SetLayeredWindowAttributes(cover, 0, 1, LWA_ALPHA);
+        // Programs with fewer rights than ours may drop files here, too.
+        const WM_COPYGLOBALDATA: u32 = 0x49;
+        for message in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+            ChangeWindowMessageFilterEx(cover, message, MSGFLT_ALLOW, null_mut());
+        }
         cover
     }
 }
 
 pub fn set_pointer(pointer: Pointer) {
     let cover = COVER.load(Relaxed);
+    let hide_at = |x, y| unsafe {
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        SetWindowPos(cover, HWND_TOPMOST, x - 2, y - 2, 5, 5, flags);
+        SetCursorPos(x, y);
+    };
     unsafe {
         match pointer {
             Pointer::Hide => {
                 let (x, y) = desktop().center();
-                let (x, y) = (x as i32, y as i32);
-                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-                SetWindowPos(cover, HWND_TOPMOST, x - 2, y - 2, 5, 5, flags);
-                SetCursorPos(x, y);
+                hide_at(x as i32, y as i32);
             }
+            Pointer::HideAt(x, y) => hide_at(x, y),
             Pointer::ShowAt(x, y) => {
                 SetCursorPos(x, y);
                 ShowWindowAsync(cover, SW_HIDE);

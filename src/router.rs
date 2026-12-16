@@ -6,7 +6,7 @@
 
 use crate::{
     geometry::{Desktop, Point, Side},
-    id::DeviceId,
+    id::{DeviceId, random_u64},
     layout::Layout,
     outbox::Outbox,
     proto::{Button, Input, Key, Msg},
@@ -44,11 +44,15 @@ pub struct Outcome {
     pub swallow: bool,
     pub pointer: Option<Pointer>,
     pub lock_all: bool,
+    /// Files are being dragged to this device. The number identifies them there.
+    pub drag: Option<(DeviceId, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pointer {
     Hide,
+    /// Without moving it away, because a drag is going on.
+    HideAt(i32, i32),
     ShowAt(i32, i32),
 }
 
@@ -56,11 +60,13 @@ const PASS: Outcome = Outcome {
     swallow: false,
     pointer: None,
     lock_all: false,
+    drag: None,
 };
 const SWALLOW: Outcome = Outcome {
     swallow: true,
     pointer: None,
     lock_all: false,
+    drag: None,
 };
 
 struct Peer {
@@ -80,6 +86,8 @@ enum Held {
     Key(u16, bool),
 }
 
+const LEFT: Held = Held::Button(Button::Left);
+
 pub struct Router {
     me: DeviceId,
     desktop: Desktop,
@@ -93,6 +101,9 @@ pub struct Router {
     held_here: HashSet<Held>,
     /// Pressed while the pointer was on another device.
     held_there: HashSet<Held>,
+    /// Identifies what is being dragged across devices, while the left button is held. It
+    /// was pressed here, so its release ends the drag here, and drops the files there.
+    dragging: Option<u64>,
     pub switch_at_edges: bool,
 }
 
@@ -107,6 +118,7 @@ impl Router {
             focus: Focus::Here,
             held_here: HashSet::new(),
             held_there: HashSet::new(),
+            dragging: None,
             switch_at_edges,
         }
     }
@@ -151,11 +163,19 @@ impl Router {
     pub fn forget_held(&mut self) {
         self.held_here.clear();
         self.held_there.clear();
+        self.dragging = None;
     }
 
-    pub fn handle(&mut self, event: Event, confined: impl Fn() -> bool) -> Outcome {
+    /// `confined` tells whether a program is holding the pointer inside its window, and
+    /// `dragging` whether something is being dragged that could be dropped elsewhere.
+    pub fn handle(
+        &mut self,
+        event: Event,
+        confined: impl Fn() -> bool,
+        dragging: impl Fn() -> bool,
+    ) -> Outcome {
         match event {
-            Event::Move { from, to } => self.on_move(from, to, confined),
+            Event::Move { from, to } => self.on_move(from, to, confined, dragging),
             Event::Button { button, down } => {
                 self.on_press(Held::Button(button), down, Input::Button { button, down })
             }
@@ -184,22 +204,29 @@ impl Router {
         from: (i32, i32),
         to: (i32, i32),
         confined: impl Fn() -> bool,
+        dragging: impl Fn() -> bool,
     ) -> Outcome {
         let from = (from.0 as f64, from.1 as f64);
         let to = (to.0 as f64, to.1 as f64);
-        // Dragging something to the edge of the screen must not carry it off.
-        let can_switch = self.switch_at_edges && !self.is_button_held();
-
         let Focus::On { id, at } = self.focus else {
-            if can_switch
+            if self.switch_at_edges
                 && let Some(side) = self.desktop.exit(from, to)
                 && let Some(next) = self.neighbor(self.me, side)
+                && self.may_leave(dragging)
                 && !confined()
             {
                 self.left_at = self.desktop.clamp(from);
                 let fraction = self.desktop.fraction(side, self.left_at);
-                let pointer = self.go_to(next, |desktop| desktop.entry(side, fraction));
-                return Outcome { pointer, ..SWALLOW };
+                let mut pointer = self.go_to(next, |desktop| desktop.entry(side, fraction));
+                if self.dragging.is_some() {
+                    let (x, y) = self.left_at;
+                    pointer = Some(Pointer::HideAt(x as i32, y as i32));
+                }
+                return Outcome {
+                    pointer,
+                    drag: self.dragging.map(|token| (next, token)),
+                    ..SWALLOW
+                };
             }
             return PASS;
         };
@@ -217,7 +244,8 @@ impl Router {
             at.1 + (to.1 - from.1) * speed,
         );
 
-        if can_switch
+        if self.switch_at_edges
+            && (self.dragging.is_some() || !self.is_button_held())
             && let Some(side) = peer.desktop.exit(at, target)
             && let Some(next) = self.neighbor(id, side)
         {
@@ -227,7 +255,12 @@ impl Router {
             } else {
                 self.go_to(next, |desktop| desktop.entry(side, fraction))
             };
-            return Outcome { pointer, ..SWALLOW };
+            let drag = self.dragging.filter(|_| next != self.me);
+            return Outcome {
+                pointer,
+                drag: drag.map(|token| (next, token)),
+                ..SWALLOW
+            };
         }
 
         let at = peer.desktop.clamp(target);
@@ -243,6 +276,9 @@ impl Router {
         if self.held_here.contains(&held) {
             if !down {
                 self.held_here.remove(&held);
+                if held == LEFT && self.dragging.take().is_some() {
+                    self.send(Msg::Input(input));
+                }
                 return PASS;
             }
             // Key repeat for a key that was already down when the pointer moved away.
@@ -338,6 +374,10 @@ impl Router {
             x: at.0 as i32,
             y: at.1 as i32,
         });
+        if let Some(token) = self.dragging {
+            let (x, y) = (at.0 as i32, at.1 as i32);
+            self.send(Msg::Drag { token, x, y });
+        }
         was_here.then_some(Pointer::Hide)
     }
 
@@ -348,6 +388,18 @@ impl Router {
         self.send(Msg::Leave);
         self.focus = Focus::Here;
         Some(Pointer::ShowAt(at.0 as i32, at.1 as i32))
+    }
+
+    /// Dragging a window or selecting text must not carry the pointer off, but files can be
+    /// taken along.
+    fn may_leave(&mut self, dragging: impl Fn() -> bool) -> bool {
+        if !self.is_button_held() {
+            return true;
+        }
+        if self.dragging.is_none() && self.held_here.contains(&LEFT) && dragging() {
+            self.dragging = Some(random_u64());
+        }
+        self.dragging.is_some()
     }
 
     fn is_button_held(&self) -> bool {
@@ -391,6 +443,7 @@ mod tests {
         router: Router,
         b: Arc<Outbox>,
         c: Arc<Outbox>,
+        dragging: bool,
     }
 
     /// A, B and C in a row, seen from A.
@@ -402,12 +455,19 @@ mod tests {
         let (b, c) = (Arc::new(Outbox::default()), Arc::new(Outbox::default()));
         router.set_peer(B, b.clone(), desktop(2560, 1440, 1.0));
         router.set_peer(C, c.clone(), desktop(1000, 1000, 2.0));
-        Rig { router, b, c }
+        Rig {
+            router,
+            b,
+            c,
+            dragging: false,
+        }
     }
 
     impl Rig {
         fn go(&mut self, from: (i32, i32), to: (i32, i32)) -> Outcome {
-            self.router.handle(Event::Move { from, to }, || false)
+            let dragging = self.dragging;
+            self.router
+                .handle(Event::Move { from, to }, || false, || dragging)
         }
         /// Relative movement while the local pointer is parked.
         fn push(&mut self, dx: i32, dy: i32) -> Outcome {
@@ -419,7 +479,8 @@ mod tests {
                 scan: 1,
                 extended: false,
             };
-            self.router.handle(Event::Key { key, down }, || false)
+            self.router
+                .handle(Event::Key { key, down }, || false, || false)
         }
         fn button(&mut self, down: bool) -> Outcome {
             self.router.handle(
@@ -427,6 +488,7 @@ mod tests {
                     button: Button::Left,
                     down,
                 },
+                || false,
                 || false,
             )
         }
@@ -501,11 +563,55 @@ mod tests {
             from: (1919, 540),
             to: (1930, 540),
         };
-        assert_eq!(r.router.handle(e, || true), PASS);
+        assert_eq!(r.router.handle(e, || true, || false), PASS);
         r.button(true);
         assert_eq!(r.go((1919, 540), (1930, 540)), PASS);
         r.button(false);
         assert!(r.go((1919, 540), (1930, 540)).swallow);
+    }
+
+    #[test]
+    fn files_are_dragged_along() {
+        let mut r = rig();
+        r.button(true);
+        r.dragging = true;
+        let out = r.go((1919, 540), (1930, 540));
+        assert_eq!(out.pointer, Some(Pointer::HideAt(1919, 540)));
+        let Some((B, token)) = out.drag else {
+            panic!("{out:?}")
+        };
+        let enter = Msg::Enter { x: 0, y: 720 };
+        let drag = Msg::Drag {
+            token,
+            x: 0,
+            y: 720,
+        };
+        assert_eq!(drain(&r.b), [enter.clone(), drag.clone()]);
+
+        // Coming back takes the files away again.
+        assert!(r.push(-50, 0).drag.is_none());
+        assert_eq!(drain(&r.b), [Msg::Leave]);
+        r.go((1919, 540), (1930, 540));
+        assert_eq!(drain(&r.b), [enter, drag]);
+
+        // On to the third device.
+        r.push(2559, 0);
+        assert_eq!(r.push(50, 0).drag, Some((C, token)));
+        assert_eq!(drain(&r.b).last(), Some(&Msg::Leave));
+        assert!(matches!(
+            drain(&r.c)[..],
+            [Msg::Enter { .. }, Msg::Drag { .. }]
+        ));
+
+        // The release ends the drag here and drops the files there.
+        assert_eq!(r.button(false), PASS);
+        let release = Input::Button {
+            button: Button::Left,
+            down: false,
+        };
+        assert_eq!(drain(&r.c), [Msg::Input(release)]);
+        assert_eq!(r.button(true), SWALLOW);
+        assert_eq!(r.push(-3000, 0), SWALLOW, "an ordinary press stays there");
     }
 
     #[test]

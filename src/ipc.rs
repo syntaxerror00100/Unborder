@@ -169,7 +169,9 @@ fn serve_window(engine: Arc<Engine>, stream: TcpStream, token: &str) -> Result<(
 /// The window's end of the connection.
 pub fn connect(dir: &Path) -> Result<(BufReader<TcpStream>, TcpStream)> {
     let endpoint: Endpoint = serde_json::from_slice(&fs::read(endpoint_file(dir))?)?;
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port))?;
+    // By default, the system keeps trying for seconds if the background process is gone.
+    let address = (Ipv4Addr::LOCALHOST, endpoint.port).into();
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(300))?;
     stream.set_nodelay(true)?;
     stream.write_all(endpoint.token.as_bytes())?;
     Ok((BufReader::new(stream.try_clone()?), stream))

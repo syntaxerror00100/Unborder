@@ -38,23 +38,24 @@ networks do not let computers find each other.
 | Bring the pointer back | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Home</kbd> |
 | Lock all computers | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> |
 | Copy text, images or files | Copy and paste as usual |
+| Move files over | Drag them past the edge and drop them where you want, or copy and paste |
 | Send files | Drop them on the window, or click a computer and choose **Send files…** |
 | Remove a computer | Click it and choose **Remove** |
 
 Files you send arrive in `Downloads\Unborder`.
 
-The pointer does not switch while you drag something, while a game holds on to it, or in the
+The pointer does not switch while you move a window or select text, while a game holds on to it, or in the
 very corners of the screen, so it does not leave by accident.
 
 ## Limits
 
 - The lock screen and permission prompts cannot be controlled from another computer.
-- Programs that run as administrator can only be controlled if that option is on in the
-  installer. It is on unless you turn it off. Run the installer again to change it.
-- Files can be copied, pasted and sent, but not dragged from one screen to another.
+- If you turn off the administrator option in the installer, programs that run as
+  administrator cannot be controlled, and the pointer cannot leave the screen while one is in
+  front. Run the installer again to change it.
 - Passwords copied from a password manager stay on that computer, if it marks them as private.
   Most do.
-- Pasting is limited to 256 MB of text or image data. Files have no limit.
+- Pasting is limited to 256 MB. There is no limit when you drag files or use **Send files…**.
 - Controlling other computers from inside a virtual machine or a remote session is not
   reliable. The other way round works.
 

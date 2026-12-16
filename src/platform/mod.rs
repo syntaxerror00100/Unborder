@@ -16,6 +16,7 @@ use crate::{
     router::{Event, Outcome},
     transfer::Received,
 };
+use std::path::PathBuf;
 
 /// What the platform layer reports back. Implemented by the engine.
 pub trait Handler: Send + Sync + 'static {
@@ -25,6 +26,8 @@ pub trait Handler: Send + Sync + 'static {
     fn copied(&self, offer: ClipOffer);
     /// Something offered by another device is being pasted here. Blocks until it arrives.
     fn paste(&self, token: u64, kind: ClipKind) -> Option<Received>;
+    /// Files that were dragged to another device have been let go there.
+    fn dragged_out(&self, files: Vec<PathBuf>);
     fn screens_changed(&self);
     /// The screen was locked, or this user's session went to the background.
     fn locked(&self);
