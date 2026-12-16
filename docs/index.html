@@ -3,15 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Unborder: one mouse for all your computers</title>
-<meta name="description" content="Push the pointer past the edge of one screen and it continues on the next computer. Share one mouse, keyboard and clipboard, and drag files across. Free and open source, for Windows.">
+<title>Unborder: share one mouse and keyboard between computers</title>
+<meta name="description" content="Use one mouse and keyboard on all your Windows computers. Copy and paste or drag files between them over your own network. Free, open source, no account.">
+<link rel="canonical" href="https://syntaxerror00100.github.io/Unborder/">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#E6EDF0" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#13222A" media="(prefers-color-scheme: dark)">
-<meta property="og:title" content="Unborder: one mouse for all your computers">
-<meta property="og:description" content="Push the pointer past the edge of one screen and it continues on the next computer.">
-<meta property="og:image" content="https://syntaxerror00100.github.io/Unborder/window-day.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Unborder">
 <meta property="og:url" content="https://syntaxerror00100.github.io/Unborder/">
+<meta property="og:title" content="Unborder: share one mouse and keyboard between computers">
+<meta property="og:description" content="Use one mouse and keyboard on all your Windows computers. Copy and paste or drag files between them over your own network. Free, open source, no account.">
+<meta property="og:image" content="https://syntaxerror00100.github.io/Unborder/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="One mouse and keyboard for all your computers. A monitor and a laptop show one landscape that continues across both screens.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.png">
 <link rel="preload" href="familjen-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <style>
@@ -115,6 +122,7 @@ section { padding-block: clamp(3.5rem, 9vw, 7rem) 0; }
 
 .split { display: grid; gap: 1.5rem 5rem; }
 .split p + p { margin-top: 1rem; }
+.split p + h3 { margin-top: 1.75rem; }
 .split ul { padding-left: 1.2rem; display: grid; gap: 0.6rem; }
 @media (min-width: 60rem) { .split { grid-template-columns: 5fr 7fr; } }
 
@@ -135,7 +143,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
 
   <main>
     <div class="intro">
-      <h1>One mouse for all your computers</h1>
+      <h1>One mouse and keyboard for all your computers</h1>
       <div>
         <p class="lede">Push the pointer past the edge of one screen and it continues on the next computer. The keyboard and the clipboard go with it.</p>
         <div class="get">
@@ -220,6 +228,20 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
         <p>Your computers talk to each other directly, and everything between them is encrypted. There is no server in between, and Unborder collects nothing.</p>
         <p>Other people on the same network can ask to connect, but nothing happens unless you confirm the digits. Passwords copied from a password manager stay on that computer, if it marks them as private. Most do.</p>
         <p><a href="https://github.com/syntaxerror00100/Unborder/blob/main/DESIGN.md">How it works, and why pairing is safe</a></p>
+      </div>
+    </section>
+
+    <section class="split">
+      <h2>Questions</h2>
+      <div>
+        <h3>Do I need a KVM switch or a special cable?</h3>
+        <p>No. Unborder is only a program, and you install it on every computer. Each computer keeps using its own screen.</p>
+        <h3>Do the computers have to be on the same Wi-Fi?</h3>
+        <p>They have to be on the same network, and a cable works too. If one does not show up by itself, you can enter its IP address.</p>
+        <h3>Can I share a mouse and keyboard between more than two computers?</h3>
+        <p>Yes. Connect each one the same way, then place it where it stands: left, right, above or below.</p>
+        <h3>Does it work on a Mac or on Linux?</h3>
+        <p>Not at the moment. Unborder runs on Windows only.</p>
       </div>
     </section>
 
