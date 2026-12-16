@@ -351,7 +351,7 @@ impl Engine {
             if total > limit {
                 let name = self.name_of(from);
                 let hint = format!("Use Send files on {name} instead.");
-                platform::notify("This is too large to paste", &hint);
+                platform::notify("This is too large to paste", &hint, |h| h.open_window());
                 bail!("too large to paste");
             }
             let root = self.dir.join(PASTE_FOLDER).join(format!("{id:016x}"));
@@ -388,7 +388,8 @@ impl Engine {
             let _ = pull.done.send(received);
         } else if let (Some(transfer), Some(_)) = (transfer, received) {
             let title = format!("Received from {}", self.name_of(from));
-            platform::notify(&title, &transfer.progress.label);
+            let label = &transfer.progress.label;
+            platform::notify(&title, label, |h| h.show_received());
         }
         self.refresh();
     }

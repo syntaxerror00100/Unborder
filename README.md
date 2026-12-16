@@ -12,8 +12,9 @@ internet, and there is no account.
 
 Run `Unborder-setup.exe` on each computer, on Windows 10 (version 1809) or later, 64-bit.
 
-Unborder starts when you sign in and lives in the notification area. The installer also
-allows it through the firewall.
+Unborder starts when you sign in and lives in the notification area, near the clock. Closing
+the window does not stop it. To do that, right-click the icon and choose **Quit**. The
+installer also allows Unborder through the firewall.
 
 ## Connect two computers
 

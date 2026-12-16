@@ -92,6 +92,8 @@ pub enum Command {
     Rename(String),
     ShowReceived,
     DismissNotice,
+    /// The user has closed the window.
+    Closed,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

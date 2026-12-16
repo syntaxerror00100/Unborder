@@ -8,7 +8,7 @@ use std::{
     process::Command,
     ptr::{null, null_mut},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
     },
 };
@@ -39,6 +39,8 @@ const ICON: u16 = 1;
 
 static HANDLER: OnceLock<Arc<dyn Handler>> = OnceLock::new();
 static WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+/// What to do when the latest notification is clicked.
+static CLICKED: Mutex<fn(&dyn Handler)> = Mutex::new(|handler| handler.open_window());
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Shows the icon and handles system events until the user quits.
@@ -96,8 +98,9 @@ pub fn quit() {
     unsafe { PostMessageW(WINDOW.load(Relaxed), WM_CLOSE, 0, 0) };
 }
 
-/// Shows a notification. Clicking it opens the folder with received files.
-pub fn notify(title: &str, text: &str) {
+/// Shows a notification, and calls `clicked` if the user clicks it.
+pub fn notify(title: &str, text: &str, clicked: fn(&dyn Handler)) {
+    *CLICKED.lock().unwrap() = clicked;
     notify_icon(NIM_MODIFY, |data| {
         data.uFlags |= NIF_INFO;
         data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
@@ -131,7 +134,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_TRAY => match l as u32 {
             WM_LBUTTONUP => handler.open_window(),
             WM_RBUTTONUP => show_menu(hwnd),
-            NIN_BALLOONUSERCLICK => handler.show_received(),
+            NIN_BALLOONUSERCLICK => {
+                let clicked = *CLICKED.lock().unwrap();
+                clicked(&**handler);
+            }
             _ => {}
         },
         WM_COMMAND => match w & 0xFFFF {

@@ -68,7 +68,11 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
         .with_title(concat!("Unborder ", env!("CARGO_PKG_VERSION")))
         .with_inner_size([820.0, 600.0])
         .with_min_inner_size([560.0, 460.0]);
-    window::run(ctx, builder, |ui| window.show(ui))
+    let mut background = window.commands.lock().unwrap().try_clone()?;
+    window::run(ctx, builder, |ui| window.show(ui))?;
+    // This fails if the window closed because the background process has ended.
+    let _ = ipc::write_line(&mut background, &Command::Closed);
+    Ok(())
 }
 
 struct Window {

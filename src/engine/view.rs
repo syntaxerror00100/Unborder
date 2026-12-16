@@ -215,6 +215,12 @@ impl Engine {
                 self.window.state.lock().unwrap().notice = None;
                 self.refresh();
             }
+            Command::Closed => platform::notify(
+                "Unborder is still running",
+                "It keeps your computers connected in the background. To close it completely, \
+                 right-click its icon near the clock and choose Quit.",
+                |handler| handler.open_window(),
+            ),
         }
     }
 
