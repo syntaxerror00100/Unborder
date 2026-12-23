@@ -500,7 +500,7 @@ impl Engine {
             let new = Paired {
                 name: clean_name(name),
                 address: Some(address),
-                show: paired.show.clone(),
+                ..paired.clone()
             };
             if *paired != new {
                 *paired = new;
@@ -760,17 +760,27 @@ impl Engine {
 
 impl platform::Handler for Arc<Engine> {
     fn input(&self, event: Event) -> Outcome {
-        let outcome = self.router.lock().unwrap().handle(
-            event,
-            platform::input::is_pointer_confined,
-            platform::drag::is_dragging,
-        );
+        let (outcome, arrived) = {
+            let mut router = self.router.lock().unwrap();
+            let before = router.focus();
+            let outcome = router.handle(
+                event,
+                platform::input::is_pointer_confined,
+                platform::drag::is_dragging,
+            );
+            let now = router.focus();
+            (outcome, now.filter(|_| now != before))
+        };
         if let Some((to, token)) = outcome.drag {
             *self.dragged.0.lock().unwrap() = Some(transfers::Dragged::new(to, token));
         }
         if outcome.swallow {
             self.follow_pointer();
             self.stay_awake();
+        }
+        if let Some(id) = arrived {
+            // This may write a file, and the input thread must not wait for that.
+            self.spawn("offer-screen", move |e| e.offer_screen(id));
         }
         if outcome.pointer.is_some() {
             self.refresh();

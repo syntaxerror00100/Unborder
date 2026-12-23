@@ -224,24 +224,27 @@ fn removing_a_device_removes_it_on_both_sides() {
     b.until("removed", |v| v.devices.is_empty().then_some(()));
 }
 
+/// Connects the way another device does, except that it is only part of the test.
+fn introduce(device: &Device, me: &Identity, purpose: Purpose) -> (Link, Reply) {
+    let stream = TcpStream::connect(("127.0.0.1", device.engine.port())).unwrap();
+    let mut link = Link::connect(stream, me).unwrap();
+    let hello = Hello {
+        version: VERSION,
+        name: "other".into(),
+        port: 1,
+        purpose,
+    };
+    link.tx.send(&hello).unwrap();
+    let reply = link.rx.recv::<Reply>().unwrap();
+    (link, reply)
+}
+
 /// Says goodbye to a device that does not care and just goes on.
 #[test]
 fn a_removed_device_is_cut_off_even_if_it_does_not_hang_up() {
     let me = Identity::generate();
     let device = Device::start_paired_with("alpha", me.id);
-    let open = |purpose| {
-        let stream = TcpStream::connect(("127.0.0.1", device.engine.port())).unwrap();
-        let mut link = Link::connect(stream, &me).unwrap();
-        let hello = Hello {
-            version: VERSION,
-            name: "other".into(),
-            port: 1,
-            purpose,
-        };
-        link.tx.send(&hello).unwrap();
-        let reply = link.rx.recv::<Reply>().unwrap();
-        (link, reply)
-    };
+    let open = |purpose| introduce(&device, &me, purpose);
     let session = random_u64();
     let (control, reply) = open(Purpose::Control { session });
     assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
@@ -308,6 +311,79 @@ fn screens_are_only_shown_if_that_is_allowed() {
 
     a.engine.command(Command::Show(b.id(), None));
     assert_eq!(a.other().show, None);
+}
+
+/// The same, for a device that the pointer can go to.
+fn introduce_with_screens(device: &Device, me: &Identity, session: u64) -> Link {
+    let (mut control, reply) = introduce(device, me, Purpose::Control { session });
+    assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
+    let screens = Msg::Screens(platform::input::desktop());
+    control.tx.send(&screens).unwrap();
+    control
+}
+
+/// Pushes the pointer over the right edge and back again. The real one stays where it is, because
+/// only the engine is told about this and the other device is part of the test.
+fn visit(device: &Device) {
+    let screens = platform::input::desktop().screens;
+    let last = screens.iter().max_by_key(|s| s.x + s.w).unwrap();
+    let edge = (last.x + last.w - 1, last.y + last.h / 2);
+    let push = |from: (i32, i32), dx| {
+        let to = (from.0 + dx, from.1);
+        device.engine.input(Event::Move { from, to })
+    };
+    device.until("a way there", |_| push(edge, 20).swallow.then_some(()));
+    assert!(push((500, 500), -500).pointer.is_some(), "it comes back");
+}
+
+/// What the user is told now, or a moment later.
+fn told(device: &Device) -> Option<String> {
+    thread::sleep(Duration::from_millis(300));
+    device.engine.view().notice
+}
+
+#[test]
+fn the_first_visit_tells_that_the_screen_can_be_shown() {
+    let me = Identity::generate();
+    let device = Device::start_paired_with("alpha", me.id);
+    let session = random_u64();
+    let _control = introduce_with_screens(&device, &me, session);
+    visit(&device);
+    assert_eq!(told(&device), None, "it is not able to show its screen");
+
+    let _video = introduce(&device, &me, Purpose::Video { session });
+    visit(&device);
+    let notice = told(&device).expect("a hint");
+    assert!(
+        notice.contains("“Show the screen of other here”"),
+        "{notice}"
+    );
+
+    device.engine.command(Command::DismissNotice);
+    visit(&device);
+    assert_eq!(told(&device), None, "once is enough");
+
+    let session = random_u64();
+    let _control = introduce_with_screens(&device, &me, session);
+    let _video = introduce(&device, &me, Purpose::Video { session });
+    visit(&device);
+    assert_eq!(told(&device), None, "also after connecting again");
+    let saved = fs::read_to_string(device.dir.join("config.json")).unwrap();
+    assert!(saved.contains(r#""show_offered": true"#), "and restarting");
+}
+
+#[test]
+fn whoever_turned_it_off_is_not_told_that_the_screen_can_be_shown() {
+    let me = Identity::generate();
+    let device = Device::start_paired_with("alpha", me.id);
+    for show in [Some(Show::default()), None] {
+        device.engine.command(Command::Show(me.id, show));
+    }
+    let session = random_u64();
+    let _control = introduce_with_screens(&device, &me, session);
+    let _video = introduce(&device, &me, Purpose::Video { session });
+    visit(&device);
+    assert_eq!(told(&device), None);
 }
 
 #[test]

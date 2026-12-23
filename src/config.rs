@@ -49,6 +49,9 @@ pub struct Paired {
     /// If set, its screen is shown here while the pointer is on it.
     #[serde(default)]
     pub show: Option<Show>,
+    /// The user has been told that this is possible, or has found out.
+    #[serde(default)]
+    pub show_offered: bool,
 }
 
 /// Where the screen of another device is shown.
@@ -163,6 +166,7 @@ mod tests {
                 show: Some(Show {
                     monitor: Some("right".into()),
                 }),
+                show_offered: true,
             },
         );
         config.settings.share_clipboard = false;

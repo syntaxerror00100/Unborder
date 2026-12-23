@@ -198,6 +198,7 @@ impl Engine {
                     let mut config = self.config();
                     if let Some(paired) = config.paired.get_mut(&id) {
                         paired.show = show;
+                        paired.show_offered = true;
                         config.save();
                     }
                 }

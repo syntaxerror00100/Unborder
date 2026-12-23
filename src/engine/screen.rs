@@ -10,7 +10,7 @@ use crate::{
     id::{DeviceId, random_u64},
     log,
     platform::{
-        input,
+        self, input,
         screen::{Source, Viewer, monitors},
     },
     proto::{Purpose, Reply, Video},
@@ -217,6 +217,33 @@ impl Engine {
             shown.viewer.receive(item)?;
         }
         Ok(())
+    }
+
+    /// Tells the user once that the screen of the device the pointer has gone to can be shown
+    /// here. It has to be turned on first, and nothing else would tell them.
+    pub(super) fn offer_screen(&self, id: DeviceId) {
+        let name = {
+            let mut config = self.config();
+            let peers = self.peers.lock().unwrap();
+            let has_video = peers.get(&id).is_some_and(|p| p.video.is_some());
+            drop(peers);
+            let Some(paired) = config.paired.get_mut(&id) else {
+                return;
+            };
+            if !has_video || paired.show.is_some() || paired.show_offered {
+                return;
+            }
+            paired.show_offered = true;
+            let name = paired.name.clone();
+            config.save();
+            name
+        };
+        let text = format!(
+            "Turn on “Show the screen of {name} here” in the settings, and “Let other computers \
+             show this screen” in the settings there."
+        );
+        platform::notify("That screen can be shown here", &text, |h| h.open_window());
+        self.notice(text);
     }
 
     /// Nobody sees this device's screen any more.

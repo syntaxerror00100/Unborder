@@ -90,8 +90,10 @@ to it. A cable, or Wi-Fi with a strong signal, makes the picture smoother.
   **Visible to nearby devices** is on. If you did not use the installer, allow
   `unborder.exe` through the firewall.
 - **A paired computer stays offline.** Check that Unborder is running there.
-- **The laptop's screen does not appear.** Unborder shows a message if the laptop does not
-  allow it or cannot do it. The mouse and keyboard work there in any case.
+- **The laptop's screen does not appear.** It has to be [turned on](#see-a-laptops-screen-on-your-monitor)
+  on both computers. Unborder tells you so the first time you move the pointer there. If it is
+  on, open the window: it shows a message if the laptop does not allow it or cannot do it. The
+  mouse and keyboard work there in any case.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
   to it, in `config.json`. Set `save_to` there to receive files in another folder.
 
