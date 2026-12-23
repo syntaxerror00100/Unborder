@@ -58,6 +58,11 @@ impl Outbox {
         self.state.lock().unwrap().closed = true;
         self.ready.notify_all();
     }
+
+    /// Whether this side has ended the connection. Nothing that still arrives counts then.
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
 }
 
 #[cfg(test)]

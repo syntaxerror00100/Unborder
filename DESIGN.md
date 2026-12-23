@@ -59,6 +59,11 @@ A stranger can ask to pair, but nothing else. Only one request is shown at a tim
 that is declined, others are refused for a while, and longer each time. With **Visible to
 nearby devices** off, the device does not announce itself and refuses all requests.
 
+Removing a device does not depend on its cooperation. It is told, so that it can remove this
+one as well. But from that moment on nothing it sends has any effect, its file and screen
+connections are closed, and after two seconds so is the last one. New connections from it are
+turned away.
+
 The private key is stored encrypted with the user's Windows account.
 
 ## Connections

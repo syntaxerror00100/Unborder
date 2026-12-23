@@ -43,6 +43,8 @@ const NEARBY_FOR: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(1);
 /// Nothing received for this long means the other device is gone.
 const SILENCE: Duration = Duration::from_secs(4);
+/// A device that was removed has this long to receive the message about it and hang up.
+const GOODBYE: Duration = Duration::from_secs(2);
 const MAX_NEARBY: usize = 64;
 /// Anyone on the network can connect, so limit how many are talked to at once.
 const MAX_GREETING: usize = 16;
@@ -88,6 +90,8 @@ struct Peer {
     video: Option<VideoLink>,
     /// How to open that link, on the device that opened the others.
     video_dial: Option<(SocketAddr, Redial)>,
+    /// The control link, and the others except for video.
+    control: TcpStream,
     streams: Vec<TcpStream>,
     latency: Arc<AtomicU32>,
 }
@@ -515,16 +519,23 @@ impl Engine {
             config.layout.clone()
         };
         self.router.lock().unwrap().set_layout(layout);
-        let video = self.peers.lock().unwrap().get(&id).and_then(|peer| {
-            peer.outbox.close();
-            Some(peer.video.as_ref()?.id)
-        });
-        // It should hang up now, but must not see anything more even if it does not.
-        if let Some(link) = video {
-            self.shared_screens.lock().unwrap().remove(&link);
+        // The device should hang up when it is told. That is not left to it, though: from here on,
+        // nothing it sends has any effect, and soon it cannot send anything either.
+        let peer = self.peers.lock().unwrap().remove(&id);
+        let Some(peer) = peer else {
+            self.update_viewers();
+            self.refresh();
+            return;
+        };
+        if let Some(video) = &peer.video {
+            self.shared_screens.lock().unwrap().remove(&video.id);
         }
-        self.update_viewers();
-        self.refresh();
+        let control = peer.dismiss();
+        self.spawn("goodbye", move |_| {
+            thread::sleep(GOODBYE);
+            let _ = control.shutdown(Shutdown::Both);
+        });
+        self.clean_up_after(id);
     }
 
     // -----------------------------------------------------------------------------------
@@ -548,12 +559,19 @@ impl Engine {
             bulk: None,
             video: None,
             video_dial: None,
-            streams: vec![link.stream().try_clone()?],
+            control: link.stream().try_clone()?,
+            streams: vec![],
             latency: latency.clone(),
         };
-        // The newest connection wins: an older one may be dead without us knowing yet.
-        if let Some(old) = self.peers.lock().unwrap().insert(id, peer) {
-            old.disconnect();
+        {
+            // It may have been removed since it introduced itself. Checked while holding the lock,
+            // so that `forget` comes either before this or finds the new connection.
+            let config = self.config();
+            ensure!(config.paired.contains_key(&id), "no longer paired");
+            // The newest connection wins: an older one may be dead without us knowing yet.
+            if let Some(old) = self.peers.lock().unwrap().insert(id, peer) {
+                old.disconnect();
+            }
         }
         if let Some(Err(e)) = greeting.map(|reply| link.tx.send(&reply)) {
             self.remove_peer(id, session);
@@ -584,7 +602,10 @@ impl Engine {
             let mut held = Held::default();
             let error = loop {
                 let message = rx.recv::<Msg>();
-                let handled = message.and_then(|m| e.received(id, m, &outbox, &latency, &mut held));
+                let handled = message.and_then(|m| {
+                    ensure!(!outbox.is_closed(), "closed by this device");
+                    e.received(id, m, &outbox, &latency, &mut held)
+                });
                 if let Err(error) = handled {
                     break error;
                 }
@@ -605,6 +626,11 @@ impl Engine {
             }
             peers.remove(&id).expect("just found").disconnect();
         }
+        self.clean_up_after(id);
+    }
+
+    /// For a device that is no longer connected.
+    fn clean_up_after(self: &Arc<Self>, id: DeviceId) {
         let pointer = self.router.lock().unwrap().remove_peer(id);
         self.set_pointer(pointer);
         // Whatever it had promised cannot be delivered any more.
@@ -661,6 +687,7 @@ impl Engine {
                 ensure!(layout.is_valid(), "invalid layout");
                 let layout = {
                     let mut config = self.config();
+                    ensure!(config.paired.contains_key(&id), "no longer paired");
                     if layout.rev <= config.layout.rev {
                         return Ok(());
                     }
@@ -802,10 +829,17 @@ impl platform::Handler for Arc<Engine> {
 
 impl Peer {
     fn disconnect(self) {
+        let _ = self.dismiss().shutdown(Shutdown::Both);
+    }
+
+    /// Ends the connection, except that what is waiting on the control link is still delivered.
+    /// Returns that link, which has to be shut down later.
+    fn dismiss(self) -> TcpStream {
         self.outbox.close();
         for stream in self.streams.into_iter().chain(self.video.map(|v| v.stream)) {
             let _ = stream.shutdown(Shutdown::Both);
         }
+        self.control
     }
 }
 

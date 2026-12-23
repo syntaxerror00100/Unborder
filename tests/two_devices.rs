@@ -19,10 +19,13 @@ use unborder::{
     config::Show,
     engine::Engine,
     geometry::Side,
-    id::{DeviceId, random_u64},
+    id::{DeviceId, encode_hex, random_u64},
     ipc::{self, Command, DeviceView, ToWindow, View},
+    layout::Layout,
     platform::{self, Handler},
+    proto::{Bulk, Hello, Msg, Purpose, Reply, VERSION, Video},
     router::Event,
+    secure::{Identity, Link},
 };
 
 struct Device {
@@ -32,12 +35,31 @@ struct Device {
 
 impl Device {
     fn start(name: &str) -> Self {
+        Self::start_with(name, serde_json::json!({}))
+    }
+
+    /// Already paired with a device that is not an engine, but part of the test.
+    fn start_paired_with(name: &str, other: DeviceId) -> Self {
+        let me = Identity::generate();
+        let key = platform::protect(&me.to_bytes()).unwrap();
+        let settings = serde_json::json!({
+            "key": encode_hex(&key),
+            "paired": { other.to_string(): { "name": "other", "address": null } },
+            "layout": { "rev": 1, "cells": { me.id.to_string(): [0, 0], other.to_string(): [1, 0] } },
+        });
+        Self::start_with(name, settings)
+    }
+
+    fn start_with(name: &str, more: serde_json::Value) -> Self {
         let dir = std::env::temp_dir().join(format!("unborder-{name}-{:x}", random_u64()));
         fs::create_dir_all(dir.join("received")).unwrap();
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "name": name, "listen_on": "127.0.0.1", "port": 0, "save_to": dir.join("received"),
         });
-        fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let config = config.as_object_mut().unwrap();
+        config.extend(more.as_object().unwrap().clone());
+        let config = serde_json::to_string(config).unwrap();
+        fs::write(dir.join("config.json"), config).unwrap();
         let engine = Engine::start(&dir, platform::input::desktop()).unwrap();
         // With a window "open", the engine does not start one of its own.
         engine.window_opened().unwrap();
@@ -200,6 +222,72 @@ fn removing_a_device_removes_it_on_both_sides() {
     a.engine.command(Command::Unpair(b.id()));
     assert!(a.engine.view().devices.is_empty());
     b.until("removed", |v| v.devices.is_empty().then_some(()));
+}
+
+/// Says goodbye to a device that does not care and just goes on.
+#[test]
+fn a_removed_device_is_cut_off_even_if_it_does_not_hang_up() {
+    let me = Identity::generate();
+    let device = Device::start_paired_with("alpha", me.id);
+    let open = |purpose| {
+        let stream = TcpStream::connect(("127.0.0.1", device.engine.port())).unwrap();
+        let mut link = Link::connect(stream, &me).unwrap();
+        let hello = Hello {
+            version: VERSION,
+            name: "other".into(),
+            port: 1,
+            purpose,
+        };
+        link.tx.send(&hello).unwrap();
+        let reply = link.rx.recv::<Reply>().unwrap();
+        (link, reply)
+    };
+    let session = random_u64();
+    let (control, reply) = open(Purpose::Control { session });
+    assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
+    let (mut bulk, _) = open(Purpose::Bulk { session });
+    let (mut video, _) = open(Purpose::Video { session });
+    device.until("connected", |v| v.devices[0].has_video.then_some(()));
+
+    let Link { mut tx, mut rx, .. } = control;
+    let reader = thread::spawn(move || {
+        let mut seen = vec![];
+        while let Ok(message) = rx.recv::<Msg>() {
+            seen.push(message);
+        }
+        seen
+    });
+    device.engine.command(Command::Unpair(me.id));
+    let removed = Instant::now();
+    assert!(device.engine.view().devices.is_empty());
+
+    // Anything that is still listened to would show up in the settings.
+    let cells = [(device.id(), (0, 0)), (me.id, (1, 0))].into();
+    let takeover = Msg::Layout(Layout {
+        rev: u64::MAX,
+        cells,
+    });
+    while tx.send(&takeover).is_ok() && tx.send(&Msg::Ping { sent: 0 }).is_ok() {
+        let since = removed.elapsed();
+        assert!(since < Duration::from_secs(4), "still connected");
+        thread::sleep(Duration::from_millis(20));
+    }
+    println!("cut off after {:.1?}", removed.elapsed());
+    let settings = fs::read_to_string(device.dir.join("config.json")).unwrap();
+    assert!(!settings.contains(&me.id.to_string()), "nobody listened");
+    let seen = reader.join().unwrap();
+    assert!(seen.contains(&Msg::Unpair), "it was told why: {seen:?}");
+
+    // The other links are gone, too, and there is no way back.
+    for ended in [
+        bulk.rx.recv::<Bulk>().is_err(),
+        video.rx.recv::<Video>().is_err(),
+    ] {
+        assert!(ended);
+    }
+    assert!(removed.elapsed() < Duration::from_secs(4));
+    let (_, reply) = open(Purpose::Control { session });
+    assert!(matches!(reply, Reply::NotPaired), "{reply:?}");
 }
 
 #[test]
