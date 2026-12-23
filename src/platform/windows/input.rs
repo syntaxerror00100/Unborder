@@ -16,7 +16,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM},
-    Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+    Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
     System::{
         LibraryLoader::GetModuleHandleW,
         Power::{ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
@@ -48,14 +48,20 @@ static COVER: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 
 /// All monitors, the primary one first.
 pub fn desktop() -> Desktop {
+    Desktop {
+        screens: monitors().into_iter().map(|(screen, _)| screen).collect(),
+    }
+}
+
+/// The same, with the system's names for what they are connected to.
+pub(super) fn monitors() -> Vec<(Screen, String)> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> i32 {
         unsafe {
-            let out = &mut *(out as *mut Vec<Screen>);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..std::mem::zeroed()
-            };
-            if GetMonitorInfoW(m, &mut info) != 0 {
+            let out = &mut *(out as *mut Vec<(Screen, String)>);
+            let mut named: MONITORINFOEXW = std::mem::zeroed();
+            named.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(m, (&raw mut named).cast()) != 0 {
+                let info = named.monitorInfo;
                 let (mut dpi, mut dpi_y) = (96, 96);
                 GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
                 let r = info.rcMonitor;
@@ -67,14 +73,15 @@ pub fn desktop() -> Desktop {
                     scale: dpi as f32 / 96.0,
                 };
                 let primary = info.dwFlags & MONITORINFOF_PRIMARY != 0;
-                out.insert(if primary { 0 } else { out.len() }, screen);
+                let name = super::screen::text(&named.szDevice);
+                out.insert(if primary { 0 } else { out.len() }, (screen, name));
             }
         }
         TRUE
     }
-    let mut screens: Vec<Screen> = vec![];
-    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(each), &raw mut screens as LPARAM) };
-    Desktop { screens }
+    let mut found: Vec<(Screen, String)> = vec![];
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(each), &raw mut found as LPARAM) };
+    found
 }
 
 // ---------------------------------------------------------------------------------------
@@ -287,8 +294,13 @@ unsafe fn create_cover() -> HWND {
     }
 }
 
+/// See `create_cover`. Null until input is being captured.
+pub(super) fn cover() -> HWND {
+    COVER.load(Relaxed)
+}
+
 pub fn set_pointer(pointer: Pointer) {
-    let cover = COVER.load(Relaxed);
+    let cover = cover();
     let hide_at = |x, y| unsafe {
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         SetWindowPos(cover, HWND_TOPMOST, x - 2, y - 2, 5, 5, flags);

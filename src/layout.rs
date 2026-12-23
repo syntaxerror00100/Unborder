@@ -72,6 +72,33 @@ impl Layout {
         self.cells.insert(id, cell);
     }
 
+    /// The side of `me` on which the pointer leaves for `id`, unless it is diagonally away.
+    pub fn side_of(&self, me: DeviceId, id: DeviceId) -> Option<Side> {
+        let (from, to) = (self.cells.get(&me)?, self.cells.get(&id)?);
+        match (to.0 - from.0, to.1 - from.1) {
+            (0, 0) => None,
+            (x, 0) if x < 0 => Some(Side::Left),
+            (_, 0) => Some(Side::Right),
+            (0, y) if y < 0 => Some(Side::Up),
+            (0, _) => Some(Side::Down),
+            _ => None,
+        }
+    }
+
+    /// Moves a device right next to `me`. Whatever is there already takes its place.
+    pub fn place(&mut self, me: DeviceId, id: DeviceId, side: Side) {
+        let Some(&(x, y)) = self.cells.get(&me).filter(|_| me != id) else {
+            return;
+        };
+        let cell = match side {
+            Side::Left => (x - 1, y),
+            Side::Right => (x + 1, y),
+            Side::Up => (x, y - 1),
+            Side::Down => (x, y + 1),
+        };
+        self.move_to(id, cell);
+    }
+
     /// Takes over a newer layout from another device. Devices only we know about keep their
     /// position relative to us where possible.
     pub fn adopt(&mut self, me: DeviceId, newer: Layout) {
@@ -137,6 +164,24 @@ mod tests {
         assert_eq!(l.cells[&B], (2, 0));
         l.move_to(B, (0, -1));
         assert_eq!(l.neighbor(A, Side::Up, |_| true), Some(B));
+    }
+
+    #[test]
+    fn placing_changes_the_edge_that_leads_there() {
+        let mut l = row();
+        assert_eq!(l.side_of(A, C), Some(Side::Right));
+        assert_eq!(l.side_of(C, A), Some(Side::Left));
+        for side in [Side::Left, Side::Up, Side::Down, Side::Right] {
+            l.place(A, C, side);
+            assert_eq!(l.side_of(A, C), Some(side));
+            assert_eq!(l.neighbor(A, side, |_| true), Some(C));
+        }
+        assert_ne!(l.cells[&B], l.cells[&C], "B made room");
+        l.move_to(C, (1, 1));
+        assert_eq!(l.side_of(A, C), None, "no edge leads there");
+        let before = l.clone();
+        l.place(A, A, Side::Left);
+        assert_eq!(l, before);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::{
     config::Settings,
     id::{clean_name, random_u64},
     ipc::{Command, DeviceView, NearbyView, ToWindow, TransferView, View},
+    layout::Layout,
     log::now_ms,
     platform,
     proto::Msg,
@@ -123,6 +124,9 @@ impl Engine {
                 .get(id)
                 .map(|p| p.latency.load(Relaxed))
                 .filter(|l| *l > 0),
+            edge: config.layout.side_of(self.identity.id, *id),
+            show: paired.show.clone(),
+            has_video: peers.get(id).is_some_and(|p| p.video.is_some()),
         });
         let devices = devices.collect();
         drop(peers);
@@ -164,6 +168,7 @@ impl Engine {
                 .map(|p| p.view.clone()),
             transfers: transfers.collect(),
             settings: config.settings.clone(),
+            monitors: self.monitors.lock().unwrap().clone(),
             focus: self.router.lock().unwrap().focus(),
             notice: self.window.state.lock().unwrap().notice.clone(),
         }
@@ -184,16 +189,19 @@ impl Engine {
                 }
                 self.forget(id);
             }
-            Command::Move(id, cell) => {
-                let layout = {
+            Command::Move(id, cell) => self.arrange(|layout| layout.move_to(id, cell)),
+            Command::Place(id, side) => {
+                self.arrange(|layout| layout.place(self.identity.id, id, side));
+            }
+            Command::Show(id, show) => {
+                {
                     let mut config = self.config();
-                    config.layout.move_to(id, cell);
-                    config.layout.rev = now_ms();
-                    config.save();
-                    config.layout.clone()
-                };
-                self.router.lock().unwrap().set_layout(layout.clone());
-                self.broadcast(&Msg::Layout(layout), None);
+                    if let Some(paired) = config.paired.get_mut(&id) {
+                        paired.show = show;
+                        config.save();
+                    }
+                }
+                self.update_viewers();
                 self.refresh();
             }
             Command::SendFiles(id, paths) => self.send_to(id, paths),
@@ -224,12 +232,31 @@ impl Engine {
         }
     }
 
+    /// Changes the arrangement here and on all other devices.
+    fn arrange(self: &Arc<Self>, change: impl FnOnce(&mut Layout)) {
+        let layout = {
+            let mut config = self.config();
+            change(&mut config.layout);
+            config.layout.rev = now_ms();
+            config.save();
+            config.layout.clone()
+        };
+        self.router.lock().unwrap().set_layout(layout.clone());
+        self.broadcast(&Msg::Layout(layout), None);
+        self.update_viewers();
+        self.refresh();
+    }
+
     fn change_settings(&self, settings: Settings) {
+        let share_screen = settings.share_screen;
         self.router.lock().unwrap().switch_at_edges = settings.switch_at_edges;
         {
             let mut config = self.config();
             config.settings = settings;
             config.save();
+        }
+        if !share_screen {
+            self.stop_sharing_screen();
         }
         self.look_around();
         self.refresh();

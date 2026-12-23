@@ -16,10 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 use unborder::{
+    config::Show,
     engine::Engine,
+    geometry::Side,
     id::{DeviceId, random_u64},
-    ipc::{self, Command, ToWindow, View},
-    platform,
+    ipc::{self, Command, DeviceView, ToWindow, View},
+    platform::{self, Handler},
+    router::Event,
 };
 
 struct Device {
@@ -67,6 +70,17 @@ impl Device {
         self.until("online", |v| {
             v.devices.iter().any(|d| d.online == online).then_some(())
         });
+    }
+
+    /// What this device knows about the only other one.
+    fn other(&self) -> DeviceView {
+        self.engine.view().devices[0].clone()
+    }
+
+    fn allow_screen(&self, allowed: bool) {
+        let mut settings = self.engine.view().settings;
+        settings.share_screen = allowed;
+        self.engine.command(Command::Change(settings));
     }
 
     fn start_pairing(&self, port: u16) {
@@ -188,6 +202,127 @@ fn removing_a_device_removes_it_on_both_sides() {
     b.until("removed", |v| v.devices.is_empty().then_some(()));
 }
 
+#[test]
+fn screens_are_only_shown_if_that_is_allowed() {
+    let (a, b) = (Device::start("alpha"), Device::start("beta"));
+    paired(&a, &b, b.engine.port());
+    for device in [&a, &b] {
+        device.until("video link", |v| v.devices[0].has_video.then_some(()));
+        assert_eq!(device.other().show, None);
+    }
+
+    a.engine
+        .command(Command::Show(b.id(), Some(Show::default())));
+    assert_eq!(a.other().show, Some(Show::default()));
+    let notice = a.until("refused", |v| v.notice);
+    assert!(notice.contains("beta does not show its screen"), "{notice}");
+    assert!(b.engine.view().notice.is_none());
+
+    a.engine.command(Command::Show(b.id(), None));
+    assert_eq!(a.other().show, None);
+}
+
+#[test]
+fn the_edge_can_be_chosen_on_either_device() {
+    let (a, b) = (Device::start("alpha"), Device::start("beta"));
+    paired(&a, &b, b.engine.port());
+    assert_eq!(a.other().edge, Some(Side::Right), "where new devices go");
+    for (side, opposite) in [
+        (Side::Left, Side::Right),
+        (Side::Up, Side::Down),
+        (Side::Right, Side::Left),
+    ] {
+        // Edits are ordered by the time they were made.
+        thread::sleep(Duration::from_millis(5));
+        a.engine.command(Command::Place(b.id(), side));
+        assert_eq!(a.other().edge, Some(side));
+        b.until("same arrangement", |v| {
+            (v.devices[0].edge == Some(opposite)).then_some(())
+        });
+    }
+}
+
+/// The whole thing, with both devices being this computer. The pointer and the screen are the
+/// real ones, so it only runs when asked for:
+///   cargo test --test two_devices -- --ignored --nocapture
+#[test]
+#[ignore = "moves the pointer and covers the main screen for a few seconds"]
+fn crossing_the_edge_shows_the_screen_and_coming_back_hides_it() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    platform::init();
+    if let Some(dir) = std::env::var_os("UNBORDER_LOG") {
+        unborder::log::start(dir.as_ref());
+    }
+    let is_shown = || unsafe {
+        let class: Vec<u16> = "UnborderScreen\0".encode_utf16().collect();
+        let window = FindWindowW(class.as_ptr(), std::ptr::null());
+        !window.is_null() && IsWindowVisible(window) != 0
+    };
+    let active = || unsafe { GetForegroundWindow() };
+
+    let (a, b) = (Device::start("alpha"), Device::start("beta"));
+    paired(&a, &b, b.engine.port());
+    b.allow_screen(true);
+    a.engine
+        .command(Command::Show(b.id(), Some(Show::default())));
+    a.until("video link", |v| v.devices[0].has_video.then_some(()));
+    thread::sleep(Duration::from_secs(2)); // Everything gets ready.
+    assert!(!is_shown());
+    assert_eq!(a.engine.view().notice, None);
+
+    let wait = |what: &str, shown| {
+        let start = Instant::now();
+        while is_shown() != shown {
+            if start.elapsed() > Duration::from_secs(5) {
+                let notices = [&a, &b].map(|d| d.engine.view().notice);
+                panic!("not {what}, notices: {notices:?}");
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+        println!("{what} after {:.1?}", start.elapsed());
+    };
+    let desktop = platform::input::desktop();
+    let screen = desktop.screens[0];
+    let (right, middle) = (screen.x + screen.w - 1, screen.y + screen.h / 2);
+    let push = |from: (i32, i32), dx| {
+        let to = (from.0 + dx, from.1);
+        a.engine.input(Event::Move { from, to })
+    };
+    let before = active();
+    for _ in 0..5 {
+        assert!(push((right, middle), 20).swallow, "the pointer leaves");
+        wait("shown", true);
+        // Move around there for a while.
+        for i in 0..60 {
+            push((500, 500), if i < 30 { 10 } else { -8 });
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(is_shown());
+        assert_eq!(active(), before, "the active window stays active");
+        push((500, 500), -500);
+        wait("hidden", false);
+        thread::sleep(Duration::from_millis(100));
+        assert!(!is_shown(), "it stays hidden");
+    }
+
+    // The other ways to come back.
+    push((right, middle), 20);
+    wait("shown", true);
+    b.allow_screen(false);
+    wait("hidden because it is no longer allowed", false);
+    b.allow_screen(true);
+    push((500, 500), -500);
+    push((right, middle), 20);
+    wait("shown", true);
+    a.engine.locked();
+    wait("hidden when this device is locked", false);
+    push((right, middle), 20);
+    wait("shown", true);
+    b.engine.command(Command::Unpair(a.id()));
+    wait("hidden when the connection ends", false);
+    assert_eq!(active(), before);
+}
+
 /// Passes connections on, and can cut all of them like a failing network would.
 struct Network {
     port: u16,
@@ -223,11 +358,43 @@ impl Network {
         Self { port, up, open }
     }
 
+    /// Cuts the connection that was made last.
+    fn cut_last(&self) {
+        let mut open = self.open.lock().unwrap();
+        let near = open.len() - 2;
+        for stream in open.drain(near..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
     fn set(&self, up: bool) {
         self.up.store(up, SeqCst);
         for stream in self.open.lock().unwrap().drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+}
+
+#[test]
+fn the_video_link_comes_back_without_disturbing_the_others() {
+    let (a, b) = (Device::start("alpha"), Device::start("beta"));
+    // Only the one that dials can do it again.
+    let (a, b) = if a.id() < b.id() { (a, b) } else { (b, a) };
+    let network = Network::to(b.engine.port());
+    paired(&a, &b, network.port);
+    let both = |what: &str, ready: bool| {
+        for device in [&a, &b] {
+            device.until(what, |v| {
+                assert!(v.devices[0].online, "the other links stay");
+                (v.devices[0].has_video == ready).then_some(())
+            });
+        }
+    };
+    both("video link", true);
+    for _ in 0..2 {
+        network.cut_last();
+        both("noticed", false);
+        both("video link again", true);
     }
 }
 

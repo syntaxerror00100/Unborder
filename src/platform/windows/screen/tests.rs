@@ -1,0 +1,575 @@
+//! Real pictures on the real graphics card. Computers without one skip these tests.
+
+use super::{
+    super::wide,
+    Source, Viewer,
+    codec::{Decoder, Encoder},
+    gpu::{Converter, Direction, Gpu},
+    libraries::Media,
+};
+use crate::{
+    geometry::Screen,
+    platform::input::desktop,
+    proto::Video,
+    screen::{Assembler, Item, Picture, PointerImage, Size, encoded_size},
+};
+use std::{
+    sync::mpsc::{Receiver, channel},
+    time::{Duration, Instant},
+};
+use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+
+const SIZE: Size = (1280, 720);
+
+fn gpu() -> Option<(Gpu, Media)> {
+    let media = Media::start().ok()?;
+    let gpu = Gpu::for_screen(desktop().screens.first()?).ok()?;
+    let works = Converter::new(&gpu, SIZE, SIZE, Direction::ToVideo).is_ok();
+    if !works {
+        eprintln!("skipped: this graphics card does not support video");
+    }
+    works.then_some((gpu, media))
+}
+
+/// Gray lines like those of text, colored areas, and a box that moves.
+fn pattern(step: usize) -> Vec<u8> {
+    let (w, h) = (SIZE.0 as usize, SIZE.1 as usize);
+    let mut data = vec![255; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let color = if (300..400).contains(&y) && (x / 100) == 3 + step {
+                [200, 60, 20]
+            } else if y < 200 {
+                [(x * 255 / w) as u8, 128, (y * 255 / 200) as u8]
+            } else if y % 16 < 10 && (x / 3 + y / 5) % 4 == 0 {
+                [40; 3]
+            } else {
+                [240; 3]
+            };
+            data[(y * w + x) * 4..][..3].copy_from_slice(&color);
+        }
+    }
+    data
+}
+
+fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
+    let copy = gpu.readable(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let row = SIZE.0 as usize * 4;
+    let mut data = vec![];
+    unsafe {
+        gpu.context.CopyResource(&copy, texture);
+        let mut mapped = Default::default();
+        let read = D3D11_MAP_READ;
+        gpu.context
+            .Map(&copy, 0, read, 0, Some(&mut mapped))
+            .unwrap();
+        for y in 0..SIZE.1 as usize {
+            let from = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+            data.extend_from_slice(std::slice::from_raw_parts(from, row));
+        }
+        gpu.context.Unmap(&copy, 0);
+    }
+    data
+}
+
+/// Average difference between two pictures, per color of each pixel.
+fn difference(a: &[u8], b: &[u8]) -> f64 {
+    let colors = a.iter().zip(b).enumerate().filter(|(i, _)| i % 4 != 3);
+    let sum: u64 = colors.map(|(_, (a, b))| a.abs_diff(*b) as u64).sum();
+    sum as f64 / (a.len() / 4 * 3) as f64
+}
+
+/// Sends moving pictures and checks that what comes out is what went in, right away.
+fn round_trip(gpu: &Gpu, mut encoder: Encoder) {
+    let to_video = Converter::new(gpu, SIZE, SIZE, Direction::ToVideo).unwrap();
+    let mut decoder = Decoder::new(gpu, SIZE).unwrap();
+    let screen = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let shown = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let whole = (0, 0, SIZE.0, SIZE.1);
+    let mut times = vec![];
+    let mut last = 0.0;
+    for step in 0..6 {
+        let pattern = pattern(step);
+        unsafe {
+            let data = pattern.as_ptr().cast();
+            gpu.context
+                .UpdateSubresource(&screen, 0, None, data, SIZE.0 * 4, 0);
+        }
+        let mut decoded = None;
+        // Repeated the way `source` does it.
+        for repeat in 0..8 {
+            let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
+            to_video.convert(&screen, 0, SIZE, &video, whole).unwrap();
+            let start = Instant::now();
+            let complete = repeat == 0 && step < 2;
+            for data in encoder.encode(gpu, &video, complete).unwrap() {
+                assert_eq!(
+                    super::codec::is_complete(&data),
+                    complete,
+                    "only when asked"
+                );
+                decoded = decoder.decode(&data).unwrap().or(decoded);
+            }
+            times.push(start.elapsed());
+        }
+        let decoded = decoded.expect("a picture comes out for every one that goes in");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { decoded.texture.GetDesc(&mut desc) };
+        let from = (desc.Width, desc.Height);
+        let to_screen = Converter::new(gpu, from, SIZE, Direction::ToScreen).unwrap();
+        to_screen
+            .convert(&decoded.texture, decoded.slice, SIZE, &shown, whole)
+            .unwrap();
+        last = difference(&pattern, &read(gpu, &shown));
+        assert!(last < 6.0, "picture {step} differs by {last}");
+    }
+    times.sort();
+    let (middle, worst) = (times[times.len() / 2], times[times.len() - 1]);
+    println!("differs by {last:.2}, {middle:.1?} to encode and decode, at most {worst:.1?}");
+    assert!(middle < Duration::from_millis(100));
+}
+
+#[test]
+fn pictures_look_the_same_at_the_other_end() {
+    let Some((gpu, _media)) = gpu() else { return };
+    round_trip(&gpu, Encoder::new(&gpu, SIZE).unwrap());
+}
+
+#[test]
+fn encoding_works_without_help_from_the_graphics_card() {
+    let Some((gpu, _media)) = gpu() else { return };
+    round_trip(&gpu, Encoder::on_processor(&gpu, SIZE).unwrap());
+}
+
+#[test]
+fn an_encoder_that_was_late_catches_up() {
+    let Some((gpu, _media)) = gpu() else { return };
+    let mut encoder = Encoder::new(&gpu, SIZE).unwrap();
+    let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
+    let mut encode = |patience: u64, complete| {
+        encoder.patience = Duration::from_millis(patience);
+        encoder.encode(&gpu, &video, complete).unwrap()
+    };
+    // Does not wait for the results, as if the graphics card were busy.
+    let (mut sent, mut got) = (0, 0);
+    for i in 0..10 {
+        got += encode(0, i == 0).len();
+        sent += 1;
+    }
+    println!("{got} of {sent} pictures were ready");
+    got += encode(500, false).len();
+    assert_eq!(got, sent + 1, "nothing is lost, and nothing is held back");
+    assert_eq!(encode(500, false).len(), 1);
+
+    // Those that are late when somebody comes back are from the last time.
+    for _ in 0..3 {
+        encode(0, false);
+    }
+    let ready = encode(500, true);
+    assert_eq!(ready.len(), 1);
+    assert!(super::codec::is_complete(&ready[0]));
+}
+
+#[test]
+fn very_large_monitors_can_show_screens() {
+    let Some((gpu, _media)) = gpu() else { return };
+    for room in [(5120, 1440), (5120, 2880), (7680, 4320), (2160, 3840)] {
+        let largest = encoded_size(room, room);
+        assert!(Decoder::new(&gpu, largest).is_ok(), "{room:?}");
+    }
+}
+
+#[test]
+fn monitors_have_names_and_lasting_ids() {
+    let monitors = super::monitors();
+    assert_eq!(monitors.len(), desktop().screens.len());
+    for monitor in &monitors {
+        println!("{monitor:?}");
+        assert!(!monitor.id.is_empty() && !monitor.name.is_empty());
+        assert!(monitor.area.is_valid());
+    }
+    let again: Vec<_> = super::monitors().into_iter().map(|m| m.id).collect();
+    assert!(monitors.iter().map(|m| &m.id).eq(&again));
+}
+
+// ---------------------------------------------------------------------------------------
+// These use the desktop of whoever runs them, so they only run when asked for:
+//   cargo test --lib screen -- --ignored --nocapture --test-threads 1
+
+/// A plain white window in the top right corner of the main screen, while this exists.
+struct White(windows_sys::Win32::Foundation::HWND);
+
+impl White {
+    const AT: (i32, i32) = (320, 180);
+
+    fn show(area: Screen) -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        const SS_WHITERECT: u32 = 6;
+        let class = wide("Static");
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP | SS_WHITERECT,
+                area.x,
+                area.y,
+                area.w,
+                area.h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        unsafe {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(window);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        Self(window)
+    }
+}
+
+impl Drop for White {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+    }
+}
+
+/// The color of the main screen at this position, as the system reports it.
+fn pixel(x: i32, y: i32) -> [u8; 3] {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let color = GetPixel(dc, x, y);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        [color as u8, (color >> 8) as u8, (color >> 16) as u8]
+    }
+}
+
+/// Somewhere small, out of the way.
+fn corner() -> Screen {
+    let screen = desktop().screens[0];
+    Screen {
+        x: screen.x + screen.w - 640,
+        y: screen.y,
+        w: 640,
+        h: 360,
+        scale: 1.0,
+    }
+}
+
+#[test]
+#[ignore = "captures the screen"]
+fn captured_colors_are_right() {
+    crate::platform::init();
+    let area = corner();
+    let _white = White::show(area);
+    let at = (area.x + White::AT.0, area.y + White::AT.1);
+    println!("the system reports {:?}", pixel(at.0, at.1));
+
+    let (gpu, _media) = gpu().unwrap();
+    let screen = desktop().screens[0];
+    let output = gpu.output.clone().unwrap();
+    unsafe {
+        use windows::{Win32::Graphics::Dxgi::IDXGIOutput6, core::Interface};
+        let desc = output.cast::<IDXGIOutput6>().unwrap().GetDesc1().unwrap();
+        println!(
+            "color space {:?}, {} bits, up to {} nits",
+            desc.ColorSpace, desc.BitsPerColor, desc.MaxLuminance
+        );
+    }
+    let room = (screen.w as u32, screen.h as u32);
+    let mut watcher = Watcher::start();
+    let mut decoder = Decoder::new(&gpu, room).unwrap();
+    watcher.source.handle(&Video::Play { room, visit: 1 });
+    let mut decoded = None;
+    while let Some(picture) = watcher.picture(Duration::from_secs(3)) {
+        decoded = decoder.decode(&picture.data).unwrap().or(decoded);
+        if decoded.is_some() {
+            break;
+        }
+    }
+    let decoded = decoded.expect("a picture");
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { decoded.texture.GetDesc(&mut desc) };
+    let shown = gpu.texture(room, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let back = Converter::new(&gpu, (desc.Width, desc.Height), room, Direction::ToScreen).unwrap();
+    back.convert(
+        &decoded.texture,
+        decoded.slice,
+        room,
+        &shown,
+        (0, 0, room.0, room.1),
+    )
+    .unwrap();
+    let copy = gpu.readable(room, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let color = unsafe {
+        gpu.context.CopyResource(&copy, &shown);
+        let mut mapped = Default::default();
+        gpu.context
+            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .unwrap();
+        let (x, y) = ((at.0 - screen.x) as usize, (at.1 - screen.y) as usize);
+        let from = mapped
+            .pData
+            .cast::<u8>()
+            .add(y * mapped.RowPitch as usize + x * 4);
+        let color = [*from, *from.add(1), *from.add(2)];
+        gpu.context.Unmap(&copy, 0);
+        color
+    };
+    println!("captured, sent and decoded as {color:?}");
+    assert!(
+        color.iter().all(|c| *c > 245),
+        "white stays white: {color:?}"
+    );
+}
+
+/// Receives what `Source` sends, the way a viewer on another device would.
+struct Watcher {
+    source: Source,
+    incoming: Receiver<Video>,
+    assembler: Assembler,
+}
+
+impl Watcher {
+    fn start() -> Self {
+        let (link, incoming) = channel();
+        Self {
+            source: Source::start(link),
+            incoming,
+            assembler: Assembler::default(),
+        }
+    }
+
+    fn next(&mut self, wait: Duration) -> Option<Item> {
+        let end = Instant::now() + wait;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let message = self.incoming.recv_timeout(left).ok()?;
+            if let Some(item) = self.assembler.add(message).unwrap() {
+                if matches!(item, Item::Picture(_)) {
+                    self.source.handle(&Video::Taken);
+                }
+                return Some(item);
+            }
+        }
+    }
+
+    fn picture(&mut self, wait: Duration) -> Option<Picture> {
+        let end = Instant::now() + wait;
+        loop {
+            match self.next(end.saturating_duration_since(Instant::now()))? {
+                Item::Picture(picture) => return Some(picture),
+                Item::Failed(reason) => panic!("{reason}"),
+                Item::Pointer(image) => println!("  pointer of {:?}", image.size),
+                other => println!("  {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "captures the screen"]
+fn this_screen_is_captured_right_away() {
+    crate::platform::init();
+    let (gpu, _media) = gpu().unwrap();
+    let screen = desktop().screens[0];
+    let room = (screen.w as u32, screen.h as u32);
+    let mut watcher = Watcher::start();
+    let mut decoder = Decoder::new(&gpu, room).unwrap();
+    let start = Instant::now();
+    watcher.source.handle(&Video::Prepare(room));
+    let blank = watcher.picture(Duration::from_secs(5)).expect("to warm up");
+    decoder.decode(&blank.data).unwrap();
+    println!("ready after {:.0?}", start.elapsed());
+    assert_eq!(blank.visit, 0);
+    let quiet = watcher.picture(Duration::from_millis(500));
+    assert!(quiet.is_none(), "nothing else without asking");
+    // It gets ready again if anything about the monitors changes.
+    watcher.source.screens_changed();
+    let again = watcher.picture(Duration::from_secs(5)).expect("to warm up");
+    assert_eq!(again.visit, 0);
+    decoder.decode(&again.data).unwrap();
+
+    let mut first = vec![];
+    for round in 0..12 {
+        let start = Instant::now();
+        let visit = round + 1;
+        watcher.source.handle(&Video::Play { room, visit });
+        let picture = watcher.picture(Duration::from_secs(2)).expect("a picture");
+        let decoded = decoder.decode(&picture.data).unwrap();
+        first.push(start.elapsed());
+        assert_eq!((picture.screen, picture.visit), (screen, visit));
+        assert!(
+            super::codec::is_complete(&picture.data),
+            "needs no earlier one"
+        );
+        assert!(decoded.is_some(), "shown right away");
+        let (mut count, mut bytes) = (0, 0);
+        while start.elapsed() < Duration::from_millis(400) {
+            if let Some(next) = watcher.picture(Duration::from_millis(50)) {
+                decoder.decode(&next.data).unwrap();
+                (count, bytes) = (count + 1, bytes + next.data.len());
+            }
+        }
+        let size = picture.data.len() / 1024;
+        println!(
+            "{round}: first {size} KB, then {count} with {} KB",
+            bytes / 1024
+        );
+        watcher.source.handle(&Video::Pause);
+        while watcher.picture(Duration::from_millis(150)).is_some() {}
+    }
+    // Also while somebody is watching, and if they leave and come back at once.
+    let mut visit = 100;
+    watcher.source.handle(&Video::Play { room, visit });
+    for i in 0..4 {
+        if i % 2 == 0 {
+            watcher.source.screens_changed();
+        } else {
+            visit += 1;
+            watcher.source.handle(&Video::Pause);
+            watcher.source.handle(&Video::Play { room, visit });
+        }
+        let start = Instant::now();
+        loop {
+            let picture = watcher.picture(Duration::from_secs(5)).expect("a picture");
+            decoder.decode(&picture.data).unwrap();
+            if picture.visit == visit && super::codec::is_complete(&picture.data) {
+                break;
+            }
+        }
+        println!("went on after {:.0?}", start.elapsed());
+    }
+    watcher.source.handle(&Video::Pause);
+
+    first.sort();
+    println!("first picture decoded after {first:.0?}");
+    assert!(first[first.len() / 2] < Duration::from_millis(100));
+}
+
+#[test]
+#[ignore = "shows a small window for a moment"]
+fn a_viewer_shows_pictures_without_getting_in_the_way() {
+    use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    crate::platform::init();
+    let (gpu, _media) = gpu().unwrap();
+    let screen = desktop().screens[0];
+    // The size of the test picture, in half.
+    let area = Screen {
+        x: screen.x + screen.w - 640,
+        y: screen.y,
+        w: 640,
+        h: 360,
+        scale: 1.0,
+    };
+    let find = || unsafe {
+        let window = FindWindowW(wide("UnborderScreen").as_ptr(), std::ptr::null());
+        (!window.is_null()).then(|| IsWindowVisible(window) != 0)
+    };
+    let active = || unsafe { GetForegroundWindow() };
+    let before = active();
+
+    let (link, requests) = channel();
+    let viewer = Viewer::open(area, link, |e| panic!("{e}")).unwrap();
+    let wait = Duration::from_secs(3);
+    assert_eq!(requests.recv_timeout(wait), Ok(Video::Prepare((640, 360))));
+    assert_eq!(find(), Some(false), "ready, but not visible");
+
+    let mut encoder = Encoder::new(&gpu, SIZE).unwrap();
+    let to_video = Converter::new(&gpu, SIZE, SIZE, Direction::ToVideo).unwrap();
+    let pattern = pattern(0);
+    let source = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
+    let (data, whole) = (pattern.as_ptr().cast(), (0, 0, SIZE.0, SIZE.1));
+    unsafe {
+        gpu.context
+            .UpdateSubresource(&source, 0, None, data, SIZE.0 * 4, 0)
+    };
+    to_video.convert(&source, 0, SIZE, &video, whole).unwrap();
+
+    // The other device's screen is somewhere else on its desktop.
+    let theirs = Screen {
+        x: 100,
+        y: 200,
+        w: 1280,
+        h: 720,
+        scale: 1.0,
+    };
+    let mut send = |visit, complete| {
+        for data in encoder.encode(&gpu, &video, complete).unwrap() {
+            let picture = Picture {
+                data,
+                size: SIZE,
+                screen: theirs,
+                visit,
+            };
+            viewer.receive(Item::Picture(picture)).unwrap();
+            assert_eq!(requests.recv_timeout(wait), Ok(Video::Taken));
+        }
+    };
+    let red = PointerImage {
+        data: [0, 0, 255, 255].repeat(32 * 32),
+        size: (32, 32),
+        hot: (0, 0),
+    };
+    viewer.receive(Item::Pointer(red)).unwrap();
+
+    for round in 0..3 {
+        viewer.follow(Some((740, 700)));
+        let Ok(Video::Play { room, visit }) = requests.recv_timeout(wait) else {
+            panic!("it asks for the screen");
+        };
+        assert_eq!(room, (640, 360));
+        send(visit - 1, true);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(find(), Some(false), "not before there is something new");
+        let start = Instant::now();
+        for i in 0..8 {
+            send(visit, i == 0);
+        }
+        while find() != Some(true) {
+            assert!(start.elapsed() < wait, "the window appears");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let pixel = |x, y| unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            let color = GetPixel(dc, area.x + x, area.y + y);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            [color as u8, (color >> 8) as u8, (color >> 16) as u8]
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 24);
+        // The box at 300 to 400, the light background, and the pointer in between.
+        let (boxed, light, pointer) = (pixel(175, 175), pixel(20, 106), pixel(325, 255));
+        println!("round {round}: box {boxed:?}, light {light:?}, pointer {pointer:?}");
+        assert!(near(boxed, [20, 60, 200]), "{boxed:?}");
+        assert!(near(pointer, [255, 0, 0]), "{pointer:?}");
+
+        // The pointer moves without a new picture.
+        viewer.follow(Some((740 + 100, 700)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(near(pixel(375, 255), [255, 0, 0]), "it follows");
+        assert!(
+            !near(pixel(325, 255), [255, 0, 0]),
+            "and leaves nothing behind"
+        );
+        assert_eq!(active(), before, "the active window stays active");
+
+        let start = Instant::now();
+        viewer.follow(None);
+        while find() != Some(false) {
+            assert!(start.elapsed() < wait, "the window disappears");
+        }
+        println!("  gone after {:.1?}", start.elapsed());
+        assert_eq!(requests.recv_timeout(wait), Ok(Video::Pause));
+        send(visit, false);
+        assert_eq!(find(), Some(false), "a late picture does not bring it back");
+        assert_eq!(active(), before);
+    }
+    drop(viewer);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(find(), None, "nothing is left");
+}

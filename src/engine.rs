@@ -3,6 +3,7 @@
 //! all this are in the submodules.
 
 mod pairing;
+mod screen;
 mod transfers;
 mod view;
 
@@ -15,8 +16,11 @@ use crate::{
     log::now_ms,
     outbox::{Next, Outbox},
     platform,
-    proto::{Bulk, Button, ClipKind, ClipOffer, Hello, Input, Key, Msg, Purpose, Reply, VERSION},
+    proto::{
+        Bulk, Button, ClipKind, ClipOffer, Hello, Input, Key, Msg, Purpose, Reply, VERSION, Video,
+    },
     router::{Event, Outcome, Pointer, Router},
+    screen::Monitor,
     secure::{Identity, Link},
     transfer::Received,
 };
@@ -28,7 +32,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
-        mpsc::SyncSender,
+        mpsc::{Sender, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -62,6 +66,13 @@ pub struct Engine {
     /// The same for files being dragged here.
     drag_source: Mutex<Option<(u64, DeviceId)>>,
     dragged: (Mutex<Option<transfers::Dragged>>, Condvar),
+    /// Screens of other devices that are ready to be shown here.
+    shown_screens: Mutex<HashMap<DeviceId, screen::Shown>>,
+    /// Held while those are changed to match the settings.
+    viewer_update: Mutex<()>,
+    /// This device's screen, by the video link that asked for it.
+    shared_screens: Mutex<HashMap<u64, screen::Shared>>,
+    monitors: Mutex<Vec<Monitor>>,
     window: view::Window,
     /// Set to make `maintain` look for devices right away.
     look: (Mutex<bool>, Condvar),
@@ -74,8 +85,19 @@ struct Peer {
     session: u64,
     outbox: Arc<Outbox>,
     bulk: Option<SyncSender<Bulk>>,
+    video: Option<VideoLink>,
+    /// How to open that link, on the device that opened the others.
+    video_dial: Option<(SocketAddr, Redial)>,
     streams: Vec<TcpStream>,
     latency: Arc<AtomicU32>,
+}
+
+/// The link for the picture of a screen. Older versions do not have it, and it can break and come
+/// back while the others last.
+struct VideoLink {
+    id: u64,
+    queue: Sender<Video>,
+    stream: TcpStream,
 }
 
 #[derive(Default)]
@@ -128,6 +150,10 @@ impl Engine {
             clip_source: Default::default(),
             drag_source: Default::default(),
             dragged: Default::default(),
+            shown_screens: Default::default(),
+            viewer_update: Default::default(),
+            shared_screens: Default::default(),
+            monitors: Mutex::new(platform::screen::monitors()),
             window: Default::default(),
             look: Default::default(),
             greeting: 0.into(),
@@ -209,6 +235,7 @@ impl Engine {
             for id in missing {
                 self.redial_if_due(id);
             }
+            self.redial_videos();
             self.drop_stale_nearby();
 
             let (flag, wake) = &self.look;
@@ -393,7 +420,15 @@ impl Engine {
         if bulk.is_err() {
             self.remove_peer(id, session); // Half a connection is no use; try again.
         }
-        bulk.context("opening the bulk link")
+        bulk.context("opening the bulk link")?;
+
+        if let Some(peer) = self.peers.lock().unwrap().get_mut(&id)
+            && peer.session == session
+        {
+            peer.video_dial = Some((address, Redial::default()));
+        }
+        self.redial_videos();
+        Ok(())
     }
 
     /// Connects and introduces this device.
@@ -451,6 +486,7 @@ impl Engine {
                 self.add_peer(link, session, Some(welcome))
             }
             Purpose::Bulk { session } => self.add_bulk(link, session, Some(welcome)),
+            Purpose::Video { session } => self.add_video(link, session, Some(welcome)),
         }
     }
 
@@ -460,6 +496,7 @@ impl Engine {
             let new = Paired {
                 name: clean_name(name),
                 address: Some(address),
+                show: paired.show.clone(),
             };
             if *paired != new {
                 *paired = new;
@@ -469,7 +506,7 @@ impl Engine {
     }
 
     /// Removes a device from this side only.
-    fn forget(&self, id: DeviceId) {
+    fn forget(self: &Arc<Self>, id: DeviceId) {
         let layout = {
             let mut config = self.config();
             config.paired.remove(&id);
@@ -478,9 +515,15 @@ impl Engine {
             config.layout.clone()
         };
         self.router.lock().unwrap().set_layout(layout);
-        if let Some(peer) = self.peers.lock().unwrap().get(&id) {
+        let video = self.peers.lock().unwrap().get(&id).and_then(|peer| {
             peer.outbox.close();
+            Some(peer.video.as_ref()?.id)
+        });
+        // It should hang up now, but must not see anything more even if it does not.
+        if let Some(link) = video {
+            self.shared_screens.lock().unwrap().remove(&link);
         }
+        self.update_viewers();
         self.refresh();
     }
 
@@ -503,6 +546,8 @@ impl Engine {
             session,
             outbox: outbox.clone(),
             bulk: None,
+            video: None,
+            video_dial: None,
             streams: vec![link.stream().try_clone()?],
             latency: latency.clone(),
         };
@@ -552,7 +597,7 @@ impl Engine {
         Ok(())
     }
 
-    fn remove_peer(&self, id: DeviceId, session: u64) {
+    fn remove_peer(self: &Arc<Self>, id: DeviceId, session: u64) {
         {
             let mut peers = self.peers.lock().unwrap();
             if peers.get(&id).is_none_or(|p| p.session != session) {
@@ -565,6 +610,7 @@ impl Engine {
         // Whatever it had promised cannot be delivered any more.
         self.pulls.lock().unwrap().retain(|_, pull| pull.from != id);
         self.redial.lock().unwrap().remove(&id);
+        self.update_viewers();
         self.refresh();
     }
 
@@ -623,6 +669,7 @@ impl Engine {
                     config.layout.clone()
                 };
                 self.router.lock().unwrap().set_layout(layout);
+                self.update_viewers();
                 self.refresh();
             }
             Msg::Clipboard(offer) => self.offered(id, offer),
@@ -672,6 +719,7 @@ impl Engine {
             platform::input::set_pointer(pointer);
             self.refresh();
         }
+        self.follow_pointer();
     }
 
     fn stay_awake(&self) {
@@ -694,6 +742,7 @@ impl platform::Handler for Arc<Engine> {
             *self.dragged.0.lock().unwrap() = Some(transfers::Dragged::new(to, token));
         }
         if outcome.swallow {
+            self.follow_pointer();
             self.stay_awake();
         }
         if outcome.pointer.is_some() {
@@ -729,6 +778,7 @@ impl platform::Handler for Arc<Engine> {
         if desktop.is_valid() {
             self.router.lock().unwrap().set_desktop(desktop.clone());
             self.broadcast(&Msg::Screens(desktop), None);
+            self.update_monitors();
         }
     }
 
@@ -753,7 +803,7 @@ impl platform::Handler for Arc<Engine> {
 impl Peer {
     fn disconnect(self) {
         self.outbox.close();
-        for stream in self.streams {
+        for stream in self.streams.into_iter().chain(self.video.map(|v| v.stream)) {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
