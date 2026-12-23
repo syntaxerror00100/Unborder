@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Unborder: share one mouse and keyboard between computers</title>
-<meta name="description" content="Use one mouse and keyboard on all your Windows computers. Copy and paste or drag files between them over your own network. Free, open source, no account.">
+<meta name="description" content="Use one mouse and keyboard on all your Windows computers. Copy and drag files between them, and see a laptop’s screen on your monitor. Free, open source.">
 <link rel="canonical" href="https://syntaxerror00100.github.io/Unborder/">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#E6EDF0" media="(prefers-color-scheme: light)">
@@ -13,7 +13,7 @@
 <meta property="og:site_name" content="Unborder">
 <meta property="og:url" content="https://syntaxerror00100.github.io/Unborder/">
 <meta property="og:title" content="Unborder: share one mouse and keyboard between computers">
-<meta property="og:description" content="Use one mouse and keyboard on all your Windows computers. Copy and paste or drag files between them over your own network. Free, open source, no account.">
+<meta property="og:description" content="Use one mouse and keyboard on all your Windows computers. Copy and drag files between them, and see a laptop’s screen on your monitor. Free, open source.">
 <meta property="og:image" content="https://syntaxerror00100.github.io/Unborder/share.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -79,16 +79,18 @@ kbd {
 }
 .download:hover { background: color-mix(in srgb, var(--accent) 86%, var(--ink)); }
 .small { font-size: 1rem; color: var(--muted); }
+* + p.small { margin-top: 1rem; }
 @media (min-width: 60rem) {
   .intro { grid-template-columns: 7fr 5fr; align-items: end; }
 }
 
 /* The two computers you can try it on. */
 .stage { display: block; width: 100%; height: auto; overflow: visible; user-select: none; -webkit-user-select: none; }
-.stage text { font-family: inherit; fill: #fff; }
-.stage .who { font-size: 22px; font-weight: 600; }
-.stage .state { font-size: 17px; opacity: 0.82; }
-.stage .file {
+/* Without the picture in front, because these rules would not reach drawings that are used twice. */
+.who, .state, .file { font-family: inherit; fill: #fff; }
+.who { font-size: 22px; font-weight: 600; }
+.state { font-size: 17px; opacity: 0.82; }
+.file {
   font-size: 15px; font-weight: 500; text-anchor: middle;
   paint-order: stroke; stroke: #194454B0; stroke-width: 3px; stroke-linejoin: round;
 }
@@ -100,8 +102,8 @@ kbd {
 .touch { display: none; }
 @media (hover: none) { .touch { display: inline; } .mouse { display: none; } }
 @media (max-width: 45rem) {
-  .stage .who { font-size: 32px; }
-  .stage .state, .stage .file { display: none; }
+  .who { font-size: 32px; }
+  .state, .file { display: none; }
 }
 
 section { padding-block: clamp(3.5rem, 9vw, 7rem) 0; }
@@ -112,7 +114,12 @@ section { padding-block: clamp(3.5rem, 9vw, 7rem) 0; }
 .pair img { border-radius: 10px; width: 390px; }
 @media (min-width: 60rem) {
   .pair { grid-template-columns: 1fr auto; }
+  .pair.wide { grid-template-columns: 7fr 5fr; }
+  .pair.wide .figure { order: -1; }
 }
+.pane { fill: var(--surface); stroke: #12273340; }
+.bar { fill: var(--line); }
+.mark { fill: var(--accent); }
 
 .window { margin-top: 2rem; border-radius: 10px; border: 1px solid var(--line); }
 .does { display: grid; gap: 1.75rem 3.5rem; margin-top: 2.5rem; }
@@ -150,8 +157,9 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
         <p class="lede">Push the pointer past the edge of one screen and it continues on the next computer. The keyboard and the clipboard go with it.</p>
         <div class="get">
           <a class="download" href="https://github.com/syntaxerror00100/Unborder/releases/latest/download/Unborder-setup.exe">Download for Windows</a>
-          <span class="small">Free, 4.2 MB, version 0.1.0</span>
+          <span class="small">Free, 4.3 MB, version 0.2.0</span>
         </div>
+        <p class="small">New: <a href="#screen">see a laptop’s screen on your monitor</a></p>
       </div>
     </div>
 
@@ -163,14 +171,17 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
         <linearGradient id="shade" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" style="stop-color: var(--hill-4); stop-opacity: 0"/><stop offset="1" style="stop-color: var(--hill-4); stop-opacity: 0.9"/>
         </linearGradient>
+        <path id="arrow" d="M0 0V31L7.2 24.4L12.4 35.2L17.2 33L12.2 22.4L21.8 22Z" fill="#fff" stroke="#122733" stroke-width="2.2" stroke-linejoin="round"/>
         <clipPath id="screens"><rect x="70" y="30" width="572" height="322"/><rect x="718" y="168" width="344" height="216"/></clipPath>
       </defs>
       <g clip-path="url(#screens)">
+        <g id="hills">
         <rect x="70" y="30" width="992" height="354" fill="url(#sky)"/>
         <path d="M70 384L70 203.4L78 205.1L86 206.1L94 206.3L102 205.9L110 205.1L118 204.1L126 203.0L134 202.1L142 201.5L150 201.2L158 201.4L166 202.1L174 203.1L182 204.3L190 205.6L198 206.8L206 207.8L214 208.5L222 208.7L230 208.4L238 207.7L246 206.7L254 205.5L262 204.2L270 203.2L278 202.4L286 202.2L294 202.7L302 203.8L310 205.7L318 208.3L326 211.3L334 214.7L342 218.3L350 221.8L358 225.0L366 227.8L374 229.9L382 231.4L390 232.1L398 232.2L406 231.8L414 230.9L422 229.8L430 228.5L438 227.3L446 226.3L454 225.6L462 225.0L470 224.7L478 224.5L486 224.2L494 223.7L502 222.9L510 221.4L518 219.4L526 216.5L534 212.9L542 208.6L550 203.7L558 198.4L566 192.8L574 187.3L582 181.9L590 177.0L598 172.7L606 169.1L614 166.3L622 164.2L630 162.8L638 162.0L646 161.5L654 161.2L662 161.0L670 160.6L678 160.1L686 159.3L694 158.3L702 157.2L710 155.9L718 154.8L726 153.9L734 153.4L742 153.6L750 154.3L758 155.8L766 157.9L774 160.7L782 163.9L790 167.4L798 170.9L806 174.4L814 177.4L822 180.0L830 181.8L838 183.0L846 183.4L854 183.2L862 182.5L870 181.4L878 180.2L886 179.0L894 177.9L902 177.3L910 177.0L918 177.2L926 177.9L934 178.9L942 180.1L950 181.4L958 182.6L966 183.6L974 184.2L982 184.5L990 184.2L998 183.6L1006 182.7L1014 181.6L1022 180.6L1030 179.7L1038 179.4L1046 179.6L1054 180.6L1062 182.3V384Z" style="fill: var(--hill-1)"/>
         <path d="M70 384L70 254.6L78 253.0L86 251.3L94 249.2L102 246.9L110 244.3L118 241.4L126 238.3L134 235.0L142 231.6L150 228.2L158 224.9L166 221.8L174 218.9L182 216.4L190 214.3L198 212.7L206 211.6L214 211.0L222 210.8L230 211.1L238 211.7L246 212.6L254 213.6L262 214.8L270 215.9L278 217.0L286 217.9L294 218.6L302 219.1L310 219.3L318 219.3L326 219.1L334 218.7L342 218.3L350 217.8L358 217.4L366 217.1L374 217.0L382 217.1L390 217.5L398 218.1L406 219.0L414 220.1L422 221.4L430 222.8L438 224.2L446 225.5L454 226.7L462 227.6L470 228.2L478 228.4L486 228.3L494 227.8L502 226.8L510 225.6L518 224.0L526 222.2L534 220.3L542 218.4L550 216.5L558 214.8L566 213.3L574 212.2L582 211.5L590 211.1L598 211.2L606 211.6L614 212.4L622 213.5L630 214.8L638 216.2L646 217.8L654 219.3L662 220.7L670 222.1L678 223.2L686 224.2L694 225.1L702 225.8L710 226.4L718 227.1L726 227.7L734 228.5L742 229.5L750 230.7L758 232.3L766 234.3L774 236.6L782 239.3L790 242.3L798 245.7L806 249.3L814 253.0L822 256.8L830 260.5L838 264.1L846 267.4L854 270.4L862 273.0L870 275.1L878 276.8L886 278.0L894 278.7L902 279.0L910 279.0L918 278.7L926 278.2L934 277.6L942 276.9L950 276.3L958 275.8L966 275.4L974 275.1L982 274.9L990 274.9L998 274.9L1006 274.9L1014 274.9L1022 274.7L1030 274.2L1038 273.5L1046 272.5L1054 271.1L1062 269.4V384Z" style="fill: var(--hill-2)"/>
         <path d="M70 384L70 251.5L78 251.2L86 251.2L94 251.6L102 252.2L110 253.2L118 254.4L126 255.9L134 257.7L142 259.6L150 261.6L158 263.7L166 265.9L174 268.0L182 270.2L190 272.2L198 274.1L206 275.9L214 277.6L222 279.1L230 280.5L238 281.8L246 283.0L254 284.1L262 285.2L270 286.3L278 287.5L286 288.7L294 290.0L302 291.4L310 293.0L318 294.7L326 296.6L334 298.6L342 300.7L350 302.9L358 305.2L366 307.5L374 309.7L382 311.8L390 313.8L398 315.7L406 317.3L414 318.7L422 319.7L430 320.5L438 321.0L446 321.1L454 320.9L462 320.5L470 319.7L478 318.8L486 317.7L494 316.4L502 315.1L510 313.7L518 312.3L526 311.0L534 309.8L542 308.6L550 307.7L558 306.8L566 306.2L574 305.7L582 305.3L590 305.0L598 304.8L606 304.7L614 304.6L622 304.4L630 304.2L638 303.9L646 303.5L654 303.0L662 302.3L670 301.4L678 300.4L686 299.2L694 298.0L702 296.6L710 295.3L718 293.9L726 292.5L734 291.2L742 290.1L750 289.1L758 288.3L766 287.7L774 287.4L782 287.3L790 287.5L798 287.9L806 288.5L814 289.3L822 290.3L830 291.3L838 292.5L846 293.6L854 294.6L862 295.6L870 296.5L878 297.1L886 297.6L894 297.8L902 297.8L910 297.6L918 297.1L926 296.4L934 295.5L942 294.5L950 293.3L958 292.0L966 290.7L974 289.3L982 288.0L990 286.8L998 285.7L1006 284.6L1014 283.7L1022 282.9L1030 282.2L1038 281.6L1046 281.1L1054 280.7L1062 280.2V384Z" style="fill: var(--hill-3)"/>
         <path d="M70 384L70 344.6L78 345.0L86 345.4L94 345.7L102 345.8L110 345.9L118 345.9L126 345.8L134 345.6L142 345.3L150 345.0L158 344.6L166 344.3L174 343.9L182 343.5L190 343.2L198 343.0L206 342.9L214 342.8L222 342.8L230 343.0L238 343.2L246 343.6L254 344.0L262 344.5L270 345.1L278 345.8L286 346.5L294 347.2L302 347.8L310 348.4L318 349.0L326 349.4L334 349.7L342 349.9L350 349.9L358 349.7L366 349.3L374 348.8L382 348.0L390 347.1L398 346.0L406 344.7L414 343.3L422 341.8L430 340.2L438 338.5L446 336.7L454 335.0L462 333.2L470 331.5L478 329.8L486 328.2L494 326.6L502 325.2L510 323.9L518 322.6L526 321.5L534 320.5L542 319.6L550 318.8L558 318.0L566 317.3L574 316.6L582 315.9L590 315.2L598 314.5L606 313.8L614 313.0L622 312.1L630 311.2L638 310.2L646 309.1L654 307.9L662 306.7L670 305.4L678 304.1L686 302.8L694 301.5L702 300.3L710 299.1L718 298.0L726 297.0L734 296.1L742 295.5L750 294.9L758 294.6L766 294.5L774 294.6L782 294.9L790 295.3L798 296.0L806 296.9L814 297.9L822 299.1L830 300.4L838 301.8L846 303.2L854 304.7L862 306.2L870 307.7L878 309.2L886 310.5L894 311.9L902 313.1L910 314.2L918 315.2L926 316.1L934 316.9L942 317.6L950 318.2L958 318.7L966 319.2L974 319.6L982 320.0L990 320.4L998 320.8L1006 321.3L1014 321.8L1022 322.4L1030 323.1L1038 323.8L1046 324.7L1054 325.6L1062 326.6V384Z" style="fill: var(--hill-4)"/>
+        </g>
         <rect x="70" y="232" width="572" height="120" fill="url(#shade)"/>
         <rect x="718" y="284" width="344" height="100" fill="url(#shade)"/>
         <text class="who" x="94" y="306">Studio PC</text><text class="state" x="94" y="330">This computer</text>
@@ -183,7 +194,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
           <path d="M-33 23V8L-16 -8L4 12L14 3L33 18V23Z" fill="#B4543A"/>
           <text class="file" y="48">holiday.jpg</text>
         </g>
-        <path id="pointer" transform="translate(300 190)" d="M0 0V31L7.2 24.4L12.4 35.2L17.2 33L12.2 22.4L21.8 22Z" fill="#fff" stroke="#122733" stroke-width="2.2" stroke-linejoin="round"/>
+        <use id="pointer" href="#arrow" transform="translate(300 190)"/>
       </g>
       <rect class="casing" x="65" y="25" width="582" height="332" rx="11" stroke-width="12"/>
       <path class="stand" d="M325 363H387L399 402H313Z"/><rect class="solid" x="258" y="400" width="196" height="13" rx="6.5"/>
@@ -220,8 +231,57 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
         <div><dt>Files</dt><dd>Drag them past the edge and drop them in any folder there.</dd></div>
         <div><dt>Shortcuts</dt><dd><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> and an arrow key switches without the mouse. With <kbd>L</kbd> it locks all computers.</dd></div>
         <div><dt>No surprises</dt><dd>The pointer stays put while you move a window or select text, or while a game holds on to it.</dd></div>
-        <div><dt>Light</dt><dd>It uses about 3 MB of memory in the background, and no processor time while nothing happens.</dd></div>
+        <div><dt>Light</dt><dd>It uses about 3 MB of memory in the background, and no processor time while nothing happens. Showing a screen takes 100 to 240 MB, only where you turn it on.</dd></div>
       </dl>
+    </section>
+
+    <section class="pair wide" id="screen">
+      <div>
+        <h2>See a laptop’s screen on your monitor</h2>
+        <ol>
+          <li>On the laptop, open <b>Settings</b> and turn on <b>Let other computers show this screen</b>.</li>
+          <li>On the computer with the monitor, open <b>Settings</b> and turn on <b>Show the screen of</b> your laptop <b>here</b>.</li>
+          <li>Push the pointer past the edge. The laptop fills the monitor until you come back.</li>
+        </ol>
+        <p>The monitor never switches its input, and you choose which one to use if you have several. The picture is as smooth as on the laptop, up to 144 times a second, if its graphics card and the network can keep up.</p>
+        <p class="small">You see the laptop’s main screen, without sound. Leave the lid open, because that screen has to stay on.</p>
+      </div>
+      <div class="figure">
+        <svg class="stage" id="desk" viewBox="0 0 766 398" role="img" aria-label="A monitor with a laptop next to it. The pointer is on the laptop, and the monitor shows the same picture as the laptop.">
+          <defs>
+            <symbol id="laptop" viewBox="0 0 512 288">
+              <use href="#hills" transform="translate(-1068.7 -250) scale(1.4884)"/>
+              <rect y="168" width="512" height="120" fill="url(#shade)"/>
+              <rect class="pane" x="176" y="28" width="304" height="188" rx="7"/>
+              <rect class="mark" x="198" y="50" width="104" height="11" rx="3"/>
+              <path class="bar" d="M198 74H458V80H198ZM198 88H420V94H198ZM198 193H458V195H198Z"/>
+              <path class="mark" d="M210 193V160H238V193ZM252 193V142H280V193ZM294 193V151H322V193ZM336 193V126H364V193ZM378 193V134H406V193ZM420 193V112H448V193Z"/>
+              <text class="who" x="24" y="246">Work laptop</text><text class="state" x="24" y="269">Connected</text>
+            </symbol>
+          </defs>
+          <svg x="12" y="12" width="512" height="288" viewBox="0 0 512 288">
+            <use href="#hills" transform="translate(-62.7 -26.9) scale(0.8951)"/>
+            <rect y="168" width="512" height="120" fill="url(#shade)"/>
+            <rect class="pane" x="32" y="30" width="236" height="164" rx="7"/>
+            <path class="bar" d="M52 52H150V61H52ZM52 78H248V84H52ZM52 94H236V100H52ZM52 110H244V116H52ZM52 126H190V132H52ZM52 152H240V158H52ZM52 168H214V174H52Z"/>
+            <rect class="pane" x="236" y="66" width="236" height="152" rx="7"/>
+            <rect x="248" y="78" width="212" height="128" fill="#F3B562"/><circle cx="400" cy="112" r="19" fill="#FFF3D6"/>
+            <path d="M248 206V172L302 126L366 184L396 158L460 200V206Z" fill="#B4543A"/>
+            <text class="who" x="24" y="246">Studio PC</text><text class="state" x="24" y="269">This computer</text>
+            <use id="shown" href="#laptop" width="512" height="288"/>
+            <use id="here" href="#arrow" transform="translate(392 96)"/>
+          </svg>
+          <svg x="565" y="273" width="180" height="101.25" viewBox="0 0 512 288">
+            <use href="#laptop" width="512" height="288"/>
+            <g id="there" transform="translate(392 96)"><use href="#arrow" transform="scale(1.8)"/></g>
+          </svg>
+          <rect class="casing" x="7" y="7" width="522" height="298" rx="10" stroke-width="11"/>
+          <path class="stand" d="M240 311H296L307 384H229Z"/><rect class="solid" x="180" y="382" width="176" height="12" rx="6"/>
+          <rect class="casing" x="561.5" y="269.5" width="187" height="108" rx="7" stroke-width="8"/>
+          <path class="solid" d="M544 381H766V384Q766 394 755 394H555Q544 394 544 384Z"/><path class="stand" d="M631 381H679Q678 385 673 385H637Q632 385 631 381Z"/>
+        </svg>
+        <p class="try"><span class="mouse">Try it: move your mouse to the laptop and back.</span><span class="touch">Try it: tap the laptop, then the monitor.</span></p>
+      </div>
     </section>
 
     <section class="split">
@@ -229,6 +289,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
       <div>
         <p>Your computers talk to each other directly, and everything between them is encrypted. There is no server in between, and Unborder collects nothing.</p>
         <p>Other people on the same network can ask to connect, but nothing happens unless you confirm the digits. Passwords copied from a password manager stay on that computer, if it marks them as private. Most do.</p>
+        <p>No computer shows its screen to the others unless you turn that on there. Then all computers you have connected can see it, until you turn it off.</p>
         <p><a href="https://github.com/syntaxerror00100/Unborder/blob/main/DESIGN.md">How it works, and why pairing is safe</a></p>
       </div>
     </section>
@@ -237,7 +298,9 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
       <h2>Questions</h2>
       <div>
         <h3>Do I need a KVM switch or a special cable?</h3>
-        <p>No. Unborder is only a program, and you install it on every computer. Each computer keeps using its own screen.</p>
+        <p>No. Unborder is only a program, and you install it on every computer. The monitors stay plugged in where they are.</p>
+        <h3>Can my monitor show my laptop without a cable?</h3>
+        <p>Yes, over your network, for as long as the pointer is on the laptop. The monitor shows <a href="#screen">the same picture as the laptop</a>, so it does not give the laptop a second screen.</p>
         <h3>Do the computers have to be on the same Wi-Fi?</h3>
         <p>They have to be on the same network, and a cable works too. If one does not show up by itself, you can enter its IP address.</p>
         <h3>Can I share a mouse and keyboard between more than two computers?</h3>
@@ -254,7 +317,8 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
           <li>You need Windows 10 (version 1809) or later, 64-bit, on every computer you want to use.</li>
           <li>The installer is not signed yet, so Windows may warn about an unknown publisher.</li>
           <li>Connected computers can also control programs that run as administrator. You can turn that off in the installer.</li>
-          <li>The lock screen and permission prompts cannot be controlled from another computer.</li>
+          <li>The lock screen and permission prompts cannot be controlled from another computer, or shown on one.</li>
+          <li>If you have version 0.1.0, install the new one over it. Your connected computers and settings are kept. To show a screen, both computers need 0.2.0 or later.</li>
           <li>This is an early version. If something does not work, please <a href="https://github.com/syntaxerror00100/Unborder/issues">report it</a>.</li>
         </ul>
         <div class="get">
@@ -276,6 +340,25 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
 </div>
 
 <script>
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const put = (element, p) => element.setAttribute("transform", `translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})`);
+// Where the pointer is at some time, on a path of [time, x, y].
+const along = (path, t) => {
+  const i = path.findIndex(step => step[0] > t);
+  if (i < 0) return { x: path.at(-1)[1], y: path.at(-1)[2], done: true };
+  const [a, b] = [path[i - 1], path[i]];
+  let k = (t - a[0]) / (b[0] - a[0]);
+  k = k * k * (3 - 2 * k);
+  return { x: a[1] + (b[1] - a[1]) * k, y: a[2] + (b[2] - a[2]) * k, done: false };
+};
+// Runs something once, a moment after the picture has come into view.
+const whenSeen = (stage, run) => new IntersectionObserver((entries, observer) => {
+  if (!entries[0].isIntersecting) return;
+  observer.disconnect();
+  setTimeout(() => { if (!stage.matches(":hover")) run(); }, 900);
+}, { threshold: 0.6 }).observe(stage);
+const isCalm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 // Moves the pointer across the two screens, the way the program does it.
 (() => {
   const stage = document.getElementById("stage"), photo = document.getElementById("photo");
@@ -285,7 +368,6 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
     { name: "Studio PC", x: 70, y: 30, w: 572, h: 322, from: LEFT, to: BETWEEN },
     { name: "Work laptop", x: 718, y: 168, w: 344, h: 216, from: BETWEEN, to: LEFT + WIDTH },
   ];
-  const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
   let file = { x: 190, y: 120 }, home = screens[0], held = null;
 
   const raw = e => {
@@ -306,7 +388,6 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
     const s = screenAt(p);
     return { x: clamp(p.x, s.x, s.x + s.w), y: clamp(p.y, s.y, s.y + s.h) };
   };
-  const put = (element, p) => element.setAttribute("transform", `translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})`);
   const show = p => {
     put(pointer, p);
     if (held) put(photo, file = { x: p.x - held.x, y: p.y - held.y });
@@ -358,27 +439,49 @@ footer nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
     stage.addEventListener(type, e => drop((e.pointerType === "touch" ? follow : cross)(raw(e))));
 
   // Shows it once by itself: fetch the photo and take it to the laptop.
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (isCalm) return;
   const path = [[0, 300, 235], [700, 152, 168], [950, 152, 168], [2300, 900, 150], [2600, 900, 150], [3200, 985, 250]];
   const play = start => now => {
-    const t = now - start, i = path.findIndex(step => step[0] > t);
-    const at = i < 0 ? path.at(-1) : (() => {
-      const [a, b] = [path[i - 1], path[i]];
-      let k = (t - a[0]) / (b[0] - a[0]);
-      k = k * k * (3 - 2 * k);
-      return [0, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
-    })();
-    const p = cross({ x: at[1], y: at[2] });
+    const t = now - start, at = along(path, t), p = cross(at);
     if (!held && t > 800 && t < 2400) { held = { x: p.x - file.x, y: p.y - file.y }; photo.style.opacity = 0.75; }
     if (held && t >= 2450) { drop(p); }
     show(p);
-    demo = i < 0 ? 0 : requestAnimationFrame(play(start));
+    demo = at.done ? 0 : requestAnimationFrame(play(start));
   };
-  new IntersectionObserver((entries, observer) => {
-    if (!entries[0].isIntersecting) return;
-    observer.disconnect();
-    setTimeout(() => { if (!stage.matches(":hover")) demo = requestAnimationFrame(now => play(now)(now)); }, 900);
-  }, { threshold: 0.6 }).observe(stage);
+  whenSeen(stage, () => { demo = requestAnimationFrame(now => play(now)(now)); });
+})();
+
+// Shows the laptop on the monitor for as long as the pointer is on the laptop.
+(() => {
+  const [stage, shown, here, there] = ["desk", "shown", "here", "there"].map(id => document.getElementById(id));
+  const WIDTH = 766, HEIGHT = 398, BETWEEN = 541; // As in the viewBox.
+  // The pointer is always seen on the monitor: on its own windows, or on those of the laptop.
+  const show = p => {
+    const isAway = p.x >= BETWEEN, [from, to] = isAway ? [BETWEEN, WIDTH] : [0, BETWEEN];
+    const at = { x: clamp((p.x - from) / (to - from), 0, 1) * 512, y: clamp(p.y / HEIGHT, 0, 1) * 288 };
+    shown.style.display = there.style.display = isAway ? "" : "none";
+    put(here, at);
+    put(there, at);
+  };
+  let demo = 0;
+  const follow = e => {
+    cancelAnimationFrame(demo);
+    const r = stage.getBoundingClientRect();
+    show({ x: (e.clientX - r.left) / r.width * WIDTH, y: (e.clientY - r.top) / r.height * HEIGHT });
+  };
+  stage.classList.add("live");
+  stage.addEventListener("pointermove", e => { if (e.pointerType !== "touch") follow(e); });
+  stage.addEventListener("click", follow);
+
+  if (isCalm) return;
+  const path = [[0, 250, 240], [500, 250, 240], [1500, 541, 170], [2500, 713, 135]];
+  const play = start => now => {
+    const at = along(path, now - start);
+    show(at);
+    if (!at.done) demo = requestAnimationFrame(play(start));
+  };
+  show(along(path, 0));
+  whenSeen(stage, () => { demo = requestAnimationFrame(now => play(now)(now)); });
 })();
 </script>
 </body>
