@@ -5,10 +5,12 @@
 //! written to a file in the user's own profile.
 
 use crate::{
-    config::Settings,
+    config::{Settings, Show},
     engine::Engine,
+    geometry::Side,
     id::{self, DeviceId},
     layout::Cell,
+    screen::Monitor,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -34,6 +36,8 @@ pub struct View {
     pub pairing: Option<PairingView>,
     pub transfers: Vec<TransferView>,
     pub settings: Settings,
+    /// Of this device, from left to right.
+    pub monitors: Vec<Monitor>,
     /// The device the pointer is on, if it is not this one.
     pub focus: Option<DeviceId>,
     /// A problem to tell the user about.
@@ -48,6 +52,12 @@ pub struct DeviceView {
     pub online: bool,
     /// Round trip in microseconds.
     pub latency: Option<u32>,
+    /// The edge of this device that leads there, if any.
+    pub edge: Option<Side>,
+    /// Whether and where its screen is shown here.
+    pub show: Option<Show>,
+    /// It is connected and has a version that can show screens.
+    pub has_video: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -86,6 +96,10 @@ pub enum Command {
     CancelPairing,
     Unpair(DeviceId),
     Move(DeviceId, Cell),
+    /// Move it next to this device, on that side.
+    Place(DeviceId, Side),
+    /// Whether and where to show its screen.
+    Show(DeviceId, Option<Show>),
     SendFiles(DeviceId, Vec<PathBuf>),
     StopTransfer(u64),
     Change(Settings),

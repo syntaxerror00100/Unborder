@@ -236,6 +236,8 @@ impl Engine {
                 Paired {
                     name: name.into(),
                     address: Some(address),
+                    show: None,
+                    show_offered: false,
                 },
             );
             config.layout.add(self.identity.id, id);

@@ -30,6 +30,7 @@ have the background process fetch files for it that only administrators may see.
 | `proto.rs` | All messages between devices. |
 | `outbox.rs` | Messages waiting to be sent. Merges pointer movement if the network is slow. |
 | `transfer.rs` | Files and large clipboard contents. |
+| `screen.rs`, `engine/screen.rs` | Showing the screens of other devices. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
 | `ui/` | The window. |
@@ -58,12 +59,21 @@ A stranger can ask to pair, but nothing else. Only one request is shown at a tim
 that is declined, others are refused for a while, and longer each time. With **Visible to
 nearby devices** off, the device does not announce itself and refuses all requests.
 
+Removing a device does not depend on its cooperation. It is told, so that it can remove this
+one as well. But from that moment on nothing it sends has any effect, its file and screen
+connections are closed, and after two seconds so is the last one. New connections from it are
+turned away.
+
 The private key is stored encrypted with the user's Windows account.
 
 ## Connections
 
-Each pair of devices keeps two connections: one for input and small messages, and one for
-files and clipboard contents. A large file therefore never delays the pointer.
+Each pair of devices keeps three connections: one for input and small messages, one for
+files and clipboard contents, and one for the picture of a screen. A large file or a busy
+screen therefore never delays the pointer.
+
+The third one came later. Versions without it turn it away, and everything else works with
+them as before. If it breaks, it is opened again without touching the others.
 
 Paired devices connect as soon as they see each other's announcement, or at the last known
 address. If both try at once, the newest connection wins. A device that has been silent for
@@ -78,6 +88,49 @@ quarter of a millisecond is added between the mouse and the network.
 
 While the pointer is elsewhere, the local one rests under a tiny invisible window without a
 cursor. If the program ends unexpectedly, that window disappears and the pointer is back.
+
+## Showing screens
+
+The screen of another device is shown for exactly as long as the pointer is on it, as decided
+by `router.rs`. There is no second state that could disagree. So whatever brings the pointer
+back, be it the edge, a shortcut, locking, or a lost connection, also hides the screen. Which
+edge leads there is the arrangement of the screens and not a separate setting.
+
+A picture takes this way:
+
+1. The source copies its main screen with desktop duplication, which reports only changes.
+2. The graphics card converts it and encodes it as H.264, never larger than the monitor it is
+   for. It does so every time the screen is drawn, up to 144 times a second, or as often as
+   encoders are able to at that size. Without a suitable encoder, the processor does it, at most
+   60 times a second.
+3. The viewer decodes it on its graphics card and draws it in a window without a border, above
+   everything else. The window never becomes the active one and takes no input.
+
+Crossing the edge should not feel like starting something. So the connection is open and both
+sides have their encoder, decoder and hidden window ready from the moment the devices connect.
+A black picture is sent through once, because the very first one takes much longer than the
+others. Nothing is captured until the pointer crosses. Every visit has a number, which comes
+back with each picture. The window appears when the first one of this visit has been decoded,
+so an old one that was still on its way is never seen.
+
+Being ready takes memory, mostly for the video encoder: about 240 MB on the device whose
+screen is shown and 100 MB on the one that shows it. It takes no processor time. Devices that
+do not use this load none of it.
+
+The pointer is not part of the picture. The device with the mouse knows where it is before the
+other one does, so the viewer draws it itself. It is as quick as the local pointer, even if the
+picture is a little behind.
+
+Only as many pictures are on their way as fit in 50 milliseconds. If the network is slower than
+that, pictures are left out instead of queued, and the delay stays short. When the screen stops
+changing, a few more pictures are sent to make it sharp. The log of the device that shows the
+screen tells how many pictures per second there were.
+
+A device only sends its screen if its own settings allow that, which they do not at first.
+Turning it off ends it immediately. Nothing about monitor inputs or display modes is touched.
+
+The system libraries for this are loaded when they are first needed. Some editions of Windows
+do not have all of them, and Unborder has to start there, too.
 
 ## Clipboard
 
@@ -102,7 +155,7 @@ of memory, and leaves the window empty on computers without a suitable driver.
 ## Supporting another operating system
 
 1. Add a folder next to `src/platform/windows` with the same public functions: `input`,
-   `clipboard`, `drag`, and the small ones from `mod.rs` and `shell.rs`.
+   `clipboard`, `drag`, `screen`, and the small ones from `mod.rs` and `shell.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`

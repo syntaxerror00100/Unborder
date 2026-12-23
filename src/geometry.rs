@@ -25,6 +25,15 @@ pub struct Screen {
 }
 
 impl Screen {
+    /// Rejects geometry that would break the maths below. Screens come from other devices.
+    pub fn is_valid(&self) -> bool {
+        (1..=65_536).contains(&self.w)
+            && (1..=65_536).contains(&self.h)
+            && self.x.abs() <= 1_000_000
+            && self.y.abs() <= 1_000_000
+            && (0.25..=10.0).contains(&self.scale)
+    }
+
     fn left(&self) -> f64 {
         self.x as f64
     }
@@ -58,17 +67,10 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// Rejects geometry that would break the maths below. Screens come from other devices.
     pub fn is_valid(&self) -> bool {
         !self.screens.is_empty()
             && self.screens.len() <= 32
-            && self.screens.iter().all(|s| {
-                (1..=65_536).contains(&s.w)
-                    && (1..=65_536).contains(&s.h)
-                    && s.x.abs() <= 1_000_000
-                    && s.y.abs() <= 1_000_000
-                    && (0.25..=10.0).contains(&s.scale)
-            })
+            && self.screens.iter().all(Screen::is_valid)
     }
 
     pub fn scale(&self) -> f64 {

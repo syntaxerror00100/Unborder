@@ -247,13 +247,14 @@ impl Engine {
         let id = link.peer;
         // A short queue keeps memory low and lets a stopped transfer stop quickly.
         let (bulk, outgoing) = sync_channel::<Bulk>(4);
-        {
+        let outbox = {
             let mut peers = self.peers.lock().unwrap();
             let peer = peers.get_mut(&id).filter(|p| p.session == session);
             let peer = peer.context("no matching control link")?;
             peer.streams.push(link.stream().try_clone()?);
             peer.bulk = Some(bulk);
-        }
+            peer.outbox.clone()
+        };
         if let Some(reply) = greeting {
             link.tx.send(&reply)?;
         }
@@ -270,7 +271,9 @@ impl Engine {
         });
         self.spawn("bulk-receive", move |e| {
             let mut active = Active::new();
-            while let Ok(message) = rx.recv::<Bulk>() {
+            while let Ok(message) = rx.recv::<Bulk>()
+                && !outbox.is_closed()
+            {
                 e.received_bulk(id, message, &mut active);
             }
             for unfinished in active.into_keys() {

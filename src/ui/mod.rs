@@ -6,8 +6,10 @@ mod theme;
 mod window;
 
 use crate::{
+    config::Show,
+    geometry::Side,
     id::DeviceId,
-    ipc::{self, Command, PairingView, ToWindow, TransferView, View},
+    ipc::{self, Command, DeviceView, PairingView, ToWindow, TransferView, View},
 };
 use anyhow::Result;
 use egui::{
@@ -427,10 +429,19 @@ impl Window {
                         "Start when you sign in",
                         "Your devices reconnect by themselves.",
                     );
+                    theme::toggle(
+                        ui,
+                        &mut s.share_screen,
+                        "Let other computers show this screen",
+                        "Your connected devices can see it, for example while their pointer is here.",
+                    );
                     if s != view.settings {
                         // Show the change right away; the engine confirms it a moment later.
                         self.view.lock().unwrap().settings = s.clone();
                         self.send(Command::Change(s));
+                    }
+                    for device in &view.devices {
+                        self.screen_settings(ui, view, device);
                     }
 
                     ui.add_space(16.0);
@@ -465,6 +476,73 @@ impl Window {
                     ui.add_space(16.0);
                 });
             });
+    }
+}
+
+impl Window {
+    /// Whether and where to show the screen of another device.
+    fn screen_settings(&self, ui: &mut Ui, view: &View, device: &DeviceView) {
+        let DeviceView { id, name, .. } = device;
+        let mut on = device.show.is_some();
+        let changed = theme::toggle(
+            ui,
+            &mut on,
+            &format!("Show the screen of {name} here"),
+            "It fills one of your monitors while the pointer is on that computer.",
+        );
+        if changed {
+            self.show_screen(*id, on.then(Show::default));
+        }
+        let Some(show) = &device.show else { return };
+        if device.online && !device.has_video {
+            let text = format!(
+                "{name} is not ready for this. If that does not change in a moment, install this \
+                 version of Unborder there, too."
+            );
+            ui.label(theme::muted(ui, text));
+        }
+        ui.label("When the pointer leaves through the");
+        ui.horizontal_wrapped(|ui| {
+            for (side, text) in [
+                (Side::Left, "Left edge"),
+                (Side::Right, "Right edge"),
+                (Side::Up, "Top edge"),
+                (Side::Down, "Bottom edge"),
+            ] {
+                if theme::choice(ui, device.edge == Some(side), text).clicked() {
+                    self.send(Command::Place(*id, side));
+                }
+            }
+        });
+        ui.label("Show it on");
+        ui.horizontal_wrapped(|ui| {
+            // A monitor that is not connected counts as not chosen until it is back.
+            let chosen = view
+                .monitors
+                .iter()
+                .find(|m| Some(&m.id) == show.monitor.as_ref());
+            if theme::choice(ui, chosen.is_none(), "The monitor at that edge").clicked() {
+                self.show_screen(*id, Some(Show::default()));
+            }
+            for monitor in &view.monitors {
+                let is_chosen = chosen.is_some_and(|c| c.id == monitor.id);
+                if theme::choice(ui, is_chosen, &monitor.name).clicked() {
+                    let monitor = Some(monitor.id.clone());
+                    self.show_screen(*id, Some(Show { monitor }));
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn show_screen(&self, id: DeviceId, show: Option<Show>) {
+        // Show the change right away; the engine confirms it a moment later.
+        let mut view = self.view.lock().unwrap();
+        if let Some(device) = view.devices.iter_mut().find(|d| d.id == id) {
+            device.show = show.clone();
+        }
+        drop(view);
+        self.send(Command::Show(id, show));
     }
 }
 

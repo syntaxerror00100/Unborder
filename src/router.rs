@@ -130,6 +130,14 @@ impl Router {
         }
     }
 
+    /// The device the pointer is on, if it is not this one, and where it is there.
+    pub fn position(&self) -> Option<(DeviceId, (i32, i32))> {
+        match self.focus {
+            Focus::Here => None,
+            Focus::On { id, at } => Some((id, (at.0 as i32, at.1 as i32))),
+        }
+    }
+
     pub fn set_desktop(&mut self, desktop: Desktop) {
         self.desktop = desktop;
     }
@@ -519,6 +527,7 @@ mod tests {
 
         r.push(100, 5);
         assert_eq!(drain(&r.b), [Msg::Input(Input::Move { x: 100, y: 725 })]);
+        assert_eq!(r.router.position(), Some((B, (100, 725))));
 
         let out = r.push(-200, 0);
         assert!(
@@ -527,6 +536,7 @@ mod tests {
         );
         assert_eq!(drain(&r.b), [Msg::Leave]);
         assert_eq!(r.router.focus(), None);
+        assert_eq!(r.router.position(), None);
     }
 
     #[test]

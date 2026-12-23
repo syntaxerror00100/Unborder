@@ -42,6 +42,7 @@ networks do not let computers find each other.
 | Lock all computers | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> |
 | Copy text, images or files | Copy and paste as usual |
 | Move files over | Drag them past the edge and drop them where you want, or copy and paste |
+| See the other computer's screen | [Turn it on once](#see-a-laptops-screen-on-your-monitor), then push the pointer past the edge |
 | Send files | Drop them on the window, or click a computer and choose **Send files…** |
 | Remove a computer | Click it and choose **Remove** |
 
@@ -50,9 +51,30 @@ Files you send arrive in `Downloads\Unborder`.
 The pointer does not switch while you move a window or select text, while a game holds on to it, or in the
 very corners of the screen, so it does not leave by accident.
 
+## See a laptop's screen on your monitor
+
+Unborder can show the screen of the computer that you are controlling on one of your own
+monitors. Push the pointer past the edge, and the laptop fills the monitor. Come back, and
+your own windows are there again. The monitor never switches its input or resolution.
+
+Both computers need Unborder 0.2.0 or later.
+
+1. On the laptop, open **Settings** and turn on **Let other computers show this screen**. It
+   is off at first, because all computers you have connected can then see that screen.
+2. On the computer with the monitors, open **Settings** and turn on **Show the screen of
+   *laptop* here**.
+3. Below that, choose the edge that leads to the laptop and the monitor to show it on. The
+   edge is the same as in the arrangement of the screens, so changing one changes the other.
+
+The laptop's screen has to stay on, so do not close the lid unless another screen is connected
+to it. A cable, or Wi-Fi with a strong signal, makes the picture smoother.
+
 ## Limits
 
 - The lock screen and permission prompts cannot be controlled from another computer.
+- When a computer's screen is shown on another one, that is always its main screen, without
+  sound, and not if it is rotated. The lock screen, permission prompts, and protected videos
+  are not shown.
 - If you turn off the administrator option in the installer, programs that run as
   administrator cannot be controlled, and the pointer cannot leave the screen while one is in
   front. Run the installer again to change it.
@@ -68,6 +90,10 @@ very corners of the screen, so it does not leave by accident.
   **Visible to nearby devices** is on. If you did not use the installer, allow
   `unborder.exe` through the firewall.
 - **A paired computer stays offline.** Check that Unborder is running there.
+- **The laptop's screen does not appear.** It has to be [turned on](#see-a-laptops-screen-on-your-monitor)
+  on both computers. Unborder tells you so the first time you move the pointer there. If it is
+  on, open the window: it shows a message if the laptop does not allow it or cannot do it. The
+  mouse and keyboard work there in any case.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
   to it, in `config.json`. Set `save_to` there to receive files in another folder.
 

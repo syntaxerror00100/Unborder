@@ -24,6 +24,9 @@ pub struct Settings {
     /// Announce this device, and let others ask to pair.
     pub discoverable: bool,
     pub start_at_sign_in: bool,
+    /// Let paired devices show this device's screen. Has to be allowed explicitly, because
+    /// nothing here tells that somebody is looking.
+    pub share_screen: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +36,7 @@ impl Default for Settings {
             share_clipboard: true,
             discoverable: true,
             start_at_sign_in: true,
+            share_screen: false,
         }
     }
 }
@@ -42,6 +46,19 @@ pub struct Paired {
     pub name: String,
     /// Where it was last seen, for networks that block discovery.
     pub address: Option<SocketAddr>,
+    /// If set, its screen is shown here while the pointer is on it.
+    #[serde(default)]
+    pub show: Option<Show>,
+    /// The user has been told that this is possible, or has found out.
+    #[serde(default)]
+    pub show_offered: bool,
+}
+
+/// Where the screen of another device is shown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Show {
+    /// See `Monitor::id`. If not set, it is the monitor next to that device.
+    pub monitor: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -146,6 +163,10 @@ mod tests {
             Paired {
                 name: "Laptop".into(),
                 address: None,
+                show: Some(Show {
+                    monitor: Some("right".into()),
+                }),
+                show_offered: true,
             },
         );
         config.settings.share_clipboard = false;
@@ -154,6 +175,8 @@ mod tests {
         let (again, same) = Config::load(&dir).unwrap();
         assert_eq!(same.id, identity.id);
         assert_eq!(again.paired[&other].name, "Laptop");
+        let show = again.paired[&other].show.clone().unwrap();
+        assert_eq!(show.monitor.as_deref(), Some("right"));
         assert!(!again.settings.share_clipboard);
 
         let text = fs::read_to_string(dir.join("config.json")).unwrap();
@@ -162,6 +185,17 @@ mod tests {
             "key is not in clear text"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_from_before_screens_were_shown_still_load() {
+        let paired: Paired = serde_json::from_str(r#"{"name":"Laptop","address":null}"#).unwrap();
+        assert_eq!(paired.show, None);
+        let settings: Settings = serde_json::from_str(r#"{"share_clipboard":false}"#).unwrap();
+        assert!(
+            !settings.share_screen,
+            "nobody can look without being allowed to"
+        );
     }
 
     #[test]

@@ -1,6 +1,10 @@
 //! Everything devices say to each other. All of it travels inside an encrypted link.
 
-use crate::{geometry::Desktop, layout::Layout};
+use crate::{
+    geometry::{Desktop, Screen},
+    layout::Layout,
+    screen::Size,
+};
 use serde::{Deserialize, Serialize};
 
 /// Bump when a change would confuse an older version.
@@ -16,12 +20,22 @@ pub struct Hello {
     pub purpose: Purpose,
 }
 
-/// Input and bulk data use separate connections so a large file never delays the pointer.
+/// Input, bulk data and pictures of screens use separate connections, so that neither a large
+/// file nor a busy screen delays the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Purpose {
-    Control { session: u64 },
-    Bulk { session: u64 },
+    Control {
+        session: u64,
+    },
+    Bulk {
+        session: u64,
+    },
     Pair,
+    /// Older versions do not know this one and hang up. Everything else works with them, so it
+    /// is no reason to change `VERSION`.
+    Video {
+        session: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -177,9 +191,58 @@ pub enum Bulk {
     },
 }
 
+/// Messages on the video link. The first ones come from the device that shows the screen of the
+/// other one, and the rest from the device whose screen it is.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Video {
+    /// Get everything ready, so that `Play` can start right away. Pictures larger than this are
+    /// of no use.
+    Prepare(Size),
+    /// Send the screen from now on, starting with a complete picture. The number comes back with
+    /// every picture. Those with an older one were on their way for too long to be shown.
+    Play {
+        room: Size,
+        visit: u64,
+    },
+    Pause,
+    /// A picture has been dealt with. Only a few are sent ahead of this, so that a slow network
+    /// leads to fewer pictures instead of late ones.
+    Taken,
+
+    /// A piece of the next `Picture` or `Pointer`.
+    Part(Vec<u8>),
+    /// The parts so far are one H.264 picture of this monitor.
+    Picture {
+        size: Size,
+        screen: Screen,
+        visit: u64,
+    },
+    /// The parts so far are the image of the pointer.
+    Pointer {
+        size: Size,
+        hot: (i32, i32),
+    },
+    PointerVisible(bool),
+    /// The screen cannot be captured for the moment, for example while it is locked.
+    Interrupted,
+    Failed(String),
+    /// Showing its screen is not allowed on that device.
+    Refused,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_versions_understand_everything_but_video() {
+        // They number the purposes in this order.
+        let number = |purpose: Purpose| postcard::to_stdvec(&purpose).unwrap()[0];
+        assert_eq!(number(Purpose::Control { session: 1 }), 0);
+        assert_eq!(number(Purpose::Bulk { session: 1 }), 1);
+        assert_eq!(number(Purpose::Pair), 2);
+        assert_eq!(number(Purpose::Video { session: 1 }), 3);
+    }
 
     #[test]
     fn private_contents_are_not_offered() {

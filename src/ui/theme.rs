@@ -159,20 +159,36 @@ pub fn button(ui: &mut Ui, text: &str) -> Response {
 
 fn solid_button(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) -> Response {
     let text = RichText::new(text).font(semibold(13.5)).color(ink);
-    ui.scope(|ui| {
-        let w = &mut ui.visuals_mut().widgets;
-        for (state, shade) in [
-            (&mut w.inactive, 1.0),
-            (&mut w.hovered, 0.88),
-            (&mut w.active, 0.75),
-        ] {
-            state.weak_bg_fill = fill.gamma_multiply(shade);
-            state.bg_stroke = Stroke::NONE;
-        }
-        ui.add(egui::Button::new(text).min_size(vec2(84.0, 32.0)))
-    })
-    .inner
-    .on_hover_cursor(CursorIcon::PointingHand)
+    // Not in a scope of its own: a row can only move a button to the next line, instead of
+    // breaking its text, if the button is directly in it.
+    let style = ui.style().clone();
+    let w = &mut ui.visuals_mut().widgets;
+    for (state, shade) in [
+        (&mut w.inactive, 1.0),
+        (&mut w.hovered, 0.88),
+        (&mut w.active, 0.75),
+    ] {
+        state.weak_bg_fill = fill.gamma_multiply(shade);
+        state.bg_stroke = Stroke::NONE;
+    }
+    let button = egui::Button::new(text)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .min_size(vec2(84.0, 32.0));
+    let response = ui.add(button);
+    ui.set_style(style);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// One of several, of which one is selected.
+pub fn choice(ui: &mut Ui, selected: bool, text: &str) -> Response {
+    let p = palette(ui.ctx());
+    let response = if selected {
+        solid_button(ui, text, p.accent, p.on_accent)
+    } else {
+        solid_button(ui, text, p.line.gamma_multiply(0.7), p.ink)
+    };
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, selected, text));
+    response
 }
 
 /// Looks like text, for things that are rarely needed.
