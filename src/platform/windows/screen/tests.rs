@@ -14,7 +14,13 @@ use crate::{
     screen::{Assembler, Item, Picture, PointerImage, Size, encoded_size},
 };
 use std::{
-    sync::mpsc::{Receiver, channel},
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
@@ -132,19 +138,21 @@ fn round_trip(gpu: &Gpu, mut encoder: Encoder) {
 #[test]
 fn pictures_look_the_same_at_the_other_end() {
     let Some((gpu, _media)) = gpu() else { return };
-    round_trip(&gpu, Encoder::new(&gpu, SIZE).unwrap());
+    for rate in [60, 144] {
+        round_trip(&gpu, Encoder::new(&gpu, SIZE, rate).unwrap());
+    }
 }
 
 #[test]
 fn encoding_works_without_help_from_the_graphics_card() {
     let Some((gpu, _media)) = gpu() else { return };
-    round_trip(&gpu, Encoder::on_processor(&gpu, SIZE).unwrap());
+    round_trip(&gpu, Encoder::on_processor(&gpu, SIZE, 60).unwrap());
 }
 
 #[test]
 fn an_encoder_that_was_late_catches_up() {
     let Some((gpu, _media)) = gpu() else { return };
-    let mut encoder = Encoder::new(&gpu, SIZE).unwrap();
+    let mut encoder = Encoder::new(&gpu, SIZE, 60).unwrap();
     let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
     let mut encode = |patience: u64, complete| {
         encoder.patience = Duration::from_millis(patience);
@@ -234,6 +242,63 @@ impl White {
 impl Drop for White {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+    }
+}
+
+/// Text that scrolls through the same corner, a bit further every time the screen is drawn.
+struct Moving {
+    stop: Arc<AtomicBool>,
+    drawn: Arc<AtomicU32>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Moving {
+    fn start() -> Self {
+        use windows_sys::Win32::Graphics::{Dwm::DwmFlush, Gdi::*};
+        let (stop, drawn) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let (stopped, count) = (stop.clone(), Arc::<AtomicU32>::clone(&drawn));
+        let draw = move || {
+            let area = corner();
+            let window = White::show(area);
+            let pattern = pattern(0);
+            let (w, h) = (area.w as u32, area.h as u32);
+            let mut step = 0;
+            unsafe {
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SIZE.0 as i32,
+                    biHeight: -area.h, // From top to bottom.
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..std::mem::zeroed()
+                };
+                let dc = GetDC(window.0);
+                while !stopped.load(Relaxed) {
+                    let from = &pattern[step * SIZE.0 as usize * 4..];
+                    let bits = from.as_ptr().cast();
+                    SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, bits, &info, DIB_RGB_COLORS);
+                    DwmFlush();
+                    step = (step + 5) % (SIZE.1 - h) as usize;
+                    count.fetch_add(1, Relaxed);
+                }
+                ReleaseDC(window.0, dc);
+            }
+        };
+        let thread = Some(thread::spawn(draw));
+        thread::sleep(Duration::from_millis(500));
+        Self {
+            stop,
+            drawn,
+            thread,
+        }
+    }
+}
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        let _ = self.thread.take().map(JoinHandle::join);
     }
 }
 
@@ -332,6 +397,10 @@ struct Watcher {
     source: Source,
     incoming: Receiver<Video>,
     assembler: Assembler,
+    /// How long pictures and the answers to them are on their way, together.
+    delay: Duration,
+    /// When the next answers arrive.
+    answers: VecDeque<Instant>,
 }
 
 impl Watcher {
@@ -341,17 +410,31 @@ impl Watcher {
             source: Source::start(link),
             incoming,
             assembler: Assembler::default(),
+            delay: Duration::ZERO,
+            answers: VecDeque::new(),
         }
     }
 
     fn next(&mut self, wait: Duration) -> Option<Item> {
         let end = Instant::now() + wait;
         loop {
-            let left = end.saturating_duration_since(Instant::now());
-            let message = self.incoming.recv_timeout(left).ok()?;
+            let now = Instant::now();
+            while self.answers.front().is_some_and(|at| *at <= now) {
+                self.answers.pop_front();
+                self.source.handle(&Video::Taken);
+            }
+            let until = self.answers.front().map_or(end, |at| end.min(*at));
+            let left = until.saturating_duration_since(now);
+            let message = match self.incoming.recv_timeout(left) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < end => continue,
+                Err(_) => return None,
+            };
             if let Some(item) = self.assembler.add(message).unwrap() {
-                if matches!(item, Item::Picture(_)) {
+                if matches!(item, Item::Picture(_)) && self.delay.is_zero() {
                     self.source.handle(&Video::Taken);
+                } else if matches!(item, Item::Picture(_)) {
+                    self.answers.push_back(Instant::now() + self.delay);
                 }
                 return Some(item);
             }
@@ -452,6 +535,48 @@ fn this_screen_is_captured_right_away() {
 }
 
 #[test]
+#[ignore = "captures the screen"]
+fn a_moving_screen_is_sent_as_often_as_it_changes() {
+    crate::platform::init();
+    let screen = desktop().screens[0];
+    let room = (screen.w as u32, screen.h as u32);
+    let moving = Moving::start();
+    let mut results = vec![];
+    for delay in [0, 30] {
+        let mut watcher = Watcher::start();
+        watcher.delay = Duration::from_millis(delay);
+        watcher.source.handle(&Video::Prepare(room));
+        watcher.picture(Duration::from_secs(5)).expect("to warm up");
+        watcher.source.handle(&Video::Play { room, visit: 1 });
+        watcher.picture(Duration::from_secs(2)).expect("a picture");
+
+        let (start, before) = (Instant::now(), moving.drawn.load(Relaxed));
+        let (mut count, mut bytes, mut last, mut gaps) = (0, 0, start, vec![]);
+        while start.elapsed() < Duration::from_secs(3) {
+            let picture = watcher.picture(Duration::from_secs(1)).expect("a picture");
+            (count, bytes) = (count + 1, bytes + picture.data.len());
+            gaps.push(last.elapsed());
+            last = Instant::now();
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        let changed = (moving.drawn.load(Relaxed) - before) as f64 / seconds;
+        let sent = count as f64 / seconds;
+        gaps.sort();
+        println!(
+            "{delay} ms away: {sent:.1} of {changed:.1} per second, {:.1?} apart and rarely \
+             {:.1?}, {:.0} Mbit/s",
+            gaps[gaps.len() / 2],
+            gaps[gaps.len() * 99 / 100],
+            bytes as f64 * 8e-6 / seconds
+        );
+        results.push((sent, changed.min(144.0)));
+    }
+    for (sent, wanted) in results {
+        assert!(sent > wanted * 0.95, "{sent:.1} instead of {wanted:.1}");
+    }
+}
+
+#[test]
 #[ignore = "shows a small window for a moment"]
 fn a_viewer_shows_pictures_without_getting_in_the_way() {
     use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
@@ -466,9 +591,18 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
         h: 360,
         scale: 1.0,
     };
+    // Unborder itself may be running, and have such a window, too.
     let find = || unsafe {
-        let window = FindWindowW(wide("UnborderScreen").as_ptr(), std::ptr::null());
-        (!window.is_null()).then(|| IsWindowVisible(window) != 0)
+        let (class, none) = (wide("UnborderScreen"), std::ptr::null_mut());
+        let mut window = none;
+        loop {
+            window = FindWindowExW(none, window, class.as_ptr(), std::ptr::null());
+            let mut process = 0;
+            GetWindowThreadProcessId(window, &mut process);
+            if window.is_null() || process == std::process::id() {
+                break (!window.is_null()).then(|| IsWindowVisible(window) != 0);
+            }
+        }
     };
     let active = || unsafe { GetForegroundWindow() };
     let before = active();
@@ -479,7 +613,7 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
     assert_eq!(requests.recv_timeout(wait), Ok(Video::Prepare((640, 360))));
     assert_eq!(find(), Some(false), "ready, but not visible");
 
-    let mut encoder = Encoder::new(&gpu, SIZE).unwrap();
+    let mut encoder = Encoder::new(&gpu, SIZE, 60).unwrap();
     let to_video = Converter::new(&gpu, SIZE, SIZE, Direction::ToVideo).unwrap();
     let pattern = pattern(0);
     let source = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();

@@ -14,7 +14,7 @@ use crate::{
     geometry::Screen,
     log,
     proto::Video,
-    screen::{Item, PointerImage, Size, encoded_size, placed},
+    screen::{Counter, Item, PointerImage, Size, encoded_size, placed},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -215,6 +215,7 @@ impl Shared {
         // Nothing is shown until the first new picture is there.
         let (mut fresh, mut changed) = (false, false);
         let mut drawn = None::<Instant>;
+        let mut counter = Counter::default();
         loop {
             let due = drawn.map_or(Duration::ZERO, |d| DRAW_EVERY.saturating_sub(d.elapsed()));
             let wait = if changed && fresh {
@@ -239,6 +240,10 @@ impl Shared {
                 if now.is_none() {
                     window.hide();
                 }
+                let Counter { total, most, .. } = std::mem::take(&mut counter);
+                if total > 0 {
+                    log!("showed {total} pictures of a screen, up to {most} per second");
+                }
                 self.send(if now.is_some() {
                     asked = VISITS.fetch_add(1, Relaxed);
                     Video::Play { room, visit: asked }
@@ -260,6 +265,7 @@ impl Shared {
                         {
                             stage.picture = Some((decoded, picture.size, picture.screen));
                             fresh = true;
+                            counter.add(Instant::now());
                         }
                         self.send(Video::Taken);
                     }

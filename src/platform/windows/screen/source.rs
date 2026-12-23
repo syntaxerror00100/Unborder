@@ -11,7 +11,7 @@ use crate::{
     geometry::Screen,
     log,
     proto::Video,
-    screen::{Item, MAX_AHEAD, PICTURES_PER_SECOND, Picture, Size, encoded_size},
+    screen::{Item, Pace, Picture, Size, encoded_size, max_ahead, picture_rate},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -30,10 +30,6 @@ use windows::{
     core::Interface,
 };
 
-const EVERY: Duration = Duration::from_nanos(1_000_000_000 / PICTURES_PER_SECOND as u64);
-/// After a change, the same picture is sent a few more times. Each time adds detail that
-/// there was no room for at first, so that text is sharp a moment after it stops moving.
-const REPEATS: u32 = 8;
 const RETRY: Duration = Duration::from_millis(500);
 
 /// Exists as long as the other device may ask for the screen.
@@ -186,13 +182,13 @@ impl Shared {
     }
 
     /// Whether another picture can be sent now.
-    fn turn(&self, room: Size, visit: u64) -> Turn {
+    fn turn(&self, room: Size, visit: u64, max_ahead: u32) -> Turn {
         let state = self.state.lock().unwrap();
         let goes_on = state.playing && (state.room, state.visit) == (room, visit);
         if state.closed || state.outdated || !goes_on {
             return Turn::Stop;
         }
-        if state.ahead >= MAX_AHEAD {
+        if state.ahead >= max_ahead {
             // The other device or the network is busy. Pictures that cannot be sent in time
             // are never made; the next one shows everything that has changed since.
             let wait = Duration::from_millis(100);
@@ -259,13 +255,14 @@ impl Studio {
         let output = output.context("the screen is not connected to a graphics card")?;
         let whole = (screen.w as u32, screen.h as u32);
         let size = encoded_size(whole, room);
+        let rate = picture_rate(gpu.refresh_rate(), size);
         let picture = || gpu.texture(size, DXGI_FORMAT_NV12);
         Ok(Self {
             room,
             screen,
             size,
             output,
-            encoder: Encoder::new(&gpu, size)?,
+            encoder: Encoder::new(&gpu, size, rate)?,
             converter: Converter::new(&gpu, whole, size, Direction::ToVideo)?,
             captured: gpu.texture(whole, DXGI_FORMAT_B8G8R8A8_UNORM)?,
             pictures: [picture()?, picture()?, picture()?, picture()?],
@@ -313,34 +310,36 @@ impl Studio {
     /// Sends the screen until the other device has seen enough.
     fn play(&mut self, shared: &Shared, visit: u64, told: &mut Option<Item>) -> Result<()> {
         let mut capture = Capture::start(&self.gpu, &self.output)?;
+        let rate = self.encoder.rate;
+        let mut pace = Pace::new(rate);
         // Whether anything has been captured yet, and how often to repeat it.
         let (mut captured, mut repeats) = (false, 0);
         let mut complete = true;
-        let mut last = None::<Instant>;
         loop {
-            match shared.turn(self.room, visit) {
+            match shared.turn(self.room, visit, max_ahead(rate)) {
                 Turn::Send => {}
                 Turn::Wait => continue,
                 Turn::Stop => return Ok(()),
             }
-            if let Some(last) = last {
-                thread::sleep((last + EVERY).saturating_duration_since(Instant::now()));
-            }
+            thread::sleep(pace.wait(Instant::now()));
             let wait = match repeats {
                 _ if complete && captured => Duration::ZERO,
                 0 => Duration::from_millis(100),
-                _ => EVERY,
+                _ => pace.every,
             };
             let changed = capture.next(&self.gpu, &self.captured, wait, shared)?;
             if changed {
                 captured = true;
-                repeats = REPEATS;
+                // After a change, the same picture is sent a few more times, for an eighth of a
+                // second. Each time adds detail that there was no room for at first, so that text
+                // is sharp a moment after it stops moving.
+                repeats = rate.div_ceil(8);
             } else if captured && (complete || repeats > 0) {
                 repeats = repeats.saturating_sub(1);
             } else {
                 continue;
             }
-            last = Some(Instant::now());
+            pace.picture(Instant::now());
             self.send(shared, visit, changed, complete)?;
             *told = None;
             complete = false;

@@ -99,8 +99,10 @@ edge leads there is the arrangement of the screens and not a separate setting.
 A picture takes this way:
 
 1. The source copies its main screen with desktop duplication, which reports only changes.
-2. The graphics card converts it and encodes it as H.264, at most 60 times a second and never
-   larger than the monitor it is for. Without a suitable encoder, the processor does it.
+2. The graphics card converts it and encodes it as H.264, never larger than the monitor it is
+   for. It does so every time the screen is drawn, up to 144 times a second, or as often as
+   encoders are able to at that size. Without a suitable encoder, the processor does it, at most
+   60 times a second.
 3. The viewer decodes it on its graphics card and draws it in a window without a border, above
    everything else. The window never becomes the active one and takes no input.
 
@@ -119,9 +121,10 @@ The pointer is not part of the picture. The device with the mouse knows where it
 other one does, so the viewer draws it itself. It is as quick as the local pointer, even if the
 picture is a little behind.
 
-At most three pictures are on their way. If the network is slower than that, pictures are left
-out instead of queued, and the delay stays short. When the screen stops changing, a few more
-pictures are sent to make it sharp.
+Only as many pictures are on their way as fit in 50 milliseconds. If the network is slower than
+that, pictures are left out instead of queued, and the delay stays short. When the screen stops
+changing, a few more pictures are sent to make it sharp. The log of the device that shows the
+screen tells how many pictures per second there were.
 
 A device only sends its screen if its own settings allow that, which they do not at first.
 Turning it off ends it immediately. Nothing about monitor inputs or display modes is touched.

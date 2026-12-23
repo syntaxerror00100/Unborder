@@ -7,11 +7,19 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::Sender;
+use std::{
+    collections::VecDeque,
+    sync::mpsc::Sender,
+    time::{Duration, Instant},
+};
 
-pub const PICTURES_PER_SECOND: u32 = 60;
-/// How many pictures may be on their way. More would not make it smoother, only later.
-pub const MAX_AHEAD: u32 = 3;
+/// Pictures per second if nothing else is known. Every encoder can do this.
+pub const USUAL_RATE: u32 = 60;
+/// More is hardly visible, but takes more of the network and of both computers.
+const MAX_RATE: u32 = 144;
+/// Blocks of 16 by 16 pixels per second. This is the limit of level 5.2 of H.264, and many
+/// encoders refuse to start with more.
+const MAX_BLOCKS: u32 = 2_073_600;
 
 /// Size of one message, which has to fit in an encrypted frame.
 const PART: usize = 60_000;
@@ -190,10 +198,79 @@ pub fn placed(picture: Size, room: Size) -> (i32, i32, u32, u32) {
     (((room.0 - w) / 2) as i32, ((room.1 - h) / 2) as i32, w, h)
 }
 
-/// Bits per second. Text needs more than films do, and a local network can carry it.
-pub fn bit_rate(size: Size) -> u32 {
-    let pixels = size.0 as f64 * size.1 as f64 * PICTURES_PER_SECOND as f64;
-    (pixels * 0.12).clamp(4e6, 40e6) as u32
+/// How many pictures of this size to send per second: one every time the monitor is drawn, as
+/// far as that is possible. `refresh` is how often that is, or 0 or 1 if the system cannot tell.
+pub fn picture_rate(refresh: u32, size: Size) -> u32 {
+    if refresh <= 1 {
+        return USUAL_RATE;
+    }
+    let blocks = size.0.div_ceil(16) * size.1.div_ceil(16);
+    let possible = (MAX_BLOCKS / blocks.max(1)).max(USUAL_RATE);
+    refresh.min(possible).min(MAX_RATE)
+}
+
+/// How many pictures may be on their way, which is as many as fit in 50 milliseconds. More would
+/// not make it smoother, only later.
+pub fn max_ahead(rate: u32) -> u32 {
+    (rate / 20).max(3)
+}
+
+/// Bits per second. Text needs more than films do, and a local network can carry it. If there are
+/// more pictures, less changes from one to the next, so they do not need as much each.
+pub fn bit_rate(size: Size, rate: u32) -> u32 {
+    let pixels = size.0 as f64 * size.1 as f64;
+    let pictures = (USUAL_RATE as f64 * rate as f64).sqrt();
+    (pixels * pictures * 0.12).clamp(4e6, 40e6) as u32
+}
+
+/// Decides when it is time for the next picture.
+pub struct Pace {
+    pub every: Duration,
+    next: Option<Instant>,
+}
+
+impl Pace {
+    /// A little faster than asked for. This way it is the monitor that sets the pace, and none
+    /// of its pictures is missed. The system says 59 for the common 59.94, too.
+    pub fn new(rate: u32) -> Self {
+        Self {
+            every: Duration::from_secs(1) / (rate + 1),
+            next: None,
+        }
+    }
+
+    pub fn wait(&self, now: Instant) -> Duration {
+        let next = self.next.unwrap_or(now);
+        next.saturating_duration_since(now)
+    }
+
+    /// There is a picture now. If it is a little late, the next one is not. But those that were
+    /// missed are not made up for.
+    pub fn picture(&mut self, now: Instant) {
+        let on_time = self.next.filter(|next| now < *next + self.every);
+        self.next = Some(on_time.unwrap_or(now) + self.every);
+    }
+}
+
+/// Counts pictures, to find out how smooth it was.
+#[derive(Default)]
+pub struct Counter {
+    pub total: usize,
+    /// In any one second.
+    pub most: usize,
+    recent: VecDeque<Instant>,
+}
+
+impl Counter {
+    pub fn add(&mut self, now: Instant) {
+        let is_old = |t: &Instant| now.duration_since(*t) >= Duration::from_secs(1);
+        while self.recent.front().is_some_and(is_old) {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
+        self.total += 1;
+        self.most = self.most.max(self.recent.len());
+    }
 }
 
 /// The monitor to show a screen on: the chosen one or, if there is none or it is not
@@ -311,6 +388,81 @@ mod tests {
         assert_eq!(placed((1366, 766), (1920, 1080)), (0, 0, 1920, 1080));
         assert_eq!(placed((1728, 1080), (1920, 1080)), (96, 0, 1728, 1080));
         assert_eq!(placed((1080, 1920), (1920, 1080)), (656, 0, 608, 1080));
+    }
+
+    #[test]
+    fn there_are_as_many_pictures_as_the_monitor_shows() {
+        let full_hd = (1920, 1080);
+        for (refresh, rate) in [(60, 60), (59, 59), (48, 48), (120, 120), (144, 144)] {
+            assert_eq!(picture_rate(refresh, full_hd), rate);
+        }
+        assert_eq!(picture_rate(240, full_hd), 144, "there is a limit");
+        for unknown in [0, 1] {
+            assert_eq!(picture_rate(unknown, full_hd), 60);
+        }
+        // What encoders can do depends on the size.
+        assert_eq!(picture_rate(144, (2560, 1440)), 144);
+        assert_eq!(picture_rate(165, (2560, 1600)), 129);
+        assert_eq!(picture_rate(144, MAX_ENCODED), 60);
+    }
+
+    #[test]
+    fn more_pictures_do_not_need_as_many_more_bits() {
+        let size = (1920, 1080);
+        assert_eq!(bit_rate(size, 60), 14_929_920);
+        assert_eq!(bit_rate(size, 120), 21_114_095);
+        assert_eq!(bit_rate((4096, 2304), 144), 40_000_000);
+    }
+
+    #[test]
+    fn pictures_are_on_their_way_for_the_same_time_at_any_rate() {
+        let ahead = [30, 60, 120, 144].map(max_ahead);
+        assert_eq!(ahead, [3, 3, 6, 7]);
+    }
+
+    #[test]
+    fn no_picture_of_the_monitor_is_missed() {
+        // The system rounds, and waiting always takes a little longer than asked for.
+        for (refresh, told) in [(59.94, 59), (60.0, 60), (119.88, 119), (143.97, 143)] {
+            let start = Instant::now();
+            let drawn = |i: u32| start + Duration::from_secs_f64(i as f64 / refresh);
+            let mut pace = Pace::new(told);
+            let mut now = start;
+            for i in 0..5000 {
+                now += pace.wait(now) + Duration::from_micros(200);
+                assert!(now < drawn(i + 1), "picture {i} at {refresh} was missed");
+                now = now.max(drawn(i));
+                pace.picture(now);
+            }
+        }
+    }
+
+    #[test]
+    fn being_late_does_not_add_up() {
+        let mut pace = Pace::new(59);
+        let start = Instant::now();
+        let mut now = start;
+        for _ in 0..=600 {
+            now += pace.wait(now) + Duration::from_micros(700);
+            pace.picture(now);
+        }
+        let took = (now - start).as_secs_f64();
+        assert!((took - 10.0).abs() < 0.01, "{took}");
+
+        // After a long break, there is no rush to catch up.
+        now += Duration::from_secs(3);
+        pace.picture(now);
+        assert_eq!(pace.wait(now), pace.every);
+    }
+
+    #[test]
+    fn the_smoothest_second_is_found() {
+        let start = Instant::now();
+        let mut counter = Counter::default();
+        for ms in (0..1000).step_by(100).chain((2000..3500).step_by(20)) {
+            counter.add(start + Duration::from_millis(ms));
+        }
+        assert_eq!((counter.total, counter.most), (85, 50));
     }
 
     #[test]

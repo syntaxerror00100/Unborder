@@ -10,10 +10,13 @@ use windows::{
         Graphics::{
             Direct3D11::*,
             Dxgi::{Common::*, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1},
-            Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+            Gdi::{
+                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, MONITOR_DEFAULTTONEAREST,
+                MonitorFromPoint,
+            },
         },
     },
-    core::Interface,
+    core::{Interface, PCWSTR},
 };
 
 pub struct Gpu {
@@ -79,6 +82,19 @@ impl Gpu {
         bytes[..4].copy_from_slice(&self.adapter.LowPart.to_le_bytes());
         bytes[4..].copy_from_slice(&self.adapter.HighPart.to_le_bytes());
         bytes
+    }
+
+    /// How often the monitor is drawn per second. 0 or 1 if the system does not know.
+    pub fn refresh_rate(&self) -> u32 {
+        let desc = self.output.as_ref().map(|o| unsafe { o.GetDesc() });
+        let Some(Ok(desc)) = desc else { return 0 };
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let name = PCWSTR(desc.DeviceName.as_ptr());
+        let _ = unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) };
+        mode.dmDisplayFrequency
     }
 
     pub fn texture(&self, size: Size, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {

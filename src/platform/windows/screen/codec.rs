@@ -3,7 +3,7 @@
 use super::{gpu::Gpu, libraries};
 use crate::{
     log,
-    screen::{PICTURES_PER_SECOND, Size, bit_rate},
+    screen::{Size, USUAL_RATE, bit_rate},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -49,6 +49,8 @@ pub struct Encoder {
     /// For encoders on the processor, which cannot read from the graphics card.
     copy: Option<ID3D11Texture2D>,
     size: Size,
+    /// How many pictures per second it has been made for.
+    pub rate: u32,
     start: Instant,
     /// The times of the pictures that it is working on.
     pending: VecDeque<i64>,
@@ -59,12 +61,13 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Falls back to the processor if the graphics card cannot do it.
-    pub fn new(gpu: &Gpu, size: Size) -> Result<Self> {
+    /// Falls back to fewer pictures per second if the graphics card cannot do it, and then to the
+    /// processor.
+    pub fn new(gpu: &Gpu, size: Size, rate: u32) -> Result<Self> {
         let blank = gpu.texture(size, DXGI_FORMAT_NV12)?;
-        let try_out = |candidate: IMFActivate| {
+        let try_out = |candidate: IMFActivate, rate| {
             let transform = unsafe { candidate.ActivateObject::<IMFTransform>()? };
-            let mut encoder = Self::with(gpu, size, transform, true)?;
+            let mut encoder = Self::with(gpu, size, rate, transform, true)?;
             // Some only fail once they get a picture.
             let mut ready = encoder.encode(gpu, &blank, true)?;
             while ready.is_empty() {
@@ -74,26 +77,37 @@ impl Encoder {
             ensure!(is_complete(&ready[0]), "the encoder ignores requests");
             Ok(encoder)
         };
-        for candidate in libraries::hardware_encoders(&gpu.adapter())? {
-            match try_out(candidate) {
-                Ok(encoder) => {
-                    log!("encoding on the graphics card");
-                    return Ok(encoder);
+        let slower = (rate > USUAL_RATE).then_some(USUAL_RATE);
+        for rate in [Some(rate), slower].into_iter().flatten() {
+            for candidate in libraries::hardware_encoders(&gpu.adapter())? {
+                match try_out(candidate, rate) {
+                    Ok(encoder) => {
+                        log!("encoding on the graphics card, up to {rate} pictures per second");
+                        return Ok(encoder);
+                    }
+                    Err(e) => log!("an encoder of the graphics card does not work: {e:#}"),
                 }
-                Err(e) => log!("an encoder of the graphics card does not work: {e:#}"),
             }
         }
-        log!("encoding on the processor");
-        Self::on_processor(gpu, size)
+        // It has other things to do, so it does not get more than the usual.
+        let rate = rate.min(USUAL_RATE);
+        log!("encoding on the processor, up to {rate} pictures per second");
+        Self::on_processor(gpu, size, rate)
     }
 
-    pub fn on_processor(gpu: &Gpu, size: Size) -> Result<Self> {
+    pub fn on_processor(gpu: &Gpu, size: Size, rate: u32) -> Result<Self> {
         let transform =
             unsafe { CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)? };
-        Self::with(gpu, size, transform, false).context("starting the encoder")
+        Self::with(gpu, size, rate, transform, false).context("starting the encoder")
     }
 
-    fn with(gpu: &Gpu, size: Size, transform: IMFTransform, on_card: bool) -> Result<Self> {
+    fn with(
+        gpu: &Gpu,
+        size: Size,
+        rate: u32,
+        transform: IMFTransform,
+        on_card: bool,
+    ) -> Result<Self> {
         let manager = libraries::device_manager(&gpu.device)?;
         unsafe {
             let is_independent = transform.GetAttributes().is_ok_and(|a| {
@@ -106,24 +120,24 @@ impl Encoder {
             }
 
             let control = transform.cast::<ICodecAPI>().ok();
-            let rate = bit_rate(size);
+            let bits = bit_rate(size, rate);
             let set = |what: &GUID, value: VARIANT| {
                 // Not every encoder knows every option, and all of them work without.
                 let _ = control.as_ref().map(|c| c.SetValue(what, &value));
             };
             let steady = eAVEncCommonRateControlMode_CBR.0 as u32;
             set(&CODECAPI_AVEncCommonRateControlMode, steady.into());
-            set(&CODECAPI_AVEncCommonMeanBitRate, rate.into());
+            set(&CODECAPI_AVEncCommonMeanBitRate, bits.into());
             set(&CODECAPI_AVLowLatencyMode, true.into());
             set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
             // Nothing gets lost on the way, so complete pictures are only needed on request.
-            set(&CODECAPI_AVEncMPVGOPSize, (PICTURES_PER_SECOND * 60).into());
+            set(&CODECAPI_AVEncMPVGOPSize, (rate * 60).into());
 
-            let output = video_type(MFVideoFormat_H264, size)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, rate)?;
+            let output = video_type(MFVideoFormat_H264, size, rate)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             transform.SetOutputType(0, &output, 0)?;
-            transform.SetInputType(0, &video_type(MFVideoFormat_NV12, size)?, 0)?;
+            transform.SetInputType(0, &video_type(MFVideoFormat_NV12, size, rate)?, 0)?;
 
             let events = is_independent.then(|| listen(&transform)).transpose()?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -136,6 +150,7 @@ impl Encoder {
                 wanted: 0,
                 copy: copy.transpose()?,
                 size,
+                rate,
                 start: Instant::now(),
                 pending: VecDeque::new(),
                 wanted_from: 0,
@@ -163,7 +178,7 @@ impl Encoder {
             let length = self.size.0 * self.size.1 * 3 / 2;
             buffer.SetCurrentLength(length)?;
             let sample = libraries::sample_of(&buffer)?;
-            sample.SetSampleDuration(10_000_000 / PICTURES_PER_SECOND as i64)?;
+            sample.SetSampleDuration(10_000_000 / self.rate as i64)?;
 
             if self.events.is_some() {
                 // Whatever was too late the last time. Taken now, it is not mistaken for the
@@ -321,7 +336,9 @@ impl Decoder {
                 CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
             transform.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)?;
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-            transform.SetInputType(0, &video_type(MFVideoFormat_H264, size)?, 0)?;
+            // It takes pictures as fast as they come, whatever it is told here.
+            let input = video_type(MFVideoFormat_H264, size, USUAL_RATE)?;
+            transform.SetInputType(0, &input, 0)?;
             let decoder = Self {
                 transform,
                 _manager: manager,
@@ -424,14 +441,14 @@ fn process_output(transform: &IMFTransform) -> Result<Output> {
     }
 }
 
-fn video_type(format: GUID, (w, h): Size) -> windows::core::Result<IMFMediaType> {
+fn video_type(format: GUID, (w, h): Size, rate: u32) -> windows::core::Result<IMFMediaType> {
     let pair = |a: u32, b: u32| (a as u64) << 32 | b as u64;
     let kind = libraries::media_type()?;
     unsafe {
         kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         kind.SetGUID(&MF_MT_SUBTYPE, &format)?;
         kind.SetUINT64(&MF_MT_FRAME_SIZE, pair(w, h))?;
-        kind.SetUINT64(&MF_MT_FRAME_RATE, pair(PICTURES_PER_SECOND, 1))?;
+        kind.SetUINT64(&MF_MT_FRAME_RATE, pair(rate, 1))?;
         kind.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
         let whole_pictures = MFVideoInterlace_Progressive.0 as u32;
         kind.SetUINT32(&MF_MT_INTERLACE_MODE, whole_pictures)?;
