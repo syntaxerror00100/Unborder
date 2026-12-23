@@ -57,7 +57,7 @@ Unborder can show the screen of the computer that you are controlling on one of 
 monitors. Push the pointer past the edge, and the laptop fills the monitor. Come back, and
 your own windows are there again. The monitor never switches its input or resolution.
 
-Both computers need a version of Unborder that can do this.
+Both computers need Unborder 0.2.0 or later.
 
 1. On the laptop, open **Settings** and turn on **Let other computers show this screen**. It
    is off at first, because all computers you have connected can then see that screen.
