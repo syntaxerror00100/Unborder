@@ -9,10 +9,12 @@ use super::{
     codec::{Decoded, Decoder},
     gpu::{Converter, Direction, Gpu},
     libraries::{self, Media},
+    menu::Painter,
 };
 use crate::{
     geometry::Screen,
     log,
+    menu::{Look, Menu, Part, Visitor},
     proto::Video,
     screen::{Counter, Item, PointerImage, Size, encoded_size, placed},
 };
@@ -22,7 +24,7 @@ use std::{
     mem::ManuallyDrop,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::Sender,
     },
     thread,
@@ -49,6 +51,18 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetW
 /// The pointer can move much more often than a monitor can show.
 const DRAW_EVERY: Duration = Duration::from_millis(4);
 const RETRY: Duration = Duration::from_secs(1);
+/// The same for a screen that is pinned, if trying again right away did not help.
+const RETRY_PINNED: Duration = Duration::from_secs(10);
+/// How often to look after a screen that is pinned.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// A pinned screen that is interrupted stays for this long. It is often back in a moment, for
+/// example when a program there fills the screen.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How often to ask again for a pinned screen that was refused.
+const ASK_EVERY: Duration = Duration::from_secs(3);
+/// How often the other device is told that somebody is here. Its screen is on for at least a
+/// minute after that.
+const KEEP_AWAKE_EVERY: Duration = Duration::from_secs(20);
 /// The other device never sends more ahead than this, unless something is wrong with it.
 const MAX_WAITING: usize = 64 << 20;
 /// Every request for pictures gets another number. See `Video::Play`.
@@ -63,18 +77,30 @@ struct Shared {
     inbox: Mutex<Inbox>,
     wake: Wake,
     link: Sender<Video>,
+    is_visible: AtomicBool,
 }
 
-#[derive(Default)]
 struct Inbox {
     items: VecDeque<Item>,
     /// How many bytes those are.
     waiting: usize,
-    /// Where the pointer is on the other device. The screen is shown while it is there.
-    pointer: Option<(i32, i32)>,
-    /// How often it has arrived there. It can leave and come back before anyone looks here.
+    /// The pointer on the other device. The screen is shown while it is there.
+    visitor: Option<Visitor>,
+    /// The screen is also shown while the pointer is elsewhere.
+    is_pinned: bool,
+    /// How often there was a new reason to show it. The pointer can leave and come back before
+    /// anyone looks here.
     visits: u64,
+    menu: Menu,
+    /// What the other device is called in it.
+    name: Arc<str>,
     closed: bool,
+}
+
+impl Inbox {
+    fn is_wanted(&self) -> bool {
+        self.visitor.is_some() || self.is_pinned
+    }
 }
 
 struct Wake(HANDLE);
@@ -90,21 +116,32 @@ impl Drop for Wake {
 
 impl Viewer {
     /// Gets everything ready to show a screen in `area`. `report` is told if that is not
-    /// possible.
+    /// possible, and `appeared` is called when `is_visible` has changed.
     pub fn open(
         area: Screen,
         link: Sender<Video>,
         report: impl Fn(String) + Send + 'static,
+        appeared: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
-            inbox: Mutex::default(),
+            inbox: Mutex::new(Inbox {
+                items: VecDeque::new(),
+                waiting: 0,
+                visitor: None,
+                is_pinned: false,
+                visits: 0,
+                menu: Menu::new(area),
+                name: "".into(),
+                closed: false,
+            }),
             wake: Wake(unsafe { CreateEventW(None, false, false, None)? }),
             link,
+            is_visible: AtomicBool::new(false),
         });
         let copy = shared.clone();
         thread::Builder::new()
             .name("screen-viewer".into())
-            .spawn(move || copy.run(area, report))?;
+            .spawn(move || copy.run(area, report, appeared))?;
         Ok(Self { shared })
     }
 
@@ -120,18 +157,49 @@ impl Viewer {
         Ok(())
     }
 
-    /// Where the pointer is on the other device, or nothing if it is not there. Called on the
-    /// input thread for every movement.
-    pub fn follow(&self, pointer: Option<(i32, i32)>) {
+    /// The pointer on the other device, or nothing if it is not there, and whether to show the
+    /// screen in any case. Called on the input thread for every movement.
+    pub fn follow(&self, visitor: Option<Visitor>, is_pinned: bool) {
         {
             let mut inbox = self.shared.inbox.lock().unwrap();
-            if inbox.pointer == pointer {
+            if (inbox.visitor, inbox.is_pinned) == (visitor, is_pinned) {
                 return;
             }
-            inbox.visits += inbox.pointer.is_none() as u64;
-            inbox.pointer = pointer;
+            let was_wanted = inbox.is_wanted();
+            (inbox.visitor, inbox.is_pinned) = (visitor, is_pinned);
+            inbox.visits += (inbox.is_wanted() && !was_wanted) as u64;
+            inbox.menu.follow(visitor, is_pinned, Instant::now());
         }
         self.shared.wake();
+    }
+
+    /// Offers a menu for the device with this name, or none.
+    pub fn set_menu(&self, name: Option<&str>) {
+        {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            inbox.menu.set_useful(name.is_some());
+            if let Some(name) = name {
+                inbox.name = name.into();
+            }
+        }
+        self.shared.wake();
+    }
+
+    /// A button of the mouse is pressed there. Tells which part of the menu that is on, if any.
+    pub fn press(&self) -> Option<Part> {
+        let part = {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            inbox.menu.press(Instant::now())
+        };
+        if part.is_some() {
+            self.shared.wake(); // It may open.
+        }
+        part
+    }
+
+    /// Whether the monitor shows the other screen right now.
+    pub fn is_visible(&self) -> bool {
+        self.shared.is_visible.load(Relaxed)
     }
 }
 
@@ -159,19 +227,32 @@ impl Shared {
         }
     }
 
-    fn run(&self, area: Screen, report: impl Fn(String)) {
+    fn set_visible(&self, visible: bool, appeared: &impl Fn()) {
+        if self.is_visible.swap(visible, Relaxed) != visible {
+            appeared();
+        }
+    }
+
+    fn run(&self, area: Screen, report: impl Fn(String), appeared: impl Fn()) {
         input::raise_thread_priority();
         let mut reported = String::new();
         let mut failures = 0;
         loop {
             let start = Instant::now();
-            let Err(error) = self.show(area) else { return };
+            let Err(error) = self.show(area, &appeared) else {
+                return;
+            };
+            // Its window is gone.
+            self.inbox.lock().unwrap().menu.set_screen(None);
+            self.set_visible(false, &appeared);
             let text = format!("{error:#}");
-            log!("showing a screen: {text}");
             // A graphics card can be reset at any time. Everything is made again after that, and
             // only if it does not help is there something to report.
             let had_worked = start.elapsed() > Duration::from_secs(10);
             failures = if had_worked { 1 } else { failures + 1 };
+            if failures <= 2 {
+                log!("showing a screen: {text}");
+            }
             if failures > 1 && text != reported {
                 reported.clone_from(&text);
                 report(text);
@@ -184,68 +265,99 @@ impl Shared {
     }
 
     /// Forgets what has arrived. If `needed`, waits until there is a reason to try again, which
-    /// is the pointer being there. False if this has been closed.
+    /// is the pointer being there, or some time having passed if the screen is pinned. False if
+    /// this has been closed.
     fn start_over(&self, needed: bool) -> bool {
+        let start = Instant::now();
         loop {
-            {
+            let left = {
                 let mut inbox = self.inbox.lock().unwrap();
                 inbox.items.clear();
                 inbox.waiting = 0;
                 if inbox.closed {
                     return false;
                 }
-                if !needed || inbox.pointer.is_some() {
+                if !needed || inbox.visitor.is_some() {
                     return true;
                 }
-            }
-            unsafe { WaitForSingleObject(self.wake.0, INFINITE) };
+                let left = RETRY_PINNED.saturating_sub(start.elapsed());
+                if inbox.is_pinned && left.is_zero() {
+                    return true;
+                }
+                inbox.is_pinned.then_some(left)
+            };
+            let wait = left.map_or(INFINITE, |left| left.as_millis() as u32 + 1);
+            unsafe { WaitForSingleObject(self.wake.0, wait) };
         }
     }
 
-    fn show(&self, area: Screen) -> Result<()> {
+    fn show(&self, area: Screen, appeared: &impl Fn()) -> Result<()> {
         let _media = Media::start().context("the media features of Windows are not installed")?;
         let room = (area.w as u32, area.h as u32);
         let window = Window::new(area)?;
         let mut stage = Stage::new(&window, area)?;
         self.send(Video::Prepare(room));
 
-        let (mut pointer, mut visit) = (None, 0);
-        // The number of the latest request for pictures.
-        let mut asked = 0;
+        let (mut pointer, mut wanted, mut visit) = (None, false, 0);
+        // The number of the latest request for pictures, and when it was sent last.
+        let (mut asked, mut asked_at) = (0, Instant::now());
         // Nothing is shown until the first new picture is there.
         let (mut fresh, mut changed) = (false, false);
+        let (mut refused, mut interrupted) = (false, None::<Instant>);
         let mut drawn = None::<Instant>;
+        let mut checked = Instant::now();
         let mut counter = Counter::default();
+        // What the menu looks like and what it is called, and when that changes by itself.
+        let (mut menu, mut menu_due) = (None, None::<Duration>);
+        // After starting over, what there is to do was already there before.
+        let mut is_first = true;
         loop {
             let due = drawn.map_or(Duration::ZERO, |d| DRAW_EVERY.saturating_sub(d.elapsed()));
-            let wait = if changed && fresh {
+            let wait = if std::mem::take(&mut is_first) {
+                0
+            } else if changed && fresh {
                 due.as_millis() as u32
+            } else if wanted {
+                CHECK_EVERY.as_millis() as u32
             } else {
                 INFINITE
             };
+            let wait = menu_due.map_or(wait, |due| wait.min(due.as_millis() as u32 + 1));
             window.wait(self.wake.0, wait);
 
-            let (items, now, visits) = {
+            let (items, now, is_wanted, is_pinned, visits) = {
                 let mut inbox = self.inbox.lock().unwrap();
                 if inbox.closed {
                     return Ok(());
                 }
                 let items = std::mem::take(&mut inbox.items);
                 inbox.waiting = 0;
-                (items, inbox.pointer, inbox.visits)
+                let is_wanted = inbox.is_wanted();
+                (
+                    items,
+                    inbox.visitor.map(|visitor| visitor.at),
+                    is_wanted,
+                    inbox.is_pinned,
+                    inbox.visits,
+                )
             };
-            if (now.is_some(), visits) != (pointer.is_some(), visit) {
-                visit = visits;
-                fresh = false;
-                if now.is_none() {
-                    window.hide();
+            let hide = || {
+                window.hide();
+                self.set_visible(false, appeared);
+            };
+            if (is_wanted, visits) != (wanted, visit) {
+                (wanted, visit) = (is_wanted, visits);
+                (fresh, refused, interrupted) = (false, false, None);
+                if !wanted {
+                    hide();
                 }
                 let Counter { total, most, .. } = std::mem::take(&mut counter);
                 if total > 0 {
                     log!("showed {total} pictures of a screen, up to {most} per second");
                 }
-                self.send(if now.is_some() {
+                self.send(if wanted {
                     asked = VISITS.fetch_add(1, Relaxed);
+                    asked_at = Instant::now();
                     Video::Play { room, visit: asked }
                 } else {
                     Video::Pause
@@ -260,32 +372,69 @@ impl Shared {
                         // The next one may build on it, so it is decoded in any case.
                         let decoded = stage.decoder.decode(&picture.data)?;
                         if let Some(decoded) = decoded
-                            && pointer.is_some()
+                            && wanted
                             && picture.visit == asked
                         {
                             stage.picture = Some((decoded, picture.size, picture.screen));
-                            fresh = true;
+                            (fresh, refused, interrupted) = (true, false, None);
                             counter.add(Instant::now());
                         }
                         self.send(Video::Taken);
                     }
                     Item::Pointer(image) => stage.set_pointer(&image)?,
                     Item::PointerVisible(visible) => stage.pointer_visible = visible,
-                    Item::Interrupted | Item::Failed(_) => {
+                    Item::Interrupted if is_pinned && fresh => {
+                        interrupted.get_or_insert_with(Instant::now);
+                    }
+                    Item::Interrupted | Item::Failed(_) | Item::Refused => {
                         // Rather show nothing than something that no longer reacts.
+                        refused = matches!(item, Item::Refused);
                         fresh = false;
-                        window.hide();
+                        hide();
                     }
                 }
                 changed = true;
             }
+            if interrupted.is_some_and(|since| since.elapsed() >= PATIENCE) {
+                (fresh, interrupted) = (false, None);
+                hide();
+            }
+
+            let new_menu = {
+                let mut inbox = self.inbox.lock().unwrap();
+                let is_usable = wanted && fresh && stage.painter.is_some();
+                let picture = stage.picture.as_ref().filter(|_| is_usable);
+                inbox.menu.set_screen(picture.map(|(_, _, screen)| *screen));
+                let (look, due) = inbox.menu.look(Instant::now());
+                menu_due = due;
+                look.map(|look| (look, inbox.name.clone()))
+            };
+            changed |= new_menu != menu;
+            menu = new_menu;
 
             let is_due = drawn.is_none_or(|d| d.elapsed() >= DRAW_EVERY);
-            if let Some(at) = pointer.filter(|_| fresh && changed && is_due) {
+            if wanted && fresh && changed && is_due {
                 window.show();
-                stage.draw(at)?;
+                let menu = menu.as_ref().map(|(look, name)| (look, &**name));
+                stage.draw(pointer, menu)?;
                 drawn = Some(Instant::now());
                 changed = false;
+                self.set_visible(true, appeared);
+            }
+
+            if wanted && checked.elapsed() >= CHECK_EVERY {
+                checked = Instant::now();
+                let since = asked_at.elapsed();
+                // Somebody uses this device, and to them, the screen is one of its monitors. It
+                // should turn itself off when this device's own ones do, and not before.
+                let is_needed = since >= KEEP_AWAKE_EVERY && input::idle() < since;
+                if is_pinned && ((fresh && is_needed) || (refused && since >= ASK_EVERY)) {
+                    asked_at = Instant::now();
+                    self.send(Video::Play { room, visit: asked });
+                }
+                if fresh {
+                    window.stay_on_top(pointer.is_some());
+                }
             }
         }
     }
@@ -348,19 +497,35 @@ impl Window {
 
     fn show(&self) {
         unsafe {
-            if IsWindowVisible(self.handle).as_bool() {
-                return;
+            if !IsWindowVisible(self.handle).as_bool() {
+                self.place(SWP_SHOWWINDOW);
             }
+        }
+    }
+
+    /// Puts it in front of everything else.
+    fn place(&self, flags: SET_WINDOW_POS_FLAGS) {
+        unsafe {
             // Below the window that hides the pointer, which also receives dragged files.
             let cover = HWND(input::cover());
-            let above = if cover.is_invalid() {
-                HWND_TOPMOST
-            } else {
+            let above = if IsWindowVisible(cover).as_bool() {
                 cover
+            } else {
+                HWND_TOPMOST
             };
             let Screen { x, y, w, h, .. } = self.area;
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let flags = flags | SWP_NOACTIVATE;
             let _ = SetWindowPos(self.handle, Some(above), x, y, w, h, flags);
+        }
+    }
+
+    /// The taskbar of this monitor comes to the front now and then, for example when another one
+    /// is used. While the pointer is on another device whose screen is on the same monitor, that
+    /// one has to be in front. `is_there` if it is this one.
+    fn stay_on_top(&self, is_there: bool) {
+        let is_elsewhere = unsafe { IsWindowVisible(HWND(input::cover())) }.as_bool();
+        if is_there || !is_elsewhere {
+            self.place(SET_WINDOW_POS_FLAGS(0));
         }
     }
 
@@ -400,6 +565,8 @@ pub(super) struct Stage {
     pointer: Option<(ID2D1Bitmap1, PointerImage)>,
     pub pointer_visible: bool,
     converter: Option<Converter>,
+    /// For the menu. Everything else works without it.
+    painter: Option<Painter>,
     drawing: ID2D1DeviceContext,
     chain: IDXGISwapChain1,
     surface: ID3D11Texture2D,
@@ -435,15 +602,12 @@ impl Stage {
             gpu.factory.MakeWindowAssociation(handle, leave_alone)?;
             let surface: ID3D11Texture2D = chain.GetBuffer(0)?;
 
-            let device = libraries::drawing_device(&gpu.device.cast()?)?;
-            let drawing = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let options = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            let properties = bitmap(D2D1_ALPHA_MODE_IGNORE, options);
-            let target: IDXGISurface = surface.cast()?;
-            let target = drawing.CreateBitmapFromDxgiSurface(&target, Some(&properties))?;
-            drawing.SetTarget(&target);
+            let drawing = draw_on(&gpu, &surface)?;
             // On a very large monitor, the pictures are smaller than the room.
             let largest = encoded_size(room, room);
+            let painter = Painter::new(&drawing, area.scale)
+                .inspect_err(|e| log!("there is no menu on screens: {e:#}"))
+                .ok();
             Ok(Self {
                 room,
                 decoder: Decoder::new(&gpu, largest).context("starting the decoder")?,
@@ -451,6 +615,7 @@ impl Stage {
                 pointer: None,
                 pointer_visible: true,
                 converter: None,
+                painter,
                 drawing,
                 chain,
                 surface,
@@ -472,14 +637,15 @@ impl Stage {
         Ok(())
     }
 
-    /// Draws the latest picture with the pointer at this position of the other device.
-    fn draw(&mut self, at: (i32, i32)) -> Result<()> {
-        self.compose(at)?;
+    /// Draws the latest picture, with the pointer at this position of the other device if it is
+    /// there, and the menu with the name of that device if it is open.
+    fn draw(&mut self, at: Option<(i32, i32)>, menu: Option<(&Look, &str)>) -> Result<()> {
+        self.compose(at, menu)?;
         // Without waiting for the monitor: what is newer simply replaces it.
         Ok(unsafe { self.chain.Present(0, DXGI_PRESENT(0)) }.ok()?)
     }
 
-    fn compose(&mut self, at: (i32, i32)) -> Result<()> {
+    fn compose(&mut self, at: Option<(i32, i32)>, menu: Option<(&Look, &str)>) -> Result<()> {
         let Some((picture, size, screen)) = &self.picture else {
             return Ok(());
         };
@@ -496,13 +662,22 @@ impl Stage {
             converter.convert(texture, slice, *size, &self.surface, place)?;
         }
 
+        // A program there can hide the pointer, for example while a film is playing. The tab goes
+        // with it, but in the open menu the pointer is needed.
+        let is_open = menu.is_some_and(|(look, _)| matches!(look, Look::Bar(_)));
+        let has_pointer = self.pointer_visible || is_open;
+        unsafe { self.drawing.BeginDraw() };
+        if let Some((look, name)) = menu.filter(|_| has_pointer)
+            && let Some(painter) = &self.painter
+        {
+            painter.draw(&self.drawing, look, name);
+        }
         // The pointer is drawn here instead of being part of the video, so it follows the mouse
         // without the delay that the video has.
-        let inside = (screen.x..screen.x + screen.w).contains(&at.0)
-            && (screen.y..screen.y + screen.h).contains(&at.1);
+        let at = at.filter(|at| screen.contains((at.0 as f64, at.1 as f64)));
         if let Some((bitmap, image)) = &self.pointer
-            && self.pointer_visible
-            && inside
+            && has_pointer
+            && let Some(at) = at
         {
             let scale = place.2 as f32 / screen.w as f32;
             let left = place.0 as f32 + (at.0 - screen.x - image.hot.0) as f32 * scale;
@@ -515,15 +690,28 @@ impl Stage {
                 bottom: top + image.size.1 as f32 * scale,
             };
             let smooth = D2D1_INTERPOLATION_MODE_LINEAR;
+            let rect = Some(&raw const rect);
             unsafe {
-                self.drawing.BeginDraw();
-                let rect = Some(&raw const rect);
                 self.drawing
-                    .DrawBitmap(bitmap, rect, 1.0, smooth, None, None);
-                self.drawing.EndDraw(None, None)?;
-            }
+                    .DrawBitmap(bitmap, rect, 1.0, smooth, None, None)
+            };
         }
+        unsafe { self.drawing.EndDraw(None, None)? };
         Ok(())
+    }
+}
+
+/// To draw shapes, text and small pictures on `surface`.
+pub(super) fn draw_on(gpu: &Gpu, surface: &ID3D11Texture2D) -> Result<ID2D1DeviceContext> {
+    unsafe {
+        let device = libraries::drawing_device(&gpu.device.cast()?)?;
+        let drawing = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        let options = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        let properties = bitmap(D2D1_ALPHA_MODE_IGNORE, options);
+        let target: IDXGISurface = surface.cast()?;
+        let target = drawing.CreateBitmapFromDxgiSurface(&target, Some(&properties))?;
+        drawing.SetTarget(&target);
+        Ok(drawing)
     }
 }
 

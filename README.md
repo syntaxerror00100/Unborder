@@ -43,6 +43,7 @@ networks do not let computers find each other.
 | Copy text, images or files | Copy and paste as usual |
 | Move files over | Drag them past the edge and drop them where you want, or copy and paste |
 | See the other computer's screen | [Turn it on once](#see-a-laptops-screen-on-your-monitor), then push the pointer past the edge |
+| Keep that screen on a monitor | [Pin it](#keep-it-there): click the pin on that computer or in the menu at the top of its screen, or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> while the pointer is there |
 | Send files | Drop them on the window, or click a computer and choose **Send files…** |
 | Remove a computer | Click it and choose **Remove** |
 
@@ -69,12 +70,35 @@ Both computers need Unborder 0.2.0 or later.
 The laptop's screen has to stay on, so do not close the lid unless another screen is connected
 to it. A cable, or Wi-Fi with a strong signal, makes the picture smoother.
 
+### Keep it there
+
+If you have two monitors or more, you can pin the laptop's screen to one of them. It then stays
+there when the pointer leaves, and that monitor behaves as if it were connected to the laptop:
+the pointer moves on and off it like between any two monitors.
+
+- Click the pin on the laptop in the Unborder window. Click it again to let go.
+- Or use the menu at the top of the laptop's screen. While the pointer is there, a small tab in the
+  middle of the top edge shows where it is. Click that, or rest the pointer there for a moment, and
+  pin or unpin the screen. The menu hides itself when you move on.
+- Or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> while the pointer is on
+  the laptop.
+
+It is still pinned after a restart. If you have not chosen a monitor in the settings, it is the
+one at the edge that leads to the laptop. Your own windows on that monitor stay behind the
+laptop's screen until you unpin it. While the laptop is off, locked or out of reach, the monitor
+is yours as usual.
+
+While you use your computer, the laptop's screen does not turn itself off. For that, install the
+same version of Unborder on the laptop, too.
+
 ## Limits
 
 - The lock screen and permission prompts cannot be controlled from another computer.
 - When a computer's screen is shown on another one, that is always its main screen, without
   sound, and not if it is rotated. The lock screen, permission prompts, and protected videos
   are not shown.
+- On a pinned screen, you only see the pointer that you move there from this computer, and not one
+  that somebody moves on the laptop itself.
 - If you turn off the administrator option in the installer, programs that run as
   administrator cannot be controlled, and the pointer cannot leave the screen while one is in
   front. Run the installer again to change it.

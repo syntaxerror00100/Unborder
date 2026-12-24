@@ -72,6 +72,8 @@ pub enum Item {
     Interrupted,
     /// Nothing can be shown at all, and why.
     Failed(String),
+    /// Nothing may be shown, or not any more.
+    Refused,
 }
 
 impl Item {
@@ -82,7 +84,7 @@ impl Item {
                 Item::Picture(picture) => picture.data.len(),
                 Item::Pointer(image) => image.data.len(),
                 Item::Failed(reason) => reason.len(),
-                Item::PointerVisible(_) | Item::Interrupted => 0,
+                Item::PointerVisible(_) | Item::Interrupted | Item::Refused => 0,
             }
     }
 
@@ -115,6 +117,7 @@ impl Item {
             Item::PointerVisible(visible) => Video::PointerVisible(visible),
             Item::Interrupted => Video::Interrupted,
             Item::Failed(reason) => Video::Failed(reason),
+            Item::Refused => Video::Refused,
         };
         link.send(last).is_ok()
     }
@@ -169,6 +172,7 @@ impl Assembler {
             Video::PointerVisible(visible) => Item::PointerVisible(visible),
             Video::Interrupted => Item::Interrupted,
             Video::Failed(reason) => Item::Failed(reason.chars().take(200).collect()),
+            Video::Refused => Item::Refused,
             _ => return Ok(None),
         }))
     }

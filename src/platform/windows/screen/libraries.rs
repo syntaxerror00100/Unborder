@@ -19,6 +19,7 @@ use windows::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 D3D11_SDK_VERSION, ID3D11Device, ID3D11Texture2D,
             },
+            DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory},
             Dxgi::{IDXGIAdapter1, IDXGIDevice, IDXGIFactory2},
         },
         Media::MediaFoundation::*,
@@ -65,6 +66,7 @@ functions! {
     "dxgi.dll": CreateDXGIFactory1(kind: *const GUID, out: Out);
     "d3d11.dll": D3D11CreateDevice(adapter: *mut c_void, driver: i32, software: HMODULE, flags: u32, levels: *const i32, count: u32, version: u32, device: Out, level: *mut i32, context: Out);
     "d2d1.dll": D2D1CreateDevice(device: *mut c_void, properties: *const c_void, out: Out);
+    "dwrite.dll": DWriteCreateFactory(kind: i32, id: *const GUID, out: Out);
 }
 
 unsafe fn find(library: PCWSTR, name: PCSTR) -> Result<usize> {
@@ -142,6 +144,11 @@ pub fn graphics_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device> {
 
 pub fn drawing_device(device: &IDXGIDevice) -> Result<ID2D1Device> {
     made(|out| unsafe { D2D1CreateDevice(device.as_raw(), null(), out) })
+}
+
+pub fn text_factory() -> Result<IDWriteFactory> {
+    let kind = DWRITE_FACTORY_TYPE_SHARED.0;
+    made(|out| unsafe { DWriteCreateFactory(kind, &IDWriteFactory::IID, out) })
 }
 
 /// Lets encoders and decoders use the same graphics device as we do.

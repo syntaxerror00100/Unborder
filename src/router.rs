@@ -5,10 +5,11 @@
 //! what they are sent, which keeps them simple and the pointer responsive.
 
 use crate::{
-    geometry::{Desktop, Point, Side},
+    geometry::{Desktop, Point, Screen, Side},
     id::{DeviceId, random_u64},
     layout::Layout,
     outbox::Outbox,
+    pins::{Fit, Pins},
     proto::{Button, Input, Key, Msg},
 };
 use std::{
@@ -46,6 +47,8 @@ pub struct Outcome {
     pub lock_all: bool,
     /// Files are being dragged to this device. The number identifies them there.
     pub drag: Option<(DeviceId, u64)>,
+    /// The screen of this device should stay here from now on, or no longer.
+    pub pin: Option<DeviceId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +57,8 @@ pub enum Pointer {
     /// Without moving it away, because a drag is going on.
     HideAt(i32, i32),
     ShowAt(i32, i32),
+    /// It is on this device and has to stay, no further than here.
+    KeepAt(i32, i32),
 }
 
 const PASS: Outcome = Outcome {
@@ -61,12 +66,14 @@ const PASS: Outcome = Outcome {
     pointer: None,
     lock_all: false,
     drag: None,
+    pin: None,
 };
 const SWALLOW: Outcome = Outcome {
     swallow: true,
     pointer: None,
     lock_all: false,
     drag: None,
+    pin: None,
 };
 
 struct Peer {
@@ -87,9 +94,16 @@ enum Held {
 }
 
 const LEFT: Held = Held::Button(Button::Left);
+/// The P key.
+const PIN: u16 = 0x50;
 
 pub struct Router {
     me: DeviceId,
+    /// All monitors of this device.
+    monitors: Desktop,
+    /// Those that always show the screen of another device.
+    pins: Pins,
+    /// The others, where this device's own pointer can be.
     desktop: Desktop,
     layout: Layout,
     peers: HashMap<DeviceId, Peer>,
@@ -101,9 +115,15 @@ pub struct Router {
     held_here: HashSet<Held>,
     /// Pressed while the pointer was on another device.
     held_there: HashSet<Held>,
+    /// Pressed on something that this device shows on top of the other one's screen.
+    held_between: HashSet<Held>,
     /// Identifies what is being dragged across devices, while the left button is held. It
     /// was pressed here, so its release ends the drag here, and drops the files there.
     dragging: Option<u64>,
+    /// The shortcut for that is being held down. It must not go back and forth meanwhile.
+    pinning: bool,
+    /// The screen of the device that the pointer is on is pinned, or was when it got there.
+    on_pinned: bool,
     pub switch_at_edges: bool,
 }
 
@@ -112,13 +132,18 @@ impl Router {
         Self {
             me,
             left_at: desktop.center(),
+            monitors: desktop.clone(),
+            pins: Pins::new(),
             desktop,
             layout,
             peers: HashMap::new(),
             focus: Focus::Here,
             held_here: HashSet::new(),
             held_there: HashSet::new(),
+            held_between: HashSet::new(),
             dragging: None,
+            pinning: false,
+            on_pinned: false,
             switch_at_edges,
         }
     }
@@ -138,8 +163,54 @@ impl Router {
         }
     }
 
-    pub fn set_desktop(&mut self, desktop: Desktop) {
-        self.desktop = desktop;
+    /// The monitors that are left for this device. Other devices need not know about the rest.
+    pub fn desktop(&self) -> &Desktop {
+        &self.desktop
+    }
+
+    /// `monitors` includes those that show the screen of another device.
+    pub fn set_monitors(&mut self, monitors: Desktop) {
+        self.monitors = monitors;
+        self.share_monitors();
+    }
+
+    /// Whether this monitor always shows the screen of another device.
+    pub fn is_taken(&self, monitor: &Screen) -> bool {
+        self.pins.values().any(|taken| taken == monitor)
+    }
+
+    /// Which monitors always show the screen of another device. The pointer comes back from one
+    /// that is not pinned any more if its screen `is_shown` no longer, or if no edge leads back.
+    #[must_use]
+    pub fn set_pins(&mut self, pins: Pins, is_shown: impl Fn(DeviceId) -> bool) -> Option<Pointer> {
+        self.pins = pins;
+        self.share_monitors();
+        let id = self.focus()?;
+        if self.pins.contains_key(&id) {
+            self.on_pinned = true;
+            return None;
+        }
+        let was_pinned = std::mem::take(&mut self.on_pinned);
+        let has_way_back = self.switch_at_edges && self.layout.side_of(id, self.me).is_some();
+        if was_pinned && !(is_shown(id) && has_way_back) {
+            self.release()
+        } else {
+            None
+        }
+    }
+
+    fn share_monitors(&mut self) {
+        // They may have been moved or unplugged since.
+        self.pins
+            .retain(|_, monitor| self.monitors.screens.contains(monitor));
+        let mut left = self.monitors.clone();
+        left.screens.retain(|monitor| !self.is_taken(monitor));
+        if left.screens.is_empty() {
+            // This device cannot do without any.
+            self.pins.clear();
+            left = self.monitors.clone();
+        }
+        self.desktop = left;
     }
 
     pub fn set_layout(&mut self, layout: Layout) {
@@ -154,6 +225,8 @@ impl Router {
     #[must_use]
     pub fn remove_peer(&mut self, id: DeviceId) -> Option<Pointer> {
         self.peers.remove(&id);
+        self.pins.remove(&id);
+        self.share_monitors();
         if self.focus() == Some(id) {
             self.come_home(self.left_at)
         } else {
@@ -171,7 +244,15 @@ impl Router {
     pub fn forget_held(&mut self) {
         self.held_here.clear();
         self.held_there.clear();
+        self.held_between.clear();
         self.dragging = None;
+        self.pinning = false;
+    }
+
+    /// This button was pressed, but on something that this device shows on top of the other one's
+    /// screen. Neither of them must notice when it is released.
+    pub fn keep_press(&mut self, button: Button) {
+        self.held_between.insert(Held::Button(button));
     }
 
     /// `confined` tells whether a program is holding the pointer inside its window, and
@@ -198,6 +279,7 @@ impl Router {
                 if down && let Some(outcome) = self.on_shortcut(key) {
                     return outcome;
                 }
+                self.pinning &= down || key.vk != PIN;
                 self.on_press(
                     Held::Key(key.vk, key.extended),
                     down,
@@ -217,24 +299,30 @@ impl Router {
         let from = (from.0 as f64, from.1 as f64);
         let to = (to.0 as f64, to.1 as f64);
         let Focus::On { id, at } = self.focus else {
+            // Not an edge like the others: it is a monitor of this device, and the system would
+            // move the pointer there.
+            if let Some((next, at)) = self.pinned_at(to) {
+                if confined() {
+                    return PASS; // The system does not let it get there.
+                }
+                if !self.may_leave(dragging) {
+                    // A window that is being moved would disappear behind that screen.
+                    let (x, y) = self.desktop.clamp(to);
+                    return Outcome {
+                        pointer: Some(Pointer::KeepAt(x as i32, y as i32)),
+                        ..SWALLOW
+                    };
+                }
+                return self.leave(next, from, |_| at);
+            }
             if self.switch_at_edges
                 && let Some(side) = self.desktop.exit(from, to)
-                && let Some(next) = self.neighbor(self.me, side)
+                && let Some(next) = self.across(self.me, side)
                 && self.may_leave(dragging)
                 && !confined()
             {
-                self.left_at = self.desktop.clamp(from);
-                let fraction = self.desktop.fraction(side, self.left_at);
-                let mut pointer = self.go_to(next, |desktop| desktop.entry(side, fraction));
-                if self.dragging.is_some() {
-                    let (x, y) = self.left_at;
-                    pointer = Some(Pointer::HideAt(x as i32, y as i32));
-                }
-                return Outcome {
-                    pointer,
-                    drag: self.dragging.map(|token| (next, token)),
-                    ..SWALLOW
-                };
+                let fraction = self.desktop.fraction(side, self.desktop.clamp(from));
+                return self.leave(next, from, |desktop| desktop.entry(side, fraction));
             }
             return PASS;
         };
@@ -245,17 +333,45 @@ impl Router {
                 ..SWALLOW
             };
         };
-        // Keep the same feel when the screens have different pixel densities.
-        let speed = peer.desktop.scale() / self.desktop.scale();
-        let target = (
-            at.0 + (to.0 - from.0) * speed,
-            at.1 + (to.1 - from.1) * speed,
-        );
+        let by = (to.0 - from.0, to.1 - from.1);
+        let may_leave = self.dragging.is_some() || !self.is_button_held();
+        // It can also be on a screen of that device that is not shown here.
+        let fit = self.fit(id).filter(|fit| fit.shows(at));
+        let target = if let Some(fit) = &fit {
+            fit.moved(at, by)
+        } else {
+            // Keep the same feel when the screens have different pixel densities.
+            let speed = peer.desktop.scale() / self.desktop.scale();
+            (at.0 + by.0 * speed, at.1 + by.1 * speed)
+        };
 
+        if let Some(past) = fit
+            .and_then(|fit| fit.past_edge(target))
+            .filter(|_| may_leave)
+        {
+            // Whatever is on the monitor next to it. If there is none, this is the same one.
+            let past = self.monitors.clamp(past);
+            match self.pinned_at(past) {
+                None => {
+                    return Outcome {
+                        pointer: self.come_home(past),
+                        ..SWALLOW
+                    };
+                }
+                Some((next, at)) if next != id => {
+                    return Outcome {
+                        pointer: self.go_to(next, |_| at),
+                        drag: self.dragging.map(|token| (next, token)),
+                        ..SWALLOW
+                    };
+                }
+                Some(_) => {}
+            }
+        }
         if self.switch_at_edges
-            && (self.dragging.is_some() || !self.is_button_held())
+            && may_leave
             && let Some(side) = peer.desktop.exit(at, target)
-            && let Some(next) = self.neighbor(id, side)
+            && let Some(next) = self.across(id, side)
         {
             let fraction = peer.desktop.fraction(side, at);
             let pointer = if next == self.me {
@@ -281,6 +397,9 @@ impl Router {
     }
 
     fn on_press(&mut self, held: Held, down: bool, input: Input) -> Outcome {
+        if self.held_between.remove(&held) && !down {
+            return SWALLOW;
+        }
         if self.held_here.contains(&held) {
             if !down {
                 self.held_here.remove(&held);
@@ -318,7 +437,8 @@ impl Router {
         SWALLOW
     }
 
-    /// Ctrl+Alt+Shift with an arrow moves to that side, Home comes back, L locks everything.
+    /// Ctrl+Alt+Shift with an arrow moves to that side, Home comes back, L locks everything, and
+    /// P makes the screen that the pointer is on stay here.
     fn on_shortcut(&mut self, key: Key) -> Option<Outcome> {
         const HOME: u16 = 0x24;
         const ARROWS: [(u16, Side); 4] = [
@@ -355,6 +475,14 @@ impl Router {
                 ..SWALLOW
             });
         }
+        if key.vk == PIN {
+            let id = self.focus()?;
+            let is_repeat = std::mem::replace(&mut self.pinning, true);
+            return Some(Outcome {
+                pin: (!is_repeat).then_some(id),
+                ..SWALLOW
+            });
+        }
         let (_, side) = ARROWS.iter().find(|(vk, _)| *vk == key.vk)?;
         let from = self.focus().unwrap_or(self.me);
         let pointer = match self.neighbor(from, *side) {
@@ -371,12 +499,59 @@ impl Router {
         })
     }
 
+    /// The same for the pointer when it crosses an edge. Between this device and a screen that
+    /// stays here, only the place of its monitor counts, and not the arrangement.
+    fn across(&self, from: DeviceId, side: Side) -> Option<DeviceId> {
+        let is_pinned = |id: &DeviceId| self.pins.contains_key(id);
+        self.layout.neighbor(from, side, |id| {
+            if *id == self.me {
+                !is_pinned(&from)
+            } else {
+                self.peers.contains_key(id) && !(from == self.me && is_pinned(id))
+            }
+        })
+    }
+
+    /// How the screen of a device lies on the monitor that always shows it, if there is one. That
+    /// is its main screen, which is the first one.
+    fn fit(&self, id: DeviceId) -> Option<Fit> {
+        let screen = self.peers.get(&id)?.desktop.screens.first()?;
+        Some(Fit::new(*screen, *self.pins.get(&id)?))
+    }
+
+    /// If this position, or the nearest one on a monitor, shows the screen of another device: which
+    /// one, and where that is there.
+    fn pinned_at(&self, at: Point) -> Option<(DeviceId, Point)> {
+        if self.pins.is_empty() {
+            return None;
+        }
+        let at = self.monitors.clamp(at);
+        let (id, _) = self.pins.iter().find(|(_, monitor)| monitor.contains(at))?;
+        Some((*id, self.fit(*id)?.there(at)))
+    }
+
+    /// From this device to another one.
+    fn leave(&mut self, next: DeviceId, from: Point, entry: impl Fn(&Desktop) -> Point) -> Outcome {
+        self.left_at = self.desktop.clamp(from);
+        let mut pointer = self.go_to(next, entry);
+        if self.dragging.is_some() {
+            let (x, y) = self.left_at;
+            pointer = Some(Pointer::HideAt(x as i32, y as i32));
+        }
+        Outcome {
+            pointer,
+            drag: self.dragging.map(|token| (next, token)),
+            ..SWALLOW
+        }
+    }
+
     fn go_to(&mut self, id: DeviceId, entry: impl Fn(&Desktop) -> Point) -> Option<Pointer> {
         let peer = self.peers.get(&id)?;
         let at = entry(&peer.desktop);
         let was_here = self.focus == Focus::Here;
         self.send(Msg::Leave);
         self.held_there.clear();
+        self.on_pinned = self.pins.contains_key(&id);
         self.focus = Focus::On { id, at };
         self.send(Msg::Enter {
             x: at.0 as i32,
@@ -395,6 +570,8 @@ impl Router {
         }
         self.send(Msg::Leave);
         self.focus = Focus::Here;
+        // The monitor it was on may show another device's screen by now.
+        let at = self.desktop.clamp(at);
         Some(Pointer::ShowAt(at.0 as i32, at.1 as i32))
     }
 
@@ -410,7 +587,8 @@ impl Router {
         self.dragging.is_some()
     }
 
-    fn is_button_held(&self) -> bool {
+    /// Whether any button of the mouse is held down, here or there.
+    pub fn is_button_held(&self) -> bool {
         self.held_here
             .iter()
             .chain(&self.held_there)
@@ -480,6 +658,9 @@ mod tests {
         /// Relative movement while the local pointer is parked.
         fn push(&mut self, dx: i32, dy: i32) -> Outcome {
             self.go((960, 540), (960 + dx, 540 + dy))
+        }
+        fn pin(&mut self, pins: Pins) {
+            assert_eq!(self.router.set_pins(pins, |_| true), None);
         }
         fn key(&mut self, vk: u16, down: bool) -> Outcome {
             let key = Key {
@@ -644,6 +825,252 @@ mod tests {
         r.push(-50, 0);
         assert_eq!(r.key(0x41, false), SWALLOW, "already released there");
         assert_eq!(r.key(0x41, true), PASS);
+    }
+
+    const LEFT_MONITOR: Screen = Screen {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+        scale: 1.0,
+    };
+    const RIGHT_MONITOR: Screen = Screen {
+        x: 1920,
+        ..LEFT_MONITOR
+    };
+
+    /// The same devices, but A has a second monitor on the right that always shows B.
+    fn pinned_rig() -> Rig {
+        let mut r = rig();
+        r.router.set_monitors(Desktop {
+            screens: vec![LEFT_MONITOR, RIGHT_MONITOR],
+        });
+        r.pin([(B, RIGHT_MONITOR)].into());
+        assert_eq!(r.router.desktop().screens, [LEFT_MONITOR]);
+        r
+    }
+
+    #[test]
+    fn a_pinned_screen_is_like_a_second_monitor() {
+        let mut r = pinned_rig();
+        // B's screen has 4 pixels for every 3 of the monitor.
+        let out = r.go((1919, 300), (1950, 300));
+        assert_eq!(out.pointer, Some(Pointer::Hide));
+        assert_eq!(drain(&r.b), [Msg::Enter { x: 40, y: 400 }]);
+        r.push(30, 30);
+        assert_eq!(r.router.position(), Some((B, (80, 440))), "just as quick");
+        let out = r.push(-70, 0);
+        assert_eq!(out.pointer, Some(Pointer::ShowAt(1910, 330)));
+        assert_eq!(r.router.focus(), None);
+
+        // Up to the corners, unlike an edge that leads to another device.
+        assert!(r.go((1919, 0), (1925, 0)).swallow);
+        assert!(matches!(
+            r.push(-20, 0).pointer,
+            Some(Pointer::ShowAt(_, 0))
+        ));
+    }
+
+    #[test]
+    fn a_pinned_screen_is_where_its_monitor_is() {
+        // In the arrangement, B is on the right, but the monitor that shows it is on the left.
+        let mut r = pinned_rig();
+        let far_left = Screen {
+            x: -1920,
+            ..LEFT_MONITOR
+        };
+        r.router.set_monitors(Desktop {
+            screens: vec![LEFT_MONITOR, far_left],
+        });
+        assert_eq!(r.router.desktop().screens.len(), 2, "it was moved");
+        r.pin([(B, far_left)].into());
+        r.go((0, 540), (-5, 540));
+        assert_eq!(r.router.focus(), Some(B));
+        r.push(50, 0);
+        assert_eq!(r.router.focus(), None);
+        // The edge on the right is free for the device behind it.
+        r.go((1919, 540), (1930, 540));
+        assert_eq!(r.router.focus(), Some(C));
+        r.push(-50, 0);
+        assert_eq!(r.router.focus(), Some(B), "C's neighbor has not changed");
+    }
+
+    #[test]
+    fn other_devices_are_still_reached_from_a_pinned_screen() {
+        let mut r = pinned_rig();
+        r.go((1919, 540), (1950, 540));
+        r.push(1880, 0);
+        assert_eq!(r.router.focus(), Some(B));
+        r.push(50, 0);
+        assert_eq!(r.router.focus(), Some(C), "where no other monitor is");
+        let _ = r.router.release();
+        let _ = r.router.remove_peer(C);
+        r.go((1919, 540), (1950, 540));
+        r.push(5000, 0);
+        assert_eq!(r.router.position(), Some((B, (2559, 720))), "it ends there");
+    }
+
+    #[test]
+    fn two_pinned_screens_next_to_each_other() {
+        let mut r = pinned_rig();
+        let third = Screen {
+            x: 3840,
+            ..LEFT_MONITOR
+        };
+        r.router.set_monitors(Desktop {
+            screens: vec![LEFT_MONITOR, RIGHT_MONITOR, third],
+        });
+        r.pin([(B, RIGHT_MONITOR), (C, third)].into());
+        r.go((1919, 540), (1950, 540));
+        assert_eq!(r.router.focus(), Some(B));
+        r.push(3000, 0);
+        assert_eq!(r.router.focus(), Some(C));
+        r.push(-1000, 0);
+        assert_eq!(r.router.focus(), Some(B));
+        r.push(-3000, 0);
+        assert_eq!(r.router.focus(), None);
+    }
+
+    #[test]
+    fn pinned_screens_do_not_need_switching_at_the_edges() {
+        let mut r = pinned_rig();
+        r.router.switch_at_edges = false;
+        assert!(r.go((1919, 540), (1950, 540)).swallow);
+        assert!(r.push(-50, 0).pointer.is_some());
+        assert_eq!(r.go((500, 0), (500, -20)), PASS);
+    }
+
+    #[test]
+    fn windows_are_not_dragged_behind_a_pinned_screen() {
+        let mut r = pinned_rig();
+        r.button(true);
+        let out = r.go((1900, 540), (1950, 545));
+        assert!(out.swallow);
+        assert_eq!(out.pointer, Some(Pointer::KeepAt(1919, 545)));
+        // A game that holds the pointer wants to know about every movement.
+        let (from, to) = ((1900, 540), (1950, 545));
+        let out = r.router.handle(Event::Move { from, to }, || true, || false);
+        assert_eq!(out, PASS);
+        r.button(false);
+
+        r.button(true);
+        r.dragging = true;
+        let out = r.go((1900, 540), (1950, 540));
+        assert_eq!(out.pointer, Some(Pointer::HideAt(1900, 540)));
+        assert!(matches!(out.drag, Some((B, _))), "files can be taken there");
+        r.button(false);
+
+        // The same on the other device: what is dragged there stays there.
+        assert_eq!(r.button(true), SWALLOW);
+        r.push(-500, 0);
+        assert_eq!(r.router.position(), Some((B, (0, 720))));
+    }
+
+    #[test]
+    fn a_pointer_behind_a_pinned_screen_gets_on_it() {
+        let mut r = rig();
+        r.router.set_monitors(Desktop {
+            screens: vec![LEFT_MONITOR, RIGHT_MONITOR],
+        });
+        assert_eq!(r.go((2880, 540), (2883, 540)), PASS);
+        r.pin([(B, RIGHT_MONITOR)].into());
+        assert!(r.go((2880, 540), (2883, 540)).swallow);
+        assert_eq!(r.router.position(), Some((B, (1284, 720))));
+        // It was pinned while the pointer was there, so where it came from is not free any more.
+        let back = r.router.release();
+        assert_eq!(back, Some(Pointer::ShowAt(1919, 540)));
+    }
+
+    #[test]
+    fn a_pinned_screen_that_is_gone_leaves_its_monitor() {
+        let mut r = pinned_rig();
+        r.go((1919, 540), (1950, 540));
+        assert!(r.router.remove_peer(B).is_some());
+        assert_eq!(r.router.desktop().screens.len(), 2);
+        assert_eq!(r.go((1919, 540), (1950, 540)), PASS);
+
+        let mut r = pinned_rig();
+        r.router.set_monitors(Desktop {
+            screens: vec![RIGHT_MONITOR],
+        });
+        assert_eq!(
+            r.router.desktop().screens,
+            [RIGHT_MONITOR],
+            "the only one that is left is needed here"
+        );
+    }
+
+    #[test]
+    fn the_pointer_is_not_left_behind_when_a_pin_ends() {
+        let over = |switch_at_edges| {
+            let mut r = pinned_rig();
+            r.router.switch_at_edges = switch_at_edges;
+            r.go((1919, 540), (1950, 540));
+            assert_eq!(r.router.focus(), Some(B));
+            r
+        };
+        let back = Some(Pointer::ShowAt(1919, 540));
+        // The screen is gone, for example because the other device was locked.
+        let mut r = over(true);
+        assert_eq!(r.router.set_pins(Pins::new(), |_| false), back);
+        // It was unpinned: the screen stays until the pointer leaves, if it can.
+        let mut r = over(true);
+        r.pin(Pins::new());
+        assert_eq!(r.router.focus(), Some(B));
+        assert_eq!(
+            r.router.set_pins(Pins::new(), |_| false),
+            None,
+            "it is an ordinary visit now"
+        );
+        let mut r = over(false);
+        assert_eq!(r.router.set_pins(Pins::new(), |_| true), back);
+        // The monitor is gone first.
+        let mut r = over(true);
+        r.router.set_monitors(desktop(1920, 1080, 1.0));
+        assert_eq!(r.router.set_pins(Pins::new(), |_| false), back);
+        // Ordinary visits are not affected.
+        let mut r = rig();
+        r.go((1919, 540), (1930, 540));
+        assert_eq!(r.router.set_pins(Pins::new(), |_| false), None);
+        assert_eq!(r.router.focus(), Some(B));
+    }
+
+    #[test]
+    fn a_shortcut_pins_the_screen_that_the_pointer_is_on() {
+        const P: u16 = 0x50;
+        let mut r = rig();
+        for vk in [0xA2, 0xA4, 0xA0] {
+            r.key(vk, true);
+        }
+        assert_eq!(r.key(P, true), PASS, "this device has nothing to pin");
+        r.key(P, false);
+        r.go((1919, 540), (1930, 540));
+        drain(&r.b);
+        for _ in 0..2 {
+            assert_eq!(r.key(P, true).pin, Some(B));
+            assert_eq!(r.key(P, true), SWALLOW, "once until it is released");
+            r.key(P, false);
+        }
+        assert_eq!(drain(&r.b), [], "no part of the shortcut is sent");
+    }
+
+    #[test]
+    fn a_press_in_between_is_released_there() {
+        let mut r = pinned_rig();
+        r.go((1919, 540), (1950, 540));
+        drain(&r.b);
+        r.router.keep_press(Button::Left);
+        assert!(!r.router.is_button_held(), "nothing is being dragged");
+        assert_eq!(r.button(false), SWALLOW);
+        assert_eq!(drain(&r.b), []);
+        assert_eq!(r.button(true), SWALLOW);
+        assert_eq!(drain(&r.b).len(), 1, "the next one is an ordinary one");
+        assert_eq!(r.button(false), SWALLOW);
+
+        r.router.keep_press(Button::Left);
+        assert!(r.router.release().is_some());
+        assert_eq!(r.button(false), SWALLOW, "also if the pointer is back");
+        assert_eq!(r.button(true), PASS);
     }
 
     #[test]

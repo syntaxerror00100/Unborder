@@ -47,10 +47,11 @@ impl Screen {
     fn bottom(&self) -> f64 {
         (self.y + self.h - 1) as f64
     }
-    fn contains(&self, (x, y): Point) -> bool {
+    pub fn contains(&self, (x, y): Point) -> bool {
         x >= self.left() && x < self.right() + 1.0 && y >= self.top() && y < self.bottom() + 1.0
     }
-    fn clamp(&self, (x, y): Point) -> Point {
+    /// The nearest point that is on it.
+    pub fn clamp(&self, (x, y): Point) -> Point {
         (
             x.clamp(self.left(), self.right()),
             y.clamp(self.top(), self.bottom()),

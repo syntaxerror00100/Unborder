@@ -46,7 +46,7 @@ pub struct Paired {
     pub name: String,
     /// Where it was last seen, for networks that block discovery.
     pub address: Option<SocketAddr>,
-    /// If set, its screen is shown here while the pointer is on it.
+    /// If set, its screen is shown here while the pointer is on it, or all the time.
     #[serde(default)]
     pub show: Option<Show>,
     /// The user has been told that this is possible, or has found out.
@@ -59,6 +59,9 @@ pub struct Paired {
 pub struct Show {
     /// See `Monitor::id`. If not set, it is the monitor next to that device.
     pub monitor: Option<String>,
+    /// It stays there when the pointer leaves.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -165,6 +168,7 @@ mod tests {
                 address: None,
                 show: Some(Show {
                     monitor: Some("right".into()),
+                    pinned: true,
                 }),
                 show_offered: true,
             },
@@ -177,6 +181,7 @@ mod tests {
         assert_eq!(again.paired[&other].name, "Laptop");
         let show = again.paired[&other].show.clone().unwrap();
         assert_eq!(show.monitor.as_deref(), Some("right"));
+        assert!(show.pinned);
         assert!(!again.settings.share_clipboard);
 
         let text = fs::read_to_string(dir.join("config.json")).unwrap();
@@ -196,6 +201,8 @@ mod tests {
             !settings.share_screen,
             "nobody can look without being allowed to"
         );
+        let show: Show = serde_json::from_str(r#"{"monitor":null}"#).unwrap();
+        assert!(!show.pinned, "from before screens could stay");
     }
 
     #[test]

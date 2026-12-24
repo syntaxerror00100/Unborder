@@ -193,18 +193,7 @@ impl Engine {
             Command::Place(id, side) => {
                 self.arrange(|layout| layout.place(self.identity.id, id, side));
             }
-            Command::Show(id, show) => {
-                {
-                    let mut config = self.config();
-                    if let Some(paired) = config.paired.get_mut(&id) {
-                        paired.show = show;
-                        paired.show_offered = true;
-                        config.save();
-                    }
-                }
-                self.update_viewers();
-                self.refresh();
-            }
+            Command::Show(id, show) => self.set_show(id, show),
             Command::SendFiles(id, paths) => self.send_to(id, paths),
             Command::StopTransfer(id) => self.stop_transfer(id),
             Command::Change(settings) => self.change_settings(settings),

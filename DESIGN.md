@@ -31,6 +31,8 @@ have the background process fetch files for it that only administrators may see.
 | `outbox.rs` | Messages waiting to be sent. Merges pointer movement if the network is slow. |
 | `transfer.rs` | Files and large clipboard contents. |
 | `screen.rs`, `engine/screen.rs` | Showing the screens of other devices. |
+| `pins.rs` | Screens that stay on a monitor, and how the pointer gets on and off them. |
+| `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
 | `ui/` | The window. |
@@ -91,10 +93,11 @@ cursor. If the program ends unexpectedly, that window disappears and the pointer
 
 ## Showing screens
 
-The screen of another device is shown for exactly as long as the pointer is on it, as decided
-by `router.rs`. There is no second state that could disagree. So whatever brings the pointer
-back, be it the edge, a shortcut, locking, or a lost connection, also hides the screen. Which
-edge leads there is the arrangement of the screens and not a separate setting.
+Unless it is [pinned](#pinned-screens), the screen of another device is shown for exactly as long
+as the pointer is on it, as decided by `router.rs`. There is no second state that could disagree.
+So whatever brings the pointer back, be it the edge, a shortcut, locking, or a lost connection,
+also hides the screen. Which edge leads there is the arrangement of the screens and not a separate
+setting.
 
 A picture takes this way:
 
@@ -128,6 +131,53 @@ screen tells how many pictures per second there were.
 
 A device only sends its screen if its own settings allow that, which they do not at first.
 Turning it off ends it immediately. Nothing about monitor inputs or display modes is touched.
+
+### Pinned screens
+
+A pinned screen stays when the pointer leaves. Its monitor should feel like one that is connected
+to the other device, so it stops being part of this one:
+
+- The router takes it out of this device's desktop. A pointer that would move onto that monitor
+  goes to the other device instead, to the spot that is shown there, and comes back the same way.
+  Where the monitor stands decides this, and not the arrangement, which still leads to all other
+  devices. There are no dead corners, and the pointer covers the same distance on the monitor as
+  on the one next to it.
+- Other devices are told that the monitor does not exist. Their pointer could otherwise get lost
+  behind the picture.
+- A window that is being dragged stops at the edge, because it would end up behind the picture.
+
+This only applies while there is something to see, which the viewer reports. When the other device
+is locked, gone, or does not allow it any more, the monitor belongs to this device again, so there
+is never a monitor that shows this device's windows but does not let the pointer in. Interruptions
+of up to two seconds are waited out, because programs that fill the screen cause them all the time.
+At least one monitor is always left for this device.
+
+The viewer puts its window in front again every second, because the taskbar comes to the front now
+and then. Nobody touches the other device while the pointer is elsewhere, so its screen would turn
+off after a few minutes. To prevent that, `Play` is repeated every 20 seconds as long as somebody
+is using this device. When they leave, both turn their screens off.
+
+### The menu on a screen
+
+The viewer draws a small menu over the picture, to pin the screen and to unpin it. The other device
+does not know about it. The part of its screen underneath, often the tabs of a browser, has to stay
+usable, so `menu.rs` is reluctant to open it: the pointer has to rest at the edge for a third of a
+second, and a click before that belongs to the other device and keeps the menu away until the
+pointer comes again. It opens by itself only when the pointer gets there for the first time and
+when the screen has been pinned or unpinned, for two and a half seconds.
+
+A small tab shows where the menu is. Whoever clicks what they see means that, so a click on the tab
+opens the menu and is not sent on. The tab is only there together with the pointer: not on a pinned
+screen that somebody just looks at, and not while a program there hides the pointer, as most do
+when they play a film.
+
+A click on the menu is taken out before the router sees it, and so is the release that follows,
+wherever the pointer is by then. A click only counts once the menu has stopped sliding, because
+until then it was meant for something else.
+
+With only one monitor there is nothing to choose, and no menu.
+
+### System libraries
 
 The system libraries for this are loaded when they are first needed. Some editions of Windows
 do not have all of them, and Unborder has to start there, too.

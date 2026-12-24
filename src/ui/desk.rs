@@ -3,6 +3,7 @@
 
 use super::theme::{self, Palette};
 use crate::{
+    config::Show,
     id::DeviceId,
     ipc::{Command, DeviceView, View},
     layout::Cell,
@@ -20,6 +21,8 @@ use egui::{
 const GAP: f32 = 8.0;
 /// Height of a computer compared to its width, with the stand.
 const ASPECT: f32 = 0.7;
+/// Size of the button that pins a screen, if there is enough room.
+const PIN: f32 = 26.0;
 
 struct Tile<'a> {
     id: DeviceId,
@@ -136,6 +139,12 @@ pub fn show(ui: &mut Ui, view: &View) -> Vec<Command> {
         if pointer_is_here && tiles.len() > 1 {
             draw_pointer(&painter, screen_of(*rect).right_top() + vec2(-24.0, 12.0));
         }
+        if let Some(command) = tile
+            .device
+            .and_then(|device| pin_button(ui, &painter, p, screen_of(*rect), device, view))
+        {
+            commands.push(command);
+        }
     }
 
     if tiles.len() == 1 {
@@ -153,13 +162,67 @@ pub fn show(ui: &mut Ui, view: &View) -> Vec<Command> {
     for (tile, _, response) in placed {
         let response = response.on_hover_cursor(CursorIcon::Grab);
         if let Some(device) = tile.device {
-            menu(&response, device, &mut commands);
+            menu(&response, device, view, &mut commands);
         }
     }
     commands
 }
 
-fn menu(response: &egui::Response, device: &DeviceView, commands: &mut Vec<Command>) {
+/// Whether the screen of this device is pinned to a monitor of this one, or nothing if that is not
+/// possible.
+fn is_pinned(device: &DeviceView, view: &View) -> Option<bool> {
+    let pinned = device.show.as_ref().is_some_and(|show| show.pinned);
+    let can_pin = device.online && device.has_video && view.monitors.len() > 1;
+    (pinned || can_pin).then_some(pinned)
+}
+
+fn pin(device: &DeviceView, pinned: bool) -> Command {
+    let show = device.show.clone().unwrap_or_default();
+    Command::Show(device.id, Some(Show { pinned, ..show }))
+}
+
+/// The pin in the corner of a screen. Returns what to do if it was clicked.
+fn pin_button(
+    ui: &Ui,
+    painter: &Painter,
+    p: &Palette,
+    screen: Rect,
+    device: &DeviceView,
+    view: &View,
+) -> Option<Command> {
+    let pinned = is_pinned(device, view)?;
+    let size = PIN.min(screen.height() * 0.5);
+    let rect = Rect::from_min_size(screen.min + Vec2::splat(size * 0.25), Vec2::splat(size));
+    let id = ui.scope_id().with((device.id.0, "pin"));
+    let text = if pinned {
+        "Unpin its screen from your monitor"
+    } else {
+        "Pin its screen to your monitor"
+    };
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(text);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, pinned, text));
+    let lit = response.hovered() || response.has_focus();
+    let (fill, ink) = if pinned {
+        (p.accent, p.on_accent)
+    } else {
+        (
+            p.hills[3].gamma_multiply(if lit { 0.95 } else { 0.6 }),
+            Color32::WHITE,
+        )
+    };
+    painter.circle_filled(rect.center(), size / 2.0, fill);
+    if lit {
+        let ring = Stroke::new(1.5, Color32::WHITE);
+        painter.circle_stroke(rect.center(), size / 2.0, ring);
+    }
+    draw_pin(painter, rect.shrink(size * 0.2), ink, pinned);
+    response.clicked().then(|| pin(device, !pinned))
+}
+
+fn menu(response: &egui::Response, device: &DeviceView, view: &View, commands: &mut Vec<Command>) {
     let clicked = response.clicked() || response.secondary_clicked();
     let open = clicked.then_some(egui::SetOpenCommand::Bool(true));
     egui::Popup::menu(response)
@@ -179,6 +242,17 @@ fn menu(response: &egui::Response, device: &DeviceView, commands: &mut Vec<Comma
                     ui,
                     "Not connected. It reconnects when it is on.",
                 ));
+            }
+            if let Some(pinned) = is_pinned(device, view) {
+                let text = if pinned {
+                    "Unpin its screen"
+                } else {
+                    "Pin its screen here"
+                };
+                if ui.button(text).clicked() {
+                    commands.push(pin(device, !pinned));
+                    ui.close();
+                }
             }
             if ui.button("Remove").clicked() {
                 commands.push(Command::Unpair(device.id));
@@ -324,6 +398,20 @@ pub fn landscape(painter: &Painter, p: &Palette, view: Rect, scene: Rect) {
         }
         painter.add(hill);
     }
+}
+
+/// A drawing pin, upright and filled if it is stuck in, and otherwise tilted.
+fn draw_pin(painter: &Painter, rect: Rect, color: Color32, stuck: bool) {
+    let unit = rect.width() / 16.0;
+    let turn = emath::Rot2::from_angle(if stuck { 0.0 } else { 0.7 });
+    let at = |x: f32, y: f32| rect.center() + turn * (vec2(x - 8.0, y - 8.0) * unit);
+    let line = Stroke::new(1.6 * unit.max(0.6), color);
+    let body = vec![at(5.6, 1.5), at(10.4, 1.5), at(11.2, 8.5), at(4.8, 8.5)];
+    let fill = if stuck { color } else { Color32::TRANSPARENT };
+    painter.add(Shape::convex_polygon(body, fill, line));
+    painter.line_segment([at(4.2, 1.2), at(11.8, 1.2)], line);
+    painter.line_segment([at(2.8, 8.8), at(13.2, 8.8)], line);
+    painter.line_segment([at(8.0, 8.8), at(8.0, 15.0)], line);
 }
 
 fn draw_pointer(painter: &Painter, tip: Pos2) {

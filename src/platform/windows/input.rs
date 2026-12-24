@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::Relaxed},
     },
     thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM},
@@ -317,8 +318,24 @@ pub fn set_pointer(pointer: Pointer) {
                 SetCursorPos(x, y);
                 ShowWindowAsync(cover, SW_HIDE);
             }
+            Pointer::KeepAt(x, y) => {
+                SetCursorPos(x, y);
+            }
         }
     }
+}
+
+/// How long nobody has touched the mouse or the keyboard.
+pub(super) fn idle() -> Duration {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let since = unsafe {
+        GetLastInputInfo(&mut last);
+        GetTickCount().wrapping_sub(last.dwTime)
+    };
+    Duration::from_millis(since as u64)
 }
 
 /// A game or other full-screen program is holding the pointer inside its window.

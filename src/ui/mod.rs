@@ -105,6 +105,7 @@ impl Window {
                 for command in desk::show(ui, &view) {
                     match command {
                         Command::SendFiles(id, files) if files.is_empty() => self.choose_files(id),
+                        Command::Show(id, show) => self.show_screen(id, show),
                         command => self.send(command),
                     }
                 }
@@ -433,7 +434,7 @@ impl Window {
                         ui,
                         &mut s.share_screen,
                         "Let other computers show this screen",
-                        "Your connected devices can see it, for example while their pointer is here.",
+                        "Your connected devices can see it at any time, also if their pointer is not here.",
                     );
                     if s != view.settings {
                         // Show the change right away; the engine confirms it a moment later.
@@ -455,6 +456,10 @@ impl Window {
                                     "Move to the device on that side",
                                 ),
                                 ("Ctrl + Alt + Shift + Home", "Bring the pointer back here"),
+                                (
+                                    "Ctrl + Alt + Shift + P",
+                                    "Pin the screen that the pointer is on, or unpin it",
+                                ),
                                 ("Ctrl + Alt + Shift + L", "Lock all devices"),
                             ] {
                                 ui.label(RichText::new(keys).font(theme::semibold(13.5)));
@@ -522,16 +527,35 @@ impl Window {
                 .iter()
                 .find(|m| Some(&m.id) == show.monitor.as_ref());
             if theme::choice(ui, chosen.is_none(), "The monitor at that edge").clicked() {
-                self.show_screen(*id, Some(Show::default()));
+                let monitor = None;
+                self.show_screen(*id, Some(Show { monitor, ..*show }));
             }
             for monitor in &view.monitors {
                 let is_chosen = chosen.is_some_and(|c| c.id == monitor.id);
                 if theme::choice(ui, is_chosen, &monitor.name).clicked() {
                     let monitor = Some(monitor.id.clone());
-                    self.show_screen(*id, Some(Show { monitor }));
+                    self.show_screen(*id, Some(Show { monitor, ..*show }));
                 }
             }
         });
+        if view.monitors.len() > 1 {
+            let mut pinned = show.pinned;
+            let changed = theme::toggle(
+                ui,
+                &mut pinned,
+                "Pin it to that monitor",
+                "It stays when the pointer leaves, as if that monitor were connected to it.",
+            );
+            if changed {
+                self.show_screen(
+                    *id,
+                    Some(Show {
+                        pinned,
+                        ..show.clone()
+                    }),
+                );
+            }
+        }
         ui.add_space(8.0);
     }
 

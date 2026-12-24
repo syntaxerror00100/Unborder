@@ -6,6 +6,7 @@
 mod codec;
 mod gpu;
 mod libraries;
+mod menu;
 mod monitors;
 mod pointer;
 mod source;

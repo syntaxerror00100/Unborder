@@ -6,9 +6,12 @@ use super::{
     codec::{Decoder, Encoder},
     gpu::{Converter, Direction, Gpu},
     libraries::Media,
+    menu::Painter,
+    viewer::draw_on,
 };
 use crate::{
     geometry::Screen,
+    menu::{Look, Menu, Part, Visitor},
     platform::input::desktop,
     proto::Video,
     screen::{Assembler, Item, Picture, PointerImage, Size, encoded_size},
@@ -176,6 +179,80 @@ fn an_encoder_that_was_late_catches_up() {
     let ready = encode(500, true);
     assert_eq!(ready.len(), 1);
     assert!(super::codec::is_complete(&ready[0]));
+}
+
+#[test]
+fn the_menu_is_drawn_over_the_picture() {
+    let Some((gpu, _media)) = gpu() else { return };
+    let (pattern, stride) = (pattern(0), SIZE.0 as usize * 4);
+    for (scale, name) in [(1.0, "Laptop"), (2.0, "A computer with a very long name")] {
+        let monitor = Screen {
+            x: 0,
+            y: 0,
+            w: SIZE.0 as i32,
+            h: SIZE.1 as i32,
+            scale,
+        };
+        for (is_pinned, is_open) in [(false, true), (true, true), (true, false)] {
+            let (mut menu, start) = (Menu::new(monitor), Instant::now());
+            menu.set_useful(true);
+            menu.set_screen(Some(monitor));
+            let visitor = Visitor {
+                at: (640, if is_open { 1 } else { 500 }),
+                is_pressing: false,
+            };
+            menu.follow(Some(visitor), is_pinned, start);
+            menu.look(start);
+            let later = Duration::from_secs(if is_open { 1 } else { 5 });
+            menu.look(start + later); // It starts to close.
+            let look = menu.look(start + later + Duration::from_secs(1)).0;
+            let look = look.unwrap();
+
+            let picture = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            let (data, row) = (pattern.as_ptr().cast(), stride as u32);
+            unsafe {
+                gpu.context
+                    .UpdateSubresource(&picture, 0, None, data, row, 0)
+            };
+            let drawing = draw_on(&gpu, &picture).unwrap();
+            let painter = Painter::new(&drawing, scale).unwrap();
+            unsafe { drawing.BeginDraw() };
+            painter.draw(&drawing, &look, name);
+            unsafe { drawing.EndDraw(None, None).unwrap() };
+
+            let drawn = read(&gpu, &picture);
+            if let Some(dir) = std::env::var_os("UNBORDER_TEST_PICTURES") {
+                let mut file = format!("P6 {} {} 255\n", SIZE.0, SIZE.1).into_bytes();
+                file.extend(drawn.chunks(4).flat_map(|p| [p[2], p[1], p[0]]));
+                let name = format!("menu-{scale}-{is_pinned}-{is_open}.ppm");
+                std::fs::write(std::path::Path::new(&dir).join(name), file).unwrap();
+            }
+            let bar = match look {
+                Look::Tab(area) => area,
+                Look::Bar(bar) => bar.area,
+            };
+            for (i, (new, old)) in drawn.chunks(4).zip(pattern.chunks(4)).enumerate() {
+                let (x, y) = ((i % SIZE.0 as usize) as f32, (i / SIZE.0 as usize) as f32);
+                let is_outside = x < bar.left || x >= bar.right || y >= bar.bottom;
+                assert!(!is_outside || new[..3] == old[..3], "nothing at {x}, {y}");
+            }
+            let light = |left: f32, right: f32| {
+                let row = |y: usize| &drawn[y * stride..][left as usize * 4..right as usize * 4];
+                let rows = (bar.top as usize + 8)..(bar.bottom as usize - 8);
+                let is_light = |p: &&[u8]| p[..3].iter().all(|c| *c > 200);
+                rows.flat_map(|y| row(y).chunks(4)).filter(is_light).count()
+            };
+            let Look::Bar(look) = look else {
+                assert!(!is_open);
+                continue;
+            };
+            assert!(is_open);
+            let button = look.button;
+            assert!(light(bar.left, button.left) > 50, "the name can be read");
+            assert!(light(button.left, button.right) > 50, "and the button");
+            assert_eq!(light(button.left - 7.0 * scale, button.left), 0);
+        }
+    }
 }
 
 #[test]
@@ -407,7 +484,7 @@ impl Watcher {
     fn start() -> Self {
         let (link, incoming) = channel();
         Self {
-            source: Source::start(link),
+            source: Source::start(link, || desktop().screens.first().copied()),
             incoming,
             assembler: Assembler::default(),
             delay: Duration::ZERO,
@@ -604,11 +681,19 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
             }
         }
     };
+    let at = |x, y| {
+        Some(Visitor {
+            at: (x, y),
+            is_pressing: false,
+        })
+    };
     let active = || unsafe { GetForegroundWindow() };
     let before = active();
 
     let (link, requests) = channel();
-    let viewer = Viewer::open(area, link, |e| panic!("{e}")).unwrap();
+    let (appeared, changes) = channel();
+    let changed = move || appeared.send(()).unwrap_or_default();
+    let viewer = Viewer::open(area, link, |e| panic!("{e}"), changed).unwrap();
     let wait = Duration::from_secs(3);
     assert_eq!(requests.recv_timeout(wait), Ok(Video::Prepare((640, 360))));
     assert_eq!(find(), Some(false), "ready, but not visible");
@@ -653,7 +738,7 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
     viewer.receive(Item::Pointer(red)).unwrap();
 
     for round in 0..3 {
-        viewer.follow(Some((740, 700)));
+        viewer.follow(at(740, 700), false);
         let Ok(Video::Play { room, visit }) = requests.recv_timeout(wait) else {
             panic!("it asks for the screen");
         };
@@ -683,7 +768,7 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
         assert!(near(pointer, [255, 0, 0]), "{pointer:?}");
 
         // The pointer moves without a new picture.
-        viewer.follow(Some((740 + 100, 700)));
+        viewer.follow(at(740 + 100, 700), false);
         std::thread::sleep(Duration::from_millis(100));
         assert!(near(pixel(375, 255), [255, 0, 0]), "it follows");
         assert!(
@@ -693,7 +778,7 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
         assert_eq!(active(), before, "the active window stays active");
 
         let start = Instant::now();
-        viewer.follow(None);
+        viewer.follow(None, false);
         while find() != Some(false) {
             assert!(start.elapsed() < wait, "the window disappears");
         }
@@ -702,7 +787,110 @@ fn a_viewer_shows_pictures_without_getting_in_the_way() {
         send(visit, false);
         assert_eq!(find(), Some(false), "a late picture does not bring it back");
         assert_eq!(active(), before);
+        assert!(!viewer.is_visible());
+        assert_eq!(changes.try_iter().count(), 2, "it appeared and disappeared");
     }
+
+    // It asks for the screen, and stops when it is let go of before anything has arrived.
+    viewer.follow(None, true);
+    let play = requests.recv_timeout(wait);
+    assert!(matches!(play, Ok(Video::Play { .. })));
+    viewer.follow(None, false);
+    assert_eq!(requests.recv_timeout(wait), Ok(Video::Pause));
+
+    // A pinned one does not need the pointer.
+    let pixel = |x, y| pixel(area.x + x, area.y + y);
+    let is_red = |[r, g, b]: [u8; 3]| r > 230 && g < 24 && b < 24;
+    let appears = |shown| {
+        let start = Instant::now();
+        while find() != Some(shown) {
+            assert!(start.elapsed() < wait * 2, "visible: {shown}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(changes.recv_timeout(wait).is_ok(), "it is told");
+        assert_eq!(viewer.is_visible(), shown);
+        start.elapsed()
+    };
+    viewer.follow(None, true);
+    let Ok(Video::Play { visit, .. }) = requests.recv_timeout(wait) else {
+        panic!("it asks for the screen");
+    };
+    for i in 0..8 {
+        send(visit, i == 0);
+    }
+    appears(true);
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!is_red(pixel(325, 255)), "the pointer is not there");
+    for _ in 0..3 {
+        viewer.follow(at(740, 700), true);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(is_red(pixel(325, 255)), "the pointer has arrived");
+        viewer.follow(None, true);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!is_red(pixel(325, 255)), "and left");
+        assert_eq!(find(), Some(true));
+    }
+    assert!(requests.try_recv().is_err(), "it just goes on");
+
+    // The menu shows up once with the pointer, and later when the pointer rests at the edge. The
+    // middle of its button is 118 pixels to the right of the middle.
+    let background = [pixel(320, 25), pixel(320, 1)];
+    let is_open = || pixel(320, 25) != background[0];
+    let has_tab = || !is_open() && pixel(320, 1) != background[1];
+    viewer.set_menu(Some("Laptop"));
+    viewer.follow(at(740, 700), true);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(is_open());
+    std::thread::sleep(Duration::from_millis(2700));
+    assert!(!is_open(), "it does not stay in the way");
+    assert!(has_tab(), "but it can be found");
+    let button = at(100 + 2 * (320 + 118), 200 + 2 * 20);
+    viewer.follow(button, true);
+    assert_eq!(viewer.press(), None, "there is nothing to click on yet");
+    viewer.follow(at(740, 201), true);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(is_open());
+    viewer.follow(button, true);
+    assert_eq!(viewer.press(), Some(Part::Pin));
+    viewer.follow(None, true);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!is_open() && !has_tab(), "there is only the screen");
+    assert_eq!(viewer.press(), None);
+    viewer.set_menu(None);
+
+    // Something else comes to the front, like the taskbar.
+    let other = White::show(area);
+    let boxed = |[r, g, b]: [u8; 3]| r < 60 && g < 100 && b > 160;
+    assert!(!boxed(pixel(175, 175)), "it is covered");
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(boxed(pixel(175, 175)), "it is in front again");
+    drop(other);
+
+    // A short interruption does not matter, but a long one does.
+    viewer.receive(Item::Interrupted).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(find(), Some(true));
+    send(visit, true);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(find(), Some(true));
+    viewer.receive(Item::Interrupted).unwrap();
+    println!("given up after {:.1?}", appears(false));
+    send(visit, true);
+    appears(true);
+
+    // If it is not allowed any more, it is gone at once, and asked for again later.
+    viewer.receive(Item::Refused).unwrap();
+    assert!(appears(false) < Duration::from_millis(500));
+    let again = requests.recv_timeout(Duration::from_secs(5));
+    let room = (640, 360);
+    assert_eq!(again, Ok(Video::Play { room, visit }));
+    send(visit, true);
+    appears(true);
+
+    viewer.follow(None, false);
+    appears(false);
+    assert_eq!(requests.recv_timeout(wait), Ok(Video::Pause));
+    assert_eq!(active(), before, "the active window stays active");
     drop(viewer);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(find(), None, "nothing is left");

@@ -75,6 +75,9 @@ pub struct Engine {
     /// This device's screen, by the video link that asked for it.
     shared_screens: Mutex<HashMap<u64, screen::Shared>>,
     monitors: Mutex<Vec<Monitor>>,
+    /// The monitors that other devices know about. Held while they are told, so that the latest
+    /// ones arrive last.
+    told_screens: Mutex<Desktop>,
     window: view::Window,
     /// Set to make `maintain` look for devices right away.
     look: (Mutex<bool>, Condvar),
@@ -135,6 +138,7 @@ impl Engine {
 
         let engine = Arc::new(Self {
             port: listener.local_addr()?.port(),
+            told_screens: Mutex::new(desktop.clone()),
             router: Mutex::new(Router::new(
                 identity.id,
                 desktop,
@@ -578,7 +582,11 @@ impl Engine {
             return Err(e);
         }
         log!("{id:?} connected");
-        outbox.push(Msg::Screens(platform::input::desktop()));
+        {
+            let _told = self.told_screens.lock().unwrap();
+            let desktop = self.router.lock().unwrap().desktop().clone();
+            outbox.push(Msg::Screens(desktop));
+        }
         outbox.push(Msg::Layout(self.config().layout.clone()));
 
         let (mut tx, mut rx) = (link.tx, link.rx);
@@ -760,6 +768,15 @@ impl Engine {
 
 impl platform::Handler for Arc<Engine> {
     fn input(&self, event: Event) -> Outcome {
+        if let Event::Button { button, down: true } = event
+            && self.press_menu(button)
+        {
+            self.stay_awake();
+            return Outcome {
+                swallow: true,
+                ..Default::default()
+            };
+        }
         let (outcome, arrived) = {
             let mut router = self.router.lock().unwrap();
             let before = router.focus();
@@ -782,7 +799,10 @@ impl platform::Handler for Arc<Engine> {
             // This may write a file, and the input thread must not wait for that.
             self.spawn("offer-screen", move |e| e.offer_screen(id));
         }
-        if outcome.pointer.is_some() {
+        if let Some(id) = outcome.pin {
+            self.spawn("pin-screen", move |e| e.toggle_pin(id));
+        }
+        if !matches!(outcome.pointer, None | Some(Pointer::KeepAt(..))) {
             self.refresh();
         }
         if outcome.lock_all {
@@ -813,8 +833,8 @@ impl platform::Handler for Arc<Engine> {
     fn screens_changed(&self) {
         let desktop = platform::input::desktop();
         if desktop.is_valid() {
-            self.router.lock().unwrap().set_desktop(desktop.clone());
-            self.broadcast(&Msg::Screens(desktop), None);
+            self.router.lock().unwrap().set_monitors(desktop);
+            self.announce_screens();
             self.update_monitors();
         }
     }

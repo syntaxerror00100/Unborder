@@ -30,7 +30,10 @@ use windows::{
     core::Interface,
 };
 
+/// If capturing does not work. It may be a while, for example if the device is locked, so the
+/// attempts get rarer.
 const RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(3);
 
 /// Exists as long as the other device may ask for the screen.
 pub struct Source {
@@ -72,7 +75,8 @@ enum Turn {
 }
 
 impl Source {
-    pub fn start(link: Sender<Video>) -> Self {
+    /// `main` tells which screen to capture.
+    pub fn start(link: Sender<Video>, main: impl Fn() -> Option<Screen> + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -81,7 +85,7 @@ impl Source {
         let copy = shared.clone();
         let spawned = thread::Builder::new()
             .name("screen-source".into())
-            .spawn(move || copy.run());
+            .spawn(move || copy.run(main));
         if let Err(e) = spawned {
             log!("starting a thread: {e}");
         }
@@ -97,6 +101,11 @@ impl Source {
                 state.prepare = true;
             }
             Video::Play { room, visit } => {
+                input::stay_awake();
+                let is_repeated = state.playing && (state.room, state.visit) == (*room, *visit);
+                if is_repeated {
+                    return;
+                }
                 state.room = *room;
                 state.playing = true;
                 state.visit = *visit;
@@ -127,11 +136,12 @@ impl Drop for Source {
 }
 
 impl Shared {
-    fn run(&self) {
+    fn run(&self, main: impl Fn() -> Option<Screen>) {
         input::raise_thread_priority();
         let mut studio = None::<Studio>;
         // What the other device was told last, if capturing does not work.
         let mut told = None::<Item>;
+        let mut retry = RETRY;
         while let Some(task) = self.next_task() {
             let mut work = || -> Result<()> {
                 studio = studio
@@ -140,7 +150,9 @@ impl Shared {
                 let studio = match &mut studio {
                     Some(studio) => studio,
                     // The old encoder is gone by now. Some graphics cards only allow a few.
-                    none => none.insert(Studio::new(task.room)?),
+                    none => {
+                        none.insert(Studio::new(task.room, main().context("no screen is on")?)?)
+                    }
                 };
                 if task.playing {
                     studio.play(self, task.visit, &mut told)
@@ -150,6 +162,11 @@ impl Shared {
             };
             let Err(error) = work() else { continue };
             studio = None;
+            retry = if told.is_none() {
+                RETRY // It has worked since the last time.
+            } else {
+                (retry * 2).min(MAX_RETRY)
+            };
             let item = if will_pass(&error) {
                 Item::Interrupted
             } else {
@@ -161,7 +178,9 @@ impl Shared {
                 told = Some(item);
             }
             let state = self.state.lock().unwrap();
-            let _ = self.changed.wait_timeout_while(state, RETRY, |s| !s.closed);
+            // Not if somebody has just come back, or something about the screens has changed.
+            let is_same = |s: &mut State| !(s.closed || s.outdated) && s.visit == task.visit;
+            let _ = self.changed.wait_timeout_while(state, retry, is_same);
         }
     }
 
@@ -246,10 +265,8 @@ struct Studio {
 }
 
 impl Studio {
-    fn new(room: Size) -> Result<Self> {
+    fn new(room: Size, screen: Screen) -> Result<Self> {
         let media = Media::start().context("the media features of Windows are not installed")?;
-        let desktop = input::desktop();
-        let screen = *desktop.screens.first().context("no screen is on")?;
         let gpu = Gpu::for_screen(&screen)?;
         let output = gpu.output.clone();
         let output = output.context("the screen is not connected to a graphics card")?;
