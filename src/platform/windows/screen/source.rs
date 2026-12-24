@@ -102,8 +102,7 @@ impl Source {
                 state.prepare = true;
             }
             Video::Play { room, visit } => {
-                power::stay_awake();
-                power::wake_screen();
+                power::show_to_other();
                 let is_repeated = state.playing && (state.room, state.visit) == (*room, *visit);
                 if is_repeated {
                     return;

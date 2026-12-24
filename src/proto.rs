@@ -201,8 +201,8 @@ pub enum Video {
     /// Send the screen from now on, starting with a complete picture. The number comes back with
     /// every picture. Those with an older one were on their way for too long to be shown.
     ///
-    /// Repeated with the same number now and then while the monitors of the other device are on, so
-    /// that the screen stays on, too, although nobody is using this device.
+    /// Repeated with the same number now and then while somebody may be looking at the monitors of
+    /// the other device, so that the screen stays on although nobody is using this one.
     Play {
         room: Size,
         visit: u64,

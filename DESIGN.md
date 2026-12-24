@@ -164,6 +164,11 @@ off after a few minutes. To prevent that, `Play` is repeated every 20 seconds as
 monitors of this device are on, and keeps the other screen on for a minute. If that is off already,
 it is turned on. When everybody leaves, both turn their screens off.
 
+A screen that stays on does not lock itself either, so this must come to an end. `Play` is not
+repeated while this device is locked. Nor is it if this device is only on because another one has
+asked for its screen, and nobody has touched it since. Otherwise two devices that show each other's
+screens would keep each other on forever.
+
 While the other device is locked, it cannot be captured. It keeps the encoder and only looks every
 few seconds whether it can again.
 

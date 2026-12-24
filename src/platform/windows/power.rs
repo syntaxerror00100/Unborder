@@ -19,12 +19,19 @@ use windows_sys::Win32::{
             ES_SYSTEM_REQUIRED, POWERBROADCAST_SETTING, PowerSettingRegisterNotification,
             SetThreadExecutionState,
         },
+        RemoteDesktop::{
+            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSFreeMemory, WTSINFOEXW,
+            WTSQuerySessionInformationW, WTSSessionInfoEx,
+        },
         SystemServices::GUID_CONSOLE_DISPLAY_STATE,
     },
     UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_POWERSETTINGCHANGE},
 };
 
 const STAY: Duration = Duration::from_secs(60);
+
+/// When another device has asked for this one's screen the last time.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Keeps the screen on and the computer awake for the next minute. Input that goes to, or comes
 /// from, another device does not do that reliably by itself.
@@ -63,10 +70,49 @@ pub fn stay_awake() {
     }
 }
 
-/// Turns the screen on if it is off. Staying awake is not enough for that, but input is.
-pub(super) fn wake_screen() {
+/// Somebody looks at this device's screen on another one, so it has to be on.
+pub(super) fn show_to_other() {
+    stay_awake();
     if !is_screen_on() {
-        input::nudge();
+        input::nudge(); // Staying awake does not turn it on, but input does.
+    }
+    *ASKED.lock().unwrap() = Some(Instant::now());
+}
+
+/// Whether somebody may be looking at the monitors of this device, so that the screens of others
+/// on them have to stay on. They turn off at some point if nobody is there.
+///
+/// Two devices can show each other's screens. If each stayed on because the other one is, they
+/// would never turn off and never lock. So it does not count if this one is on for another one.
+pub(super) fn is_watched() -> bool {
+    let asked = ASKED.lock().unwrap().map(|at| at.elapsed());
+    is_screen_on() && is_on_for_itself(asked, input::idle()) && is_unlocked()
+}
+
+/// Whether somebody has touched this device since another one has asked for its screen. Turning it
+/// on for that looks like input, too, so it takes a bit more.
+fn is_on_for_itself(asked: Option<Duration>, idle: Duration) -> bool {
+    asked.is_none_or(|asked| asked > idle + Duration::from_secs(1))
+}
+
+/// If the system does not tell, it may be locked.
+fn is_unlocked() -> bool {
+    let (mut info, mut size) = (null_mut(), 0);
+    let (session, what) = (WTS_CURRENT_SESSION, WTSSessionInfoEx);
+    unsafe {
+        if WTSQuerySessionInformationW(null_mut(), session, what, &mut info, &mut size) == 0 {
+            return false;
+        }
+        let is_complete = size as usize >= size_of::<WTSINFOEXW>();
+        let is_unlocked = is_complete && {
+            let info = info.cast::<WTSINFOEXW>().read_unaligned();
+            let state = info.Data.WTSInfoExLevel1;
+            info.Level == 1
+                && state.SessionState == WTSActive
+                && state.SessionFlags as u32 == WTS_SESSIONSTATE_UNLOCK
+        };
+        WTSFreeMemory(info.cast());
+        is_unlocked
     }
 }
 
@@ -103,6 +149,21 @@ pub(super) fn is_screen_on() -> bool {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
+
+    #[test]
+    fn devices_do_not_keep_each_other_on() {
+        let of = |asked: Option<u64>, idle| {
+            is_on_for_itself(asked.map(Duration::from_secs), Duration::from_secs(idle))
+        };
+        assert!(of(None, 3600), "somebody may be watching a film");
+        assert!(!of(Some(10), 3600), "only the other device is used");
+        assert!(!of(Some(10), 10), "this has only turned the screen on");
+        assert!(of(Some(10), 2), "somebody is here, too");
+        assert!(
+            of(Some(3600), 1800),
+            "and the other device is not used any more"
+        );
+    }
 
     #[test]
     fn the_system_knows_that_it_has_to_stay_awake() {

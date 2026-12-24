@@ -88,8 +88,9 @@ one at the edge that leads to the laptop. Your own windows on that monitor stay 
 laptop's screen until you unpin it. While the laptop is off, locked or out of reach, the monitor
 is yours as usual.
 
-As long as the monitors of your computer are on, the laptop's screen does not turn itself off. For
-that, install the same version of Unborder on the laptop, too.
+As long as the monitors of your computer are on, the laptop's screen does not turn itself off, and
+the laptop does not lock itself. That ends soon after you lock your computer. For this, install the
+same version of Unborder on the laptop, too.
 
 ## Limits
 

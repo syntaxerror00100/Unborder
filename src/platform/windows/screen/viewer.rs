@@ -428,7 +428,7 @@ impl Shared {
                 let since = asked_at.elapsed();
                 // To whoever sits here, the screen is one of this device's monitors. It should turn
                 // itself off when the others do, and not before.
-                let is_needed = since >= KEEP_AWAKE_EVERY && power::is_screen_on();
+                let is_needed = since >= KEEP_AWAKE_EVERY && power::is_watched();
                 if is_pinned && ((fresh && is_needed) || (refused && since >= ASK_EVERY)) {
                     asked_at = Instant::now();
                     self.send(Video::Play { room, visit: asked });
