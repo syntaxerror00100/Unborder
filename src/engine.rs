@@ -69,7 +69,8 @@ pub struct Engine {
     transfers: Mutex<Vec<transfers::Transfer>>,
     /// Clipboard contents we asked for, by transfer id.
     pulls: Mutex<HashMap<u64, transfers::Pull>>,
-    /// Token of the current clipboard offer, and the device it came from.
+    /// Token of the current clipboard offer, and the device it came from. That is this one if
+    /// something was copied here, so that nobody can offer the same to it again.
     clip_source: Mutex<Option<(u64, DeviceId)>>,
     /// The same for files being dragged here.
     drag_source: Mutex<Option<(u64, DeviceId)>>,
@@ -902,7 +903,7 @@ impl platform::Handler for Arc<Engine> {
 
     fn copied(&self, offer: ClipOffer) {
         if self.config().settings.share_clipboard {
-            *self.clip_source.lock().unwrap() = None;
+            *self.clip_source.lock().unwrap() = Some((offer.token, self.identity.id));
             self.broadcast(&Msg::Clipboard(offer.without_private()), None);
         }
     }

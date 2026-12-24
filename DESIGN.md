@@ -223,6 +223,25 @@ so copying a large file costs nothing until it is needed. Short text is sent rig
 Contents that a program marks as private, as password managers do, never leave the device.
 The others only learn that something was copied, and empty their clipboard.
 
+While a program waits for contents from another device, no other program can use the clipboard. So
+this ends after eight seconds without anything new, and after 30 in any case, which is about when
+the system gives up, too. What arrives later is refused. Nobody can have a device fetch something
+that they offer themselves, because then it would do that all the time.
+
+## Received files
+
+Files arrive in a folder of their own, and always with a message, even if only some of them do.
+Nothing in there is ever replaced. If a name is taken, the new file or folder gets a number. A name
+only counts as free once this transfer has taken it, because others can arrive at the same time. A
+file has a different name until it is complete.
+
+Names, sizes and dates come from another device. They cannot lead out of the folder, and neither a
+strange date nor a thousand folders inside each other do any harm.
+
+Programs, scripts, archives and other files that can do something when they are opened are marked
+like those from the internet, so that Windows asks first. Others are not, because Office does not
+let the user edit marked documents at first, and nearly all files come from the user's own devices.
+
 ## Dragging files
 
 When something is dragged past the edge, the drag goes on under the invisible window

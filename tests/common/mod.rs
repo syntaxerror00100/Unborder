@@ -6,7 +6,7 @@ use std::{
     fs,
     net::TcpStream,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -15,7 +15,7 @@ use unborder::{
     id::{DeviceId, encode_hex, random_u64},
     ipc::{Command, DeviceView, View},
     platform,
-    proto::{Hello, Purpose, Reply, VERSION},
+    proto::{Bulk, Hello, Msg, Purpose, Reply, VERSION},
     secure::{Identity, Link},
 };
 
@@ -146,4 +146,52 @@ pub fn introduce_on(stream: TcpStream, me: &Identity, purpose: Purpose) -> Resul
     link.tx.send(&hello)?;
     let reply = link.rx.recv::<Reply>()?;
     Ok((link, reply))
+}
+
+/// A paired device that is part of the test, so that it can send whatever it likes.
+pub struct Peer {
+    pub control: mpsc::Sender<Msg>,
+    pub heard: mpsc::Receiver<Msg>,
+    pub bulk: Link,
+}
+
+impl Peer {
+    pub fn connect(device: &Device, me: &Identity) -> Self {
+        let session = random_u64();
+        let introduce = |purpose| {
+            let mut link = introduce(device, me, purpose).0;
+            // Being introduced has a deadline.
+            link.rx.set_timeout(Some(Duration::from_secs(60))).unwrap();
+            link
+        };
+        let Link { mut tx, mut rx, .. } = introduce(Purpose::Control { session });
+        let (control, queue) = mpsc::channel();
+        thread::spawn(move || {
+            let mut result = Ok(());
+            while result.is_ok() {
+                // Whoever is silent counts as gone.
+                let next = queue.recv_timeout(Duration::from_millis(500));
+                result = tx.send(&next.unwrap_or(Msg::Ping { sent: 0 }));
+            }
+        });
+        let (hear, heard) = mpsc::channel();
+        thread::spawn(move || while rx.recv().is_ok_and(|message| hear.send(message).is_ok()) {});
+        let bulk = introduce(Purpose::Bulk { session });
+        Self {
+            control,
+            heard,
+            bulk,
+        }
+    }
+
+    pub fn send(&mut self, messages: impl IntoIterator<Item = Bulk>) {
+        for message in messages {
+            self.bulk.tx.send(&message).unwrap();
+        }
+    }
+
+    pub fn hear<T>(&self, what: impl Fn(Msg) -> Option<T>) -> T {
+        let next = || self.heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::iter::repeat_with(next).find_map(what).unwrap()
+    }
 }

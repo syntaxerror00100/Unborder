@@ -57,7 +57,8 @@ networks do not let computers find each other.
 | Send files | Drop them on the window, or click a computer and choose **Send files…** |
 | Remove a computer | Click it and choose **Remove** |
 
-Files you send arrive in `Downloads\Unborder`.
+Files you send arrive in `Downloads\Unborder`. Windows may ask before it opens a program or a script
+that came from another computer, as it does for downloads.
 
 The pointer does not switch while you move a window or select text, while a game holds on to it, or in the
 very corners of the screen, so it does not leave by accident.

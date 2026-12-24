@@ -239,7 +239,10 @@ impl IDataObject_Impl for Files_Impl {
     }
 
     fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {
-        let format = unsafe { &*format };
+        // Any program that something is dragged over can ask, with or without one.
+        let Some(format) = (unsafe { format.as_ref() }) else {
+            return DV_E_FORMATETC;
+        };
         if format.cfFormat == FORMAT.cfFormat && format.tymed & FORMAT.tymed != 0 {
             S_OK
         } else {
@@ -271,5 +274,43 @@ impl IDataObject_Impl for Files_Impl {
     }
     fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nobody;
+
+    impl Handler for Nobody {
+        fn input(&self, _: crate::router::Event) -> crate::router::Outcome {
+            Default::default()
+        }
+        fn paste(&self, _: u64, _: ClipKind) -> Option<Received> {
+            None
+        }
+        fn copied(&self, _: crate::proto::ClipOffer) {}
+        fn dragged_out(&self, _: Vec<PathBuf>) {}
+        fn screens_changed(&self) {}
+        fn locked(&self) {}
+        fn open_window(&self) {}
+        fn show_received(&self) {}
+    }
+
+    #[test]
+    fn programs_can_ask_for_nothing_in_particular() {
+        let files: IDataObject = Files {
+            handler: Arc::new(Nobody),
+            token: 1,
+            dropped: Arc::new(AtomicBool::new(true)),
+            fetched: OnceCell::new(),
+        }
+        .into();
+        unsafe {
+            assert_eq!(files.QueryGetData(&FORMAT), S_OK);
+            assert_eq!(files.QueryGetData(std::ptr::null()), DV_E_FORMATETC);
+            assert!(files.GetData(std::ptr::null()).is_err());
+        }
     }
 }

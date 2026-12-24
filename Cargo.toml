@@ -76,6 +76,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# For a clipboard that is not the one of the user.
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 

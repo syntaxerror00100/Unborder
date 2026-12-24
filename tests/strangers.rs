@@ -3,9 +3,10 @@
 
 mod common;
 
-use common::{Device, introduce, introduce_on, paired};
+use common::{Device, Peer, introduce, introduce_on, paired};
 use socket2::{Domain, Socket, Type};
 use std::{
+    fs,
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     thread,
     time::{Duration, Instant},
@@ -16,7 +17,8 @@ use unborder::{
     ipc::Command,
     layout::Layout,
     log::now_ms,
-    proto::{Hello, Msg, PairMsg, Purpose, Reply},
+    platform::Handler,
+    proto::{Bulk, ClipKind, ClipOffer, Hello, Msg, PairMsg, Purpose, Reply},
     secure::{Identity, Link, commitment, new_nonce},
 };
 
@@ -227,4 +229,137 @@ fn a_device_that_does_not_listen_is_cut_off() {
         assert!(since < Duration::from_secs(20), "still connected");
     }
     a.wait_online(false);
+}
+
+fn device_with_peer() -> (Device, Peer) {
+    let other = Identity::generate();
+    let device = Device::start_paired_with("alpha", other.id);
+    let peer = Peer::connect(&device, &other);
+    (device, peer)
+}
+
+fn received(device: &Device) -> Vec<String> {
+    let entries = fs::read_dir(device.dir.join("received")).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn start(id: u64, label: &str, total: u64) -> Bulk {
+    let label = label.into();
+    Bulk::Start { id, label, total }
+}
+
+fn file(id: u64, path: &str, size: u64, modified: u64) -> Bulk {
+    let path = path.into();
+    Bulk::File {
+        id,
+        path,
+        size,
+        modified,
+    }
+}
+
+fn data(id: u64, bytes: &[u8]) -> Bulk {
+    let bytes = bytes.into();
+    Bulk::Data { id, bytes }
+}
+
+#[test]
+fn files_cannot_arrive_unnoticed_or_with_a_date_that_does_harm() {
+    let (device, mut peer) = device_with_peer();
+    peer.send([
+        start(7, "", 1000),
+        file(7, "invoice.exe", 3, u64::MAX),
+        data(7, b"MZ!"),
+        file(7, "more.bin", 997, 0),
+    ]);
+    let shown = device.until("shown", |v| v.transfers.into_iter().next());
+    assert_eq!((shown.label.as_str(), shown.incoming), ("Files", true));
+    let name = "invoice.exe:Zone.Identifier";
+    device.until("the first one is there", |_| {
+        fs::read_to_string(device.dir.join("received").join(name)).ok()
+    });
+    peer.send([Bulk::Stop { id: 7 }]);
+    device.until("over", |v| v.transfers.is_empty().then_some(()));
+    assert_eq!(received(&device), ["invoice.exe"]);
+}
+
+fn offer(token: u64, kind: ClipKind) -> ClipOffer {
+    ClipOffer {
+        token,
+        kinds: vec![kind],
+        text: None,
+        sensitive: false,
+    }
+}
+
+fn next_pull(peer: &mut Peer) -> u64 {
+    loop {
+        if let Bulk::Pull { id, .. } = peer.bulk.rx.recv().unwrap() {
+            return id;
+        }
+    }
+}
+
+#[test]
+fn what_is_pasted_too_late_does_not_arrive_as_a_file() {
+    let (device, mut peer) = device_with_peer();
+    let offer = offer(5, ClipKind::Files);
+    peer.control.send(Msg::Clipboard(offer)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(device.engine.paste(5, ClipKind::Files), None);
+    let id = next_pull(&mut peer);
+    peer.send([
+        start(id, "x.txt", 1),
+        file(id, "x.txt", 1, 0),
+        data(id, b"x"),
+        Bulk::Done { id },
+    ]);
+    thread::sleep(Duration::from_millis(500));
+    assert!(received(&device).is_empty());
+    assert!(device.engine.view().transfers.is_empty());
+}
+
+#[test]
+#[ignore = "takes half a minute"]
+fn a_paste_cannot_be_drawn_out() {
+    let (device, mut peer) = device_with_peer();
+    let offer = offer(5, ClipKind::Html);
+    peer.control.send(Msg::Clipboard(offer)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let engine = device.engine.clone();
+    let paste = thread::spawn(move || engine.paste(5, ClipKind::Html));
+    let begun = Instant::now();
+    let id = next_pull(&mut peer);
+    peer.send([start(id, "", 200_000_000)]);
+    while !paste.is_finished() {
+        assert!(begun.elapsed() < Duration::from_secs(33), "still waiting");
+        peer.send([data(id, b"x")]);
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert_eq!(paste.join().unwrap(), None);
+}
+
+#[test]
+fn nobody_can_offer_what_was_copied_here() {
+    let (device, mut peer) = device_with_peer();
+    device.engine.copied(offer(42, ClipKind::Files));
+    let copied = peer.hear(|m| match m {
+        Msg::Clipboard(offer) => Some(offer),
+        _ => None,
+    });
+    // Another device in between can do that, too, if its connection is faster.
+    peer.control.send(Msg::Clipboard(copied)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(device.engine.paste(42, ClipKind::Files), None);
+    peer.send([Bulk::Pull {
+        id: 1,
+        token: 42,
+        kind: ClipKind::Files,
+    }]);
+    let answer: Bulk = peer.bulk.rx.recv().unwrap();
+    assert!(matches!(answer, Bulk::Stop { id: 1 }), "{answer:?}");
 }

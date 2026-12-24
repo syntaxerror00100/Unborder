@@ -14,10 +14,10 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::Ordering::Relaxed,
+        atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{self, RecvTimeoutError, SyncSender, sync_channel},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Pasted files are kept here until the next start, because the program they are pasted
@@ -38,6 +38,8 @@ pub struct Pull {
     limit: u64,
     done: mpsc::Sender<Option<Received>>,
     progress: Option<Arc<Progress>>,
+    /// Nobody waits for it any more.
+    is_late: bool,
 }
 
 /// Files on their way to another device with the pointer.
@@ -58,7 +60,19 @@ impl Dragged {
     }
 }
 
-type Active = HashMap<u64, Incoming>;
+/// Programs give up on their own when the other device takes much longer than this to answer.
+const PASTE_FOR: Duration = Duration::from_secs(30);
+/// The same if nothing arrives any more.
+const SILENCE: Duration = Duration::from_secs(8);
+/// How many requests of one device are answered at the same time.
+const MAX_ANSWERS: usize = 16;
+
+/// What goes on over one bulk link.
+#[derive(Default)]
+struct Active {
+    incoming: HashMap<u64, Incoming>,
+    answering: Arc<AtomicUsize>,
+}
 
 impl Engine {
     // -----------------------------------------------------------------------------------
@@ -73,7 +87,7 @@ impl Engine {
         {
             let mut source = self.clip_source.lock().unwrap();
             if source.is_some_and(|(token, _)| token == offer.token) {
-                return; // Already here by another route.
+                return; // Already here by another route, or it was copied here.
             }
             *source = Some((offer.token, from));
         }
@@ -96,6 +110,9 @@ impl Engine {
         };
         let bulk = self.bulk_of(from)?;
         let id = random_u64();
+        // While a program waits for this, no other one can use the clipboard. So the other device
+        // must not be able to draw it out.
+        let deadline = dragged.is_none().then(|| Instant::now() + PASTE_FOR);
         let (done, result) = mpsc::channel();
         self.pulls.lock().unwrap().insert(
             id,
@@ -104,6 +121,7 @@ impl Engine {
                 limit,
                 done,
                 progress: None,
+                is_late: false,
             },
         );
         bulk.send(Bulk::Pull { id, token, kind }).ok()?;
@@ -111,15 +129,24 @@ impl Engine {
         // Wait as long as data keeps coming.
         let mut seen = 0;
         loop {
-            match result.recv_timeout(Duration::from_secs(8)) {
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            match result.recv_timeout(left.map_or(SILENCE, |left| left.min(SILENCE))) {
                 Ok(received) => return received,
                 Err(RecvTimeoutError::Disconnected) => return None,
                 Err(RecvTimeoutError::Timeout) => {
                     let mut pulls = self.pulls.lock().unwrap();
-                    let progress = pulls.get(&id).and_then(|p| p.progress.as_ref());
+                    let pull = pulls.get_mut(&id)?;
+                    let progress = pull.progress.as_ref();
                     let done = progress.map_or(0, |p| p.done.load(Relaxed));
-                    if done == seen {
-                        pulls.remove(&id);
+                    let is_over = deadline.is_some_and(|at| at <= Instant::now());
+                    if done == seen || is_over {
+                        // Still known, so that what arrives later is not taken for files that
+                        // somebody sends.
+                        pull.is_late = true;
+                        if let Some(progress) = progress {
+                            progress.stopped.store(true, Relaxed);
+                        }
+                        let _ = bulk.try_send(Bulk::Stop { id });
                         return None;
                     }
                     seen = done;
@@ -129,10 +156,27 @@ impl Engine {
     }
 
     /// Answers another device's `fetch`.
-    fn serve_pull(self: &Arc<Self>, to: DeviceId, id: u64, token: u64, kind: ClipKind) {
+    fn serve_pull(
+        self: &Arc<Self>,
+        to: DeviceId,
+        id: u64,
+        token: u64,
+        kind: ClipKind,
+        answering: &Arc<AtomicUsize>,
+    ) {
         let Some(bulk) = self.bulk_of(to) else { return };
+        if answering.fetch_add(1, Relaxed) >= MAX_ANSWERS {
+            answering.fetch_sub(1, Relaxed);
+            let _ = bulk.try_send(Bulk::Stop { id });
+            return;
+        }
+        let answering = answering.clone();
         self.spawn("clipboard-send", move |e| {
             let send = || -> Result<()> {
+                // To answer, this device would have to ask that very one. It could keep the
+                // clipboard busy that way although nobody pastes anything.
+                let is_theirs = *e.clip_source.lock().unwrap() == Some((token, to));
+                ensure!(!is_theirs, "asked for its own contents");
                 platform::use_normal_rights()?;
                 if let Some(files) = e.dragged_files(to, token) {
                     return e.send_plan(to, id, Plan::new(&files?)?, &bulk);
@@ -150,6 +194,7 @@ impl Engine {
                 log!("sending clipboard contents: {error:#}");
                 let _ = bulk.send(Bulk::Stop { id });
             }
+            answering.fetch_sub(1, Relaxed);
         });
     }
 
@@ -270,14 +315,14 @@ impl Engine {
             tx.close();
         });
         self.spawn("bulk-receive", move |e| {
-            let mut active = Active::new();
+            let mut active = Active::default();
             while let Ok(message) = rx.recv::<Bulk>()
                 && !outbox.is_closed()
             {
                 e.received_bulk(id, message, &mut active);
             }
-            for unfinished in active.into_keys() {
-                e.finish_receiving(id, unfinished, None);
+            for (unfinished, incoming) in active.incoming {
+                e.give_up_receiving(id, unfinished, Some(incoming));
             }
         });
         Ok(())
@@ -290,14 +335,14 @@ impl Engine {
     fn received_bulk(self: &Arc<Self>, from: DeviceId, message: Bulk, active: &mut Active) {
         let (id, result) = match message {
             Bulk::Pull { id, token, kind } => {
-                self.serve_pull(from, id, token, kind);
+                self.serve_pull(from, id, token, kind, &active.answering);
                 return;
             }
             Bulk::Stop { id } => {
                 // Either side may stop a transfer, in either direction.
                 self.stop_transfer(id);
-                active.remove(&id);
-                self.finish_receiving(from, id, None);
+                let incoming = active.incoming.remove(&id);
+                self.give_up_receiving(from, id, incoming);
                 return;
             }
             Bulk::Start { id, label, total } => {
@@ -312,14 +357,15 @@ impl Engine {
             } => (id, with(active, id, |i| i.file(&path, size, modified))),
             Bulk::Data { id, bytes } => (id, with(active, id, |i| i.data(&bytes))),
             Bulk::Done { id } => {
-                let finished = active.remove(&id).map(Incoming::finish).transpose();
+                let finished = active.incoming.remove(&id).map(Incoming::finish);
+                let finished = finished.transpose();
                 (id, finished.map(|r| self.finish_receiving(from, id, r)))
             }
         };
         if let Err(error) = result {
             log!("receiving from {from:?}: {error:#}");
-            active.remove(&id);
-            self.finish_receiving(from, id, None);
+            let incoming = active.incoming.remove(&id);
+            self.give_up_receiving(from, id, incoming);
             // On another thread: if both ends waited here to send, neither would read.
             if let Some(bulk) = self.bulk_of(from) {
                 self.spawn("stop", move |_| drop(bulk.send(Bulk::Stop { id })));
@@ -337,10 +383,18 @@ impl Engine {
     ) -> Result<()> {
         platform::use_normal_rights()?;
         ensure!(
-            !active.contains_key(&id) && active.len() < 32,
+            !active.incoming.contains_key(&id) && active.incoming.len() < 32,
             "unexpected transfer"
         );
-        let progress = Progress::new(id, clean_name(&label), total);
+        let is_late = |pull: &Pull| pull.is_late;
+        ensure!(
+            !self.pulls.lock().unwrap().get(&id).is_some_and(is_late),
+            "too late"
+        );
+        // Only files have a label.
+        let has_label = !label.trim().is_empty();
+        let label = if has_label { &label } else { "Files" };
+        let progress = Progress::new(id, clean_name(label), total);
         let limit = {
             let mut pulls = self.pulls.lock().unwrap();
             let pull = pulls.get_mut(&id);
@@ -363,8 +417,9 @@ impl Engine {
             // Nobody asked for this, so it can only be files.
             (self.received_dir(), 0)
         };
-        // Only files have a label. Other clipboard contents are not worth showing.
-        if !label.is_empty() {
+        // Other clipboard contents are not worth showing. But whatever ends up in the user's folder
+        // is, with or without a label.
+        if has_label || limit.is_none() {
             let transfer = Transfer {
                 device: from,
                 incoming: true,
@@ -373,12 +428,37 @@ impl Engine {
             self.transfers.lock().unwrap().push(transfer);
             self.refresh();
         }
-        active.insert(id, Incoming::new(progress, root, memory_limit));
+        let incoming = Incoming::new(progress, root, memory_limit);
+        active.incoming.insert(id, incoming);
         Ok(())
     }
 
-    /// `received` is nothing if the transfer failed or was stopped.
+    /// `received` is nothing if this transfer was not known.
     fn finish_receiving(&self, from: DeviceId, id: u64, received: Option<Received>) {
+        let has_files = matches!(received, Some(Received::Files(_)));
+        if let Some(label) = self.end_receiving(id, has_files, received) {
+            let title = format!("Received from {}", self.name_of(from));
+            platform::notify(&title, &label, |h| h.show_received());
+        }
+    }
+
+    /// The transfer failed or was stopped. Files that were complete by then are still there, and
+    /// must not go unnoticed.
+    fn give_up_receiving(&self, from: DeviceId, id: u64, incoming: Option<Incoming>) {
+        let has_files = incoming.is_some_and(|incoming| incoming.has_files());
+        if let Some(label) = self.end_receiving(id, has_files, None) {
+            let title = format!("Not everything has arrived from {}", self.name_of(from));
+            platform::notify(&title, &label, |h| h.show_received());
+        }
+    }
+
+    /// Returns what the transfer is called if `has_files`, and those are in the user's folder.
+    fn end_receiving(
+        &self,
+        id: u64,
+        has_files: bool,
+        received: Option<Received>,
+    ) -> Option<String> {
         let transfer = {
             let mut transfers = self.transfers.lock().unwrap();
             let at = transfers
@@ -386,19 +466,18 @@ impl Engine {
                 .position(|t| t.incoming && t.progress.id == id);
             at.map(|at| transfers.remove(at))
         };
+        self.refresh();
         let pull = self.pulls.lock().unwrap().remove(&id);
         if let Some(pull) = pull {
             let _ = pull.done.send(received);
-        } else if let (Some(transfer), Some(_)) = (transfer, received) {
-            let title = format!("Received from {}", self.name_of(from));
-            let label = &transfer.progress.label;
-            platform::notify(&title, label, |h| h.show_received());
+            return None;
         }
-        self.refresh();
+        let transfer = transfer.filter(|_| has_files)?;
+        Some(transfer.progress.label.clone())
     }
 }
 
 fn with(active: &mut Active, id: u64, act: impl FnOnce(&mut Incoming) -> Result<()>) -> Result<()> {
     // Data for a transfer that was just stopped may still be on its way; ignore it.
-    active.get_mut(&id).map_or(Ok(()), act)
+    active.incoming.get_mut(&id).map_or(Ok(()), act)
 }
