@@ -909,7 +909,13 @@ impl platform::Handler for Arc<Engine> {
     }
 
     fn paste(&self, token: u64, kind: ClipKind) -> Option<Received> {
-        self.fetch(token, kind)
+        let source = *self.clip_source.lock().unwrap();
+        self.fetch(source, token, kind, Some(transfers::PASTE_FOR))
+    }
+
+    fn drop_here(&self, token: u64) -> Option<Received> {
+        let source = *self.drag_source.lock().unwrap();
+        self.fetch(source, token, ClipKind::Files, None)
     }
 
     fn dragged_out(&self, files: Vec<PathBuf>) {

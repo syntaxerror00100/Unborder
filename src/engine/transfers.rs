@@ -15,8 +15,9 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
-        mpsc::{self, RecvTimeoutError, SyncSender, sync_channel},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -61,7 +62,7 @@ impl Dragged {
 }
 
 /// Programs give up on their own when the other device takes much longer than this to answer.
-const PASTE_FOR: Duration = Duration::from_secs(30);
+pub const PASTE_FOR: Duration = Duration::from_secs(30);
 /// The same if nothing arrives any more.
 const SILENCE: Duration = Duration::from_secs(8);
 /// How many requests of one device are answered at the same time.
@@ -95,24 +96,25 @@ impl Engine {
         platform::clipboard::set_offer(offer);
     }
 
-    /// Fetches what another device offered, or what was dragged here from it. Blocks the
-    /// program that is asking.
-    pub(super) fn fetch(&self, token: u64, kind: ClipKind) -> Option<Received> {
-        let is_it = |source: &(u64, DeviceId)| source.0 == token;
-        let dragged = self.drag_source.lock().unwrap().filter(is_it);
-        let copied = self.clip_source.lock().unwrap().filter(is_it);
-        let (_, from) = dragged.or(copied)?;
+    /// Fetches `token`, which is what `source` has offered or what was dragged here from it.
+    /// Blocks the program that is asking.
+    ///
+    /// While a program waits to paste something, no other one can use the clipboard. So there is a
+    /// `patience`, and the other device must not be able to draw it out. It does not decide whether
+    /// this is about the clipboard either, because both kinds of tokens come from there.
+    pub(super) fn fetch(
+        &self,
+        source: Option<(u64, DeviceId)>,
+        token: u64,
+        kind: ClipKind,
+        patience: Option<Duration>,
+    ) -> Option<Received> {
+        let (_, from) = source.filter(|source| source.0 == token)?;
+        let deadline = patience.map(|patience| Instant::now() + patience);
         // The system gives up on programs that take too long to paste.
-        let limit = if dragged.is_some() {
-            u64::MAX
-        } else {
-            MAX_IN_MEMORY
-        };
+        let limit = patience.map_or(u64::MAX, |_| MAX_IN_MEMORY);
         let bulk = self.bulk_of(from)?;
         let id = random_u64();
-        // While a program waits for this, no other one can use the clipboard. So the other device
-        // must not be able to draw it out.
-        let deadline = dragged.is_none().then(|| Instant::now() + PASTE_FOR);
         let (done, result) = mpsc::channel();
         self.pulls.lock().unwrap().insert(
             id,
@@ -124,7 +126,15 @@ impl Engine {
                 is_late: false,
             },
         );
-        bulk.send(Bulk::Pull { id, token, kind }).ok()?;
+        // If other transfers are on their way, there may be no room for this for a while.
+        while let Err(error) = bulk.try_send(Bulk::Pull { id, token, kind }) {
+            let is_over = deadline.is_some_and(|at| at <= Instant::now());
+            if is_over || matches!(error, TrySendError::Disconnected(_)) {
+                self.pulls.lock().unwrap().remove(&id);
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
 
         // Wait as long as data keeps coming.
         let mut seen = 0;

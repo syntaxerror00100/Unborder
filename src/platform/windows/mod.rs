@@ -103,29 +103,25 @@ fn known_folder(id: &GUID) -> PathBuf {
     }
 }
 
-/// Files that can do something when they are opened, or that such files can be in. Others are left
-/// alone: Office does not let the user edit marked documents at first, and most files come from
-/// the user's own computers.
+/// Files that only show something when they are opened. Everything else is marked, because nobody
+/// knows all kinds of files that can do more than that.
 ///
-/// These are programs and installers, scripts, links and settings, documents with macros, and
-/// archives and disk images.
-const RISKY: &str = "
-    exe com scr pif cpl dll ocx sys drv gadget
-    msi msp mst msix msixbundle appx appxbundle appinstaller application appref-ms
-    bat cmd ps1 psm1 psd1 ps1xml vb vbs vbe js jse ws wsf wsh wsc sct hta jar py pyw reg inf
-    lnk url website scf msc chm hlp library-ms search-ms searchconnector-ms settingcontent-ms
-    theme themepack deskthemepack rdp diagcab
-    doc dot docm dotm xls xlt xla xlsm xltm xlam xlsb xll ppt pot pptm potm ppam ppsm sldm
-    accdb accde mdb mde iqy slk one
-    zip 7z rar cab tar gz tgz bz2 xz zst iso img vhd vhdx
+/// These are left alone because Office and others do not let the user edit marked documents at
+/// first, and most files come from the user's own computers.
+const HARMLESS: &str = "
+    txt md log csv tsv json yaml yml toml
+    png jpg jpeg jfif gif bmp webp avif heic heif tif tiff ico psd
+    mp3 m4a aac wav flac ogg opus wma mp4 m4v mov mkv avi webm wmv srt vtt
+    pdf docx xlsx pptx odt ods odp rtf epub
+    ttf otf woff woff2
 ";
 
-/// Has the system ask before it runs this file, as for one from the internet. `name` is what it
-/// will be called. Not every drive can remember that.
+/// Has the system ask before it opens this file, as for one from the internet, unless it is
+/// harmless. `name` is what it will be called. Not every drive can remember that.
 pub fn mark_as_received(file: &Path, name: &Path) {
     let extension = name.extension().unwrap_or_default().to_string_lossy();
     let extension = extension.to_lowercase();
-    if RISKY.split_whitespace().any(|risky| risky == extension) {
+    if !HARMLESS.split_whitespace().any(|known| known == extension) {
         let mut mark = file.to_owned().into_os_string();
         mark.push(":Zone.Identifier");
         let _ = fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
@@ -244,16 +240,23 @@ mod tests {
     }
 
     #[test]
-    fn programs_are_marked_and_documents_are_not() {
+    fn files_are_marked_unless_they_are_harmless() {
         let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", crate::id::random_u64()));
         fs::create_dir_all(&dir).unwrap();
-        for (name, is_risky) in [("Setup.EXE", true), ("letter.docx", false), ("x", false)] {
+        for (name, is_marked) in [
+            ("Setup.EXE", true),
+            ("macros.docm", true),
+            ("unknown.kind", true),
+            ("program", true),
+            ("letter.DOCX", false),
+            ("photo.jpg", false),
+        ] {
             let (part, path) = (dir.join("part"), dir.join(name));
             fs::write(&part, "content").unwrap();
             mark_as_received(&part, &path);
             fs::rename(&part, &path).unwrap();
             let mark = fs::read_to_string(dir.join(format!("{name}:Zone.Identifier")));
-            assert_eq!(mark.is_ok_and(|m| m.contains("ZoneId=3")), is_risky);
+            assert_eq!(mark.is_ok_and(|m| m.contains("ZoneId=3")), is_marked);
             assert_eq!(fs::read_to_string(path).unwrap(), "content");
         }
         fs::remove_dir_all(dir).unwrap();

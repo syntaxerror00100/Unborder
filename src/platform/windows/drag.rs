@@ -6,7 +6,7 @@
 //! dropped on anything there. They are fetched once that happens.
 
 use super::{clipboard::file_list, input::HANDLER, wide};
-use crate::{platform::Handler, proto::ClipKind, transfer::Received};
+use crate::{platform::Handler, transfer::Received};
 use std::{
     cell::OnceCell,
     path::PathBuf,
@@ -221,7 +221,7 @@ impl IDataObject_Impl for Files_Impl {
         if !self.dropped.load(Relaxed) {
             return Err(NOT_READY.into());
         }
-        let fetch = || match self.handler.paste(self.token, ClipKind::Files) {
+        let fetch = || match self.handler.drop_here(self.token) {
             Some(Received::Files(files)) => Some(files),
             _ => None,
         };
@@ -287,7 +287,10 @@ mod tests {
         fn input(&self, _: crate::router::Event) -> crate::router::Outcome {
             Default::default()
         }
-        fn paste(&self, _: u64, _: ClipKind) -> Option<Received> {
+        fn paste(&self, _: u64, _: crate::proto::ClipKind) -> Option<Received> {
+            None
+        }
+        fn drop_here(&self, _: u64) -> Option<Received> {
             None
         }
         fn copied(&self, _: crate::proto::ClipOffer) {}

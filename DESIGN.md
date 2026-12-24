@@ -238,9 +238,10 @@ file has a different name until it is complete.
 Names, sizes and dates come from another device. They cannot lead out of the folder, and neither a
 strange date nor a thousand folders inside each other do any harm.
 
-Programs, scripts, archives and other files that can do something when they are opened are marked
-like those from the internet, so that Windows asks first. Others are not, because Office does not
-let the user edit marked documents at first, and nearly all files come from the user's own devices.
+Files are marked like those from the internet, so that Windows asks before it runs a program or a
+script. Pictures, films, plain text and documents without macros are not. They only show something,
+Office does not let the user edit marked documents at first, and nearly all files come from the
+user's own devices.
 
 ## Dragging files
 

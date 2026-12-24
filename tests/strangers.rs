@@ -323,6 +323,24 @@ fn what_is_pasted_too_late_does_not_arrive_as_a_file() {
     assert!(device.engine.view().transfers.is_empty());
 }
 
+/// A device that has said that something is dragged cannot have it treated as something copied, or
+/// the other way round: there is no time limit for one of them.
+#[test]
+fn what_is_dragged_is_not_what_is_copied() {
+    let (device, mut peer) = device_with_peer();
+    let offer = offer(5, ClipKind::Files);
+    peer.control.send(Msg::Clipboard(offer)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(device.engine.drop_here(5), None);
+    peer.send([Bulk::Pull {
+        id: 1,
+        token: 9,
+        kind: ClipKind::Files,
+    }]);
+    let first: Bulk = peer.bulk.rx.recv().unwrap();
+    assert!(matches!(first, Bulk::Stop { id: 1 }), "{first:?}");
+}
+
 #[test]
 #[ignore = "takes half a minute"]
 fn a_paste_cannot_be_drawn_out() {
