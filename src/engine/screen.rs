@@ -7,10 +7,9 @@
 
 use super::{Engine, VideoLink};
 use crate::{
-    config::{Config, Show},
+    config::Show,
     geometry::Screen,
     id::{DeviceId, random_u64},
-    layout::Layout,
     log,
     menu::{Part, Visitor},
     pins,
@@ -255,7 +254,8 @@ impl Engine {
                 if !was_pinned {
                     pins::use_connected(&mut config, me, &monitors, id);
                 }
-                pins::settle(&mut config, me, &monitors, |other| *other != id, 1);
+                pins::fix_places(&mut config, me, &monitors);
+                pins::settle(&mut config, me, &monitors, |other| *other != id);
             }
             config.save();
         }
@@ -263,22 +263,18 @@ impl Engine {
         self.refresh();
     }
 
-    /// Screens without a certain monitor go along when the arrangement changes. If there is one
-    /// already where they get to, that one stays.
-    pub(super) fn settle_pins(&self, config: &mut Config, old: &Layout) {
-        let (me, new) = (self.identity.id, config.layout.clone());
-        let has_moved = |id: &DeviceId| old.side_of(me, *id) != new.side_of(me, *id);
-        pins::settle(config, me, &self.monitors.lock().unwrap(), has_moved, 0);
-    }
-
-    /// The screen of this device that others can see. It is the main one, unless that shows the
-    /// screen of another device all the time.
-    fn main_screen(&self) -> Option<Screen> {
+    /// The screen of this device that others can see. It is always the main one, because the user
+    /// does not expect them to see any other. So there is none if that one shows the screen of
+    /// another device all the time.
+    fn main_screen(&self) -> Result<Screen> {
         // The router hears about changes a moment later.
-        let screens = input::desktop().screens;
-        let router = self.router.lock().unwrap();
-        let free = screens.iter().find(|screen| !router.is_taken(screen));
-        free.or(screens.first()).copied()
+        let main = input::desktop().screens.into_iter().next();
+        let main = main.context("no screen is on")?;
+        ensure!(
+            !self.router.lock().unwrap().is_taken(&main),
+            "its main monitor shows the screen of another computer"
+        );
+        Ok(main)
     }
 
     /// Makes the screen of a device stay here when the pointer leaves, or no longer.
@@ -419,7 +415,14 @@ impl Engine {
     }
 
     pub(super) fn update_monitors(self: &Arc<Self>) {
-        *self.monitors.lock().unwrap() = monitors();
+        let monitors = monitors();
+        {
+            let mut config = self.config();
+            if pins::fix_places(&mut config, self.identity.id, &monitors) {
+                config.save();
+            }
+            *self.monitors.lock().unwrap() = monitors;
+        }
         for shared in self.shared_screens.lock().unwrap().values() {
             shared.source.screens_changed();
         }
@@ -435,7 +438,9 @@ impl Engine {
             let config = self.config();
             let peers = self.peers.lock().unwrap();
             let (me, monitors) = (self.identity.id, self.monitors.lock().unwrap());
-            let wanted = config.paired.keys().filter_map(|id| {
+            let hopeless = self.hopeless_screens.lock().unwrap();
+            let possible = config.paired.keys().filter(|id| !hopeless.contains(id));
+            let wanted = possible.filter_map(|id| {
                 let monitor = pins::monitor_for(&config, me, &monitors, *id)?;
                 let video = peers.get(id)?.video.as_ref()?;
                 Some((*id, (video.id, monitor.area, video.queue.clone())))
@@ -465,9 +470,15 @@ impl Engine {
                 continue;
             }
             let engine = self.clone();
-            let report = move |error: String| {
+            let report = move |error: String, is_final: bool| {
                 let name = engine.name_of(id);
-                engine.notice(format!("The screen of {name} cannot be shown: {error}."));
+                let mut text = format!("The screen of {name} cannot be shown: {error}.");
+                if is_final {
+                    text += " It is not tried again until Unborder is restarted.";
+                    engine.hopeless_screens.lock().unwrap().insert(id);
+                    engine.update_viewers();
+                }
+                engine.notice(text);
             };
             let engine = self.clone();
             let appeared = move || engine.update_pins();

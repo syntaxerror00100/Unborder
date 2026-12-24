@@ -29,6 +29,9 @@ use windows_sys::Win32::{
 };
 
 const STAY: Duration = Duration::from_secs(60);
+/// Somebody who has not touched this device for so long may have left without locking it, even if
+/// its screen is still on. Some never turn off.
+const PRESENT: Duration = Duration::from_secs(60 * 60);
 
 /// When another device has asked for this one's screen the last time.
 static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -72,11 +75,15 @@ pub fn stay_awake() {
 
 /// Somebody looks at this device's screen on another one, so it has to be on.
 pub(super) fn show_to_other() {
+    let mut asked = ASKED.lock().unwrap();
+    if asked.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+        return; // Others can ask as often as they like, but that changes nothing.
+    }
     stay_awake();
     if !is_screen_on() {
         input::nudge(); // Staying awake does not turn it on, but input does.
     }
-    *ASKED.lock().unwrap() = Some(Instant::now());
+    *asked = Some(Instant::now());
 }
 
 /// Whether somebody may be looking at the monitors of this device, so that the screens of others
@@ -92,11 +99,11 @@ pub(super) fn is_watched() -> bool {
 /// Whether somebody has touched this device since another one has asked for its screen. Turning it
 /// on for that looks like input, too, so it takes a bit more.
 fn is_on_for_itself(asked: Option<Duration>, idle: Duration) -> bool {
-    asked.is_none_or(|asked| asked > idle + Duration::from_secs(1))
+    idle < PRESENT && asked.is_none_or(|asked| asked > idle + Duration::from_secs(1))
 }
 
 /// If the system does not tell, it may be locked.
-fn is_unlocked() -> bool {
+pub(super) fn is_unlocked() -> bool {
     let (mut info, mut size) = (null_mut(), 0);
     let (session, what) = (WTS_CURRENT_SESSION, WTSSessionInfoEx);
     unsafe {
@@ -155,7 +162,8 @@ mod tests {
         let of = |asked: Option<u64>, idle| {
             is_on_for_itself(asked.map(Duration::from_secs), Duration::from_secs(idle))
         };
-        assert!(of(None, 3600), "somebody may be watching a film");
+        assert!(of(None, 3000), "somebody may be watching a film");
+        assert!(!of(None, 3600), "nobody is there any more");
         assert!(!of(Some(10), 3600), "only the other device is used");
         assert!(!of(Some(10), 10), "this has only turned the screen on");
         assert!(of(Some(10), 2), "somebody is here, too");

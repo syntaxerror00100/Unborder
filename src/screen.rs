@@ -28,7 +28,7 @@ const MAX_BYTES: usize = 16 << 20;
 const MAX_POINTER: u32 = 512;
 /// The most that H.264 encoders and decoders support everywhere. The decoder of Windows refuses
 /// to start with more.
-const MAX_ENCODED: Size = (4096, 2304);
+pub const MAX_ENCODED: Size = (4096, 2304);
 
 /// Width and height.
 pub type Size = (u32, u32);

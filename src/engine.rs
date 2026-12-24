@@ -15,7 +15,7 @@ use crate::{
     log,
     log::now_ms,
     outbox::{Next, Outbox},
-    platform,
+    pins, platform,
     proto::{
         Bulk, Button, ClipKind, ClipOffer, Hello, Input, Key, Msg, Purpose, Reply, VERSION, Video,
     },
@@ -77,7 +77,9 @@ pub struct Engine {
     dragged: (Mutex<Option<transfers::Dragged>>, Condvar),
     /// Screens of other devices that are ready to be shown here.
     shown_screens: Mutex<HashMap<DeviceId, screen::Shown>>,
-    /// Held while those are changed to match the settings.
+    /// Devices whose video this one cannot cope with.
+    hopeless_screens: Mutex<HashSet<DeviceId>>,
+    /// Held while those that are shown are changed to match the settings.
     viewer_update: Mutex<()>,
     /// This device's screen, by the video link that asked for it.
     shared_screens: Mutex<HashMap<u64, screen::Shared>>,
@@ -152,7 +154,11 @@ struct Nearby {
 
 impl Engine {
     pub fn start(dir: &Path, desktop: Desktop) -> Result<Arc<Self>> {
-        let (config, identity) = Config::load(dir)?;
+        let (mut config, identity) = Config::load(dir)?;
+        let monitors = platform::screen::monitors();
+        if pins::fix_places(&mut config, identity.id, &monitors) {
+            config.save();
+        }
         log!(
             "starting {} as {:?}",
             env!("CARGO_PKG_VERSION"),
@@ -188,9 +194,10 @@ impl Engine {
             drag_source: Default::default(),
             dragged: Default::default(),
             shown_screens: Default::default(),
+            hopeless_screens: Default::default(),
             viewer_update: Default::default(),
             shared_screens: Default::default(),
-            monitors: Mutex::new(platform::screen::monitors()),
+            monitors: Mutex::new(monitors),
             window: Default::default(),
             look: Default::default(),
             greeting: Default::default(),
@@ -785,10 +792,8 @@ impl Engine {
                     if !config.layout.is_replaced_by(&layout) {
                         return Ok(());
                     }
-                    let old = config.layout.clone();
                     config.layout.adopt(self.identity.id, layout);
                     config.tidy_layout(self.identity.id);
-                    self.settle_pins(&mut config, &old);
                     config.save();
                     config.layout.clone()
                 };
@@ -937,8 +942,9 @@ impl platform::Handler for Arc<Engine> {
     fn locked(&self) {
         let pointer = {
             let mut router = self.router.lock().unwrap();
+            let pointer = router.release();
             router.forget_held();
-            router.release()
+            pointer
         };
         self.set_pointer(pointer);
     }

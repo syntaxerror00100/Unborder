@@ -15,6 +15,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// A physical input event on this device.
@@ -93,6 +94,10 @@ enum Held {
     Key(u16, bool),
 }
 
+/// Somebody who types does not pause for longer than this without looking.
+const PAUSE: Duration = Duration::from_secs(2);
+/// Typing can shake the mouse a little.
+const SHAKE: f64 = 10.0;
 const LEFT: Held = Held::Button(Button::Left);
 /// The P key.
 const PIN: u16 = 0x50;
@@ -122,6 +127,11 @@ pub struct Router {
     dragging: Option<u64>,
     /// The shortcut for that is being held down. It must not go back and forth meanwhile.
     pinning: bool,
+    /// When a key was pressed for another device the last time.
+    typed: Option<Instant>,
+    /// The pointer has come back to this position without the user doing anything. They may still
+    /// be typing something that is not meant for this device, and not know yet.
+    surprised: Option<Point>,
     /// The screen of the device that the pointer is on is pinned, or was when it got there.
     on_pinned: bool,
     pub switch_at_edges: bool,
@@ -143,6 +153,8 @@ impl Router {
             held_between: HashSet::new(),
             dragging: None,
             pinning: false,
+            typed: None,
+            surprised: None,
             on_pinned: false,
             switch_at_edges,
         }
@@ -234,20 +246,26 @@ impl Router {
         self.pins.remove(&id);
         self.share_monitors();
         if self.focus() == Some(id) {
-            self.come_home(self.left_at)
+            self.release()
         } else {
             None
         }
     }
 
-    /// Brings the pointer back to this device, if it is elsewhere.
+    /// Brings the pointer back to this device, if it is elsewhere, although the user has not asked
+    /// for that.
     #[must_use]
     pub fn release(&mut self) -> Option<Pointer> {
-        self.come_home(self.left_at)
+        let pointer = self.come_home(self.left_at);
+        if pointer.is_some() {
+            self.surprised = Some(self.desktop.clamp(self.left_at));
+        }
+        pointer
     }
 
     /// Key releases are not seen while the screen is locked, so start over.
     pub fn forget_held(&mut self) {
+        self.surprised = None;
         self.held_here.clear();
         self.held_there.clear();
         self.held_between.clear();
@@ -269,6 +287,16 @@ impl Router {
         confined: impl Fn() -> bool,
         dragging: impl Fn() -> bool,
     ) -> Outcome {
+        let is_noticed = match event {
+            Event::Move { to, .. } => self.surprised.is_some_and(|(x, y)| {
+                (to.0 as f64 - x).abs() > SHAKE || (to.1 as f64 - y).abs() > SHAKE
+            }),
+            Event::Button { .. } | Event::Wheel { .. } => true,
+            Event::Key { .. } => self.typed.is_none_or(|at| at.elapsed() > PAUSE),
+        };
+        if is_noticed {
+            self.surprised = None;
+        }
         match event {
             Event::Move { from, to } => self.on_move(from, to, confined, dragging),
             Event::Button { button, down } => {
@@ -290,11 +318,16 @@ impl Router {
                     return outcome;
                 }
                 self.pinning &= down || key.vk != PIN;
-                self.on_press(
-                    Held::Key(key.vk, key.extended),
-                    down,
-                    Input::Key { key, down },
-                )
+                let held = Held::Key(key.vk, key.extended);
+                if self.focus != Focus::Here || self.surprised.is_some() {
+                    self.typed = Some(Instant::now());
+                }
+                if down && self.surprised.is_some() {
+                    // It was meant for the other device, and could be part of a password.
+                    self.held_there.insert(held);
+                    return SWALLOW;
+                }
+                self.on_press(held, down, Input::Key { key, down })
             }
         }
     }
@@ -410,6 +443,9 @@ impl Router {
             };
         }
         if self.focus == Focus::Here {
+            if down && self.held_there.contains(&held) {
+                return SWALLOW; // It has been held down since the pointer was there.
+            }
             if down {
                 self.held_here.insert(held);
                 return PASS;
@@ -459,13 +495,14 @@ impl Router {
         if key.vk == LOCK {
             return Some(Outcome {
                 lock_all: true,
-                pointer: self.release(),
+                pointer: self.come_home(self.left_at),
                 ..SWALLOW
             });
         }
         if key.vk == HOME {
+            self.surprised = None;
             return Some(Outcome {
-                pointer: self.release(),
+                pointer: self.come_home(self.left_at),
                 ..SWALLOW
             });
         }
@@ -480,7 +517,7 @@ impl Router {
         let (_, side) = ARROWS.iter().find(|(vk, _)| *vk == key.vk)?;
         let from = self.focus().unwrap_or(self.me);
         let pointer = match self.neighbor(from, *side) {
-            Some(next) if next == self.me => self.release(),
+            Some(next) if next == self.me => self.come_home(self.left_at),
             Some(next) => self.go_to(next, Desktop::center),
             None => None,
         };
@@ -558,6 +595,7 @@ impl Router {
         let was_here = self.focus == Focus::Here;
         self.send(Msg::Leave);
         self.held_there.clear();
+        self.surprised = None;
         self.on_pinned = self.pins.contains_key(&id);
         self.focus = Focus::On { id, at };
         self.send(Msg::Enter {
@@ -1148,6 +1186,72 @@ mod tests {
         assert!(r.router.release().is_some());
         assert_eq!(r.button(false), SWALLOW, "also if the pointer is back");
         assert_eq!(r.button(true), PASS);
+    }
+
+    #[test]
+    fn what_is_typed_when_a_screen_disappears_does_not_go_elsewhere() {
+        const KEYS: [u16; 3] = [0x41, 0x42, 0x43];
+        let typing = |pinned: bool| {
+            let mut r = rig();
+            if pinned {
+                let (left, right) = (desktop(1920, 1080, 1.0), desktop(1920, 1080, 1.0));
+                let right = Screen {
+                    x: 1920,
+                    ..right.screens[0]
+                };
+                r.router.set_monitors(Desktop {
+                    screens: vec![left.screens[0], right],
+                });
+                r.pin([(B, right)].into());
+            }
+            r.go((1919, 540), (1930, 540));
+            assert_eq!(r.router.focus(), Some(B));
+            assert_eq!(r.key(KEYS[0], true), SWALLOW);
+            // The connection is lost, or there is nothing to see any more.
+            let pointer = if pinned {
+                r.router.set_pins(Pins::new(), |_| false)
+            } else {
+                r.router.remove_peer(B)
+            };
+            assert!(matches!(pointer, Some(Pointer::ShowAt(..))));
+            r
+        };
+        for pinned in [false, true] {
+            let mut r = typing(pinned);
+            assert_eq!(r.key(KEYS[0], true), SWALLOW, "it repeats");
+            assert_eq!(r.key(KEYS[1], true), SWALLOW);
+            assert_eq!(r.go((1919, 540), (1917, 541)), PASS, "the table shakes");
+            assert_eq!(r.key(KEYS[1], false), SWALLOW);
+            assert_eq!(r.key(KEYS[1], true), SWALLOW);
+            assert_eq!(r.key(KEYS[1], false), SWALLOW);
+            // The user moves the mouse, so they know where they are.
+            assert_eq!(r.go((1917, 541), (1890, 541)), PASS);
+            assert_eq!(r.key(KEYS[1], true), PASS);
+            assert_eq!(r.key(KEYS[1], false), PASS);
+            assert_eq!(r.key(KEYS[0], true), SWALLOW, "still the same press");
+            assert_eq!(r.key(KEYS[0], false), SWALLOW);
+            assert_eq!(r.key(KEYS[0], true), PASS);
+
+            let mut r = typing(pinned);
+            assert_eq!(r.button(true), PASS);
+            assert_eq!(r.key(KEYS[1], true), PASS, "a click is as good");
+
+            let mut r = typing(pinned);
+            r.router.typed = Some(Instant::now() - PAUSE * 2);
+            assert_eq!(r.key(KEYS[1], true), PASS, "and so is a pause");
+            assert_eq!(r.key(KEYS[2], true), PASS);
+
+            let mut r = typing(pinned);
+            r.router.forget_held();
+            assert_eq!(r.key(KEYS[1], true), PASS, "it was locked meanwhile");
+        }
+        // Whoever comes back on their own goes on typing here.
+        let mut r = rig();
+        r.go((1919, 540), (1930, 540));
+        r.key(KEYS[0], true);
+        r.key(KEYS[0], false);
+        r.push(-200, 0);
+        assert_eq!(r.key(KEYS[1], true), PASS);
     }
 
     #[test]

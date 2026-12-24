@@ -100,15 +100,16 @@ laptop's screen until you unpin it. While the laptop is off, locked or out of re
 is yours as usual.
 
 As long as the monitors of your computer are on, the laptop's screen does not turn itself off, and
-the laptop does not lock itself. That ends soon after you lock your computer. For this, both
-computers need Unborder 0.3.0 or later.
+the laptop does not lock itself. That ends soon after you lock your computer, or an hour after you
+have used it the last time. For this, both computers need Unborder 0.3.0 or later.
 
 ## Limits
 
 - The lock screen and permission prompts cannot be controlled from another computer.
 - When a computer's screen is shown on another one, that is always its main screen, without
   sound, and not if it is rotated. The lock screen, permission prompts, and protected videos
-  are not shown.
+  are not shown. Neither are screens of other computers on it. If one is pinned to the main
+  monitor, that computer cannot show its own screen elsewhere.
 - On a pinned screen, you only see the pointer that you move there from this computer, and not one
   that somebody moves on the laptop itself.
 - If you turn off the administrator option in the installer, programs that run as

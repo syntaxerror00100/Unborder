@@ -6,7 +6,7 @@
 
 use super::{
     super::{input, power, wide},
-    codec::{Decoded, Decoder},
+    codec::{Decoded, PatientDecoder, Stuck},
     gpu::{Converter, Direction, Gpu},
     libraries::{self, Media},
     menu::Painter,
@@ -103,6 +103,44 @@ impl Inbox {
     }
 }
 
+/// The windows of all viewers, and how many cameras there are.
+static WINDOWS: Mutex<(Vec<isize>, usize)> = Mutex::new((vec![], 0));
+
+/// As long as this exists, whoever sees this device's screen does not see those of others on it.
+/// Those have not agreed to that, and the menu and the pointer there are of no use to them.
+pub struct OutOfPicture(());
+
+impl OutOfPicture {
+    pub fn new() -> Self {
+        change_windows(|_, cameras| *cameras += 1);
+        Self(())
+    }
+}
+
+impl Drop for OutOfPicture {
+    fn drop(&mut self) {
+        change_windows(|_, cameras| *cameras -= 1);
+    }
+}
+
+/// Otherwise they can be captured as usual, so that the user can take pictures of them.
+fn change_windows(change: impl FnOnce(&mut Vec<isize>, &mut usize)) {
+    let mut both = WINDOWS.lock().unwrap();
+    let (windows, cameras) = &mut *both;
+    change(windows, cameras);
+    for window in windows {
+        let window = HWND(*window as _);
+        unsafe {
+            if *cameras == 0 {
+                let _ = SetWindowDisplayAffinity(window, WDA_NONE);
+            } else if SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE).is_err() {
+                // Older versions of Windows can only make them black.
+                let _ = SetWindowDisplayAffinity(window, WDA_MONITOR);
+            }
+        }
+    }
+}
+
 struct Wake(HANDLE);
 
 unsafe impl Send for Wake {}
@@ -116,11 +154,12 @@ impl Drop for Wake {
 
 impl Viewer {
     /// Gets everything ready to show a screen in `area`. `report` is told if that is not
-    /// possible, and `appeared` is called when `is_visible` has changed.
+    /// possible, and whether it will not be tried again. `appeared` is called when `is_visible` has
+    /// changed.
     pub fn open(
         area: Screen,
         link: Sender<Video>,
-        report: impl Fn(String) + Send + 'static,
+        report: impl Fn(String, bool) + Send + 'static,
         appeared: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
@@ -233,7 +272,7 @@ impl Shared {
         }
     }
 
-    fn run(&self, area: Screen, report: impl Fn(String), appeared: impl Fn()) {
+    fn run(&self, area: Screen, report: impl Fn(String, bool), appeared: impl Fn()) {
         input::raise_thread_priority();
         let mut reported = String::new();
         let mut failures = 0;
@@ -246,6 +285,10 @@ impl Shared {
             self.inbox.lock().unwrap().menu.set_screen(None);
             self.set_visible(false, &appeared);
             let text = format!("{error:#}");
+            if error.is::<Stuck>() {
+                log!("showing a screen: {text}");
+                return report(text, true);
+            }
             // A graphics card can be reset at any time. Everything is made again after that, and
             // only if it does not help is there something to report.
             let had_worked = start.elapsed() > Duration::from_secs(10);
@@ -255,7 +298,7 @@ impl Shared {
             }
             if failures > 1 && text != reported {
                 reported.clone_from(&text);
-                report(text);
+                report(text, false);
             }
             thread::sleep(RETRY);
             if !self.start_over(failures > 1) {
@@ -299,8 +342,8 @@ impl Shared {
         self.send(Video::Prepare(room));
 
         let (mut pointer, mut wanted, mut visit) = (None, false, 0);
-        // The number of the latest request for pictures, and when it was sent last.
-        let (mut asked, mut asked_at) = (0, Instant::now());
+        // The number of the latest request for pictures, if there is one, and when it was sent last.
+        let (mut asked, mut asked_at) = (None, Instant::now());
         // Nothing is shown until the first new picture is there.
         let (mut fresh, mut changed) = (false, false);
         let (mut refused, mut interrupted) = (false, None::<Instant>);
@@ -355,13 +398,17 @@ impl Shared {
                 if total > 0 {
                     log!("showed {total} pictures of a screen, up to {most} per second");
                 }
-                self.send(if wanted {
-                    asked = VISITS.fetch_add(1, Relaxed);
-                    asked_at = Instant::now();
-                    Video::Play { room, visit: asked }
-                } else {
-                    Video::Pause
-                });
+                asked = None;
+                if !wanted {
+                    self.send(Video::Pause);
+                }
+            }
+            // Asking turns the other screen on. That must not happen just because the two devices
+            // have found each other again, while this one is locked or nobody is here.
+            if wanted && asked.is_none() && (now.is_some() || power::is_watched()) {
+                let visit = VISITS.fetch_add(1, Relaxed);
+                (asked, asked_at) = (Some(visit), Instant::now());
+                self.send(Video::Play { room, visit });
             }
             changed |= now != pointer;
             pointer = now;
@@ -370,10 +417,19 @@ impl Shared {
                 match item {
                     Item::Picture(picture) => {
                         // The next one may build on it, so it is decoded in any case.
-                        let decoded = stage.decoder.decode(&picture.data)?;
+                        let decoded = match stage.decoder.decode(picture.data) {
+                            Err(error) if error.is::<Stuck>() => {
+                                hide();
+                                // Whoever touches anything that the decoder also uses may have to
+                                // wait for it.
+                                std::mem::forget(stage);
+                                return Err(error);
+                            }
+                            decoded => decoded?,
+                        };
                         if let Some(decoded) = decoded
                             && wanted
-                            && picture.visit == asked
+                            && Some(picture.visit) == asked
                         {
                             stage.picture = Some((decoded, picture.size, picture.screen));
                             (fresh, refused, interrupted) = (true, false, None);
@@ -383,8 +439,8 @@ impl Shared {
                     }
                     Item::Pointer(image) => stage.set_pointer(&image)?,
                     Item::PointerVisible(visible) => stage.pointer_visible = visible,
-                    Item::Interrupted if is_pinned && fresh => {
-                        interrupted.get_or_insert_with(Instant::now);
+                    Item::Interrupted if is_pinned && fresh && interrupted.is_none() => {
+                        interrupted = Some(Instant::now());
                     }
                     Item::Interrupted | Item::Failed(_) | Item::Refused => {
                         // Rather show nothing than something that no longer reacts.
@@ -428,10 +484,15 @@ impl Shared {
                 let since = asked_at.elapsed();
                 // To whoever sits here, the screen is one of this device's monitors. It should turn
                 // itself off when the others do, and not before.
-                let is_needed = since >= KEEP_AWAKE_EVERY && power::is_watched();
-                if is_pinned && ((fresh && is_needed) || (refused && since >= ASK_EVERY)) {
+                let is_due =
+                    (fresh && since >= KEEP_AWAKE_EVERY) || (refused && since >= ASK_EVERY);
+                if let Some(visit) = asked
+                    && is_pinned
+                    && is_due
+                    && power::is_watched()
+                {
                     asked_at = Instant::now();
-                    self.send(Video::Play { room, visit: asked });
+                    self.send(Video::Play { room, visit });
                 }
                 if fresh {
                     window.stay_on_top(pointer.is_some());
@@ -492,6 +553,7 @@ impl Window {
                 (&raw const no_animation).cast(),
                 size_of_val(&no_animation) as u32,
             );
+            change_windows(|windows, _| windows.push(handle.0 as isize));
             Ok(Self { handle, area })
         }
     }
@@ -553,6 +615,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        change_windows(|windows, _| windows.retain(|window| *window != self.handle.0 as isize));
         let _ = unsafe { DestroyWindow(self.handle) };
     }
 }
@@ -560,7 +623,7 @@ impl Drop for Window {
 /// Everything needed to draw.
 pub(super) struct Stage {
     room: Size,
-    pub decoder: Decoder,
+    pub decoder: PatientDecoder,
     /// The latest picture, its size without padding, and the monitor it shows.
     pub picture: Option<(Decoded, Size, Screen)>,
     pointer: Option<(ID2D1Bitmap1, PointerImage)>,
@@ -611,7 +674,7 @@ impl Stage {
                 .ok();
             Ok(Self {
                 room,
-                decoder: Decoder::new(&gpu, largest).context("starting the decoder")?,
+                decoder: PatientDecoder::new(&gpu, largest).context("starting the decoder")?,
                 picture: None,
                 pointer: None,
                 pointer_visible: true,

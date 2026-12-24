@@ -3,6 +3,7 @@
 //! `source` captures and encodes, `viewer` decodes and shows. Both keep everything on the
 //! graphics card. They have threads of their own and never make the input thread wait.
 
+mod camera;
 mod codec;
 mod gpu;
 mod libraries;

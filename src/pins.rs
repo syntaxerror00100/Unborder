@@ -3,7 +3,7 @@
 //! gets there and back where the monitor stands, as if it were connected to that device.
 
 use crate::{
-    config::Config,
+    config::{Config, Show},
     geometry::{Point, Screen, Side},
     id::DeviceId,
     screen::{Monitor, choose_monitor, placed},
@@ -67,14 +67,33 @@ pub fn use_connected(config: &mut Config, me: DeviceId, monitors: &[Monitor], id
     }
 }
 
-/// There is only room for one screen on a monitor. Unpins those that are in the way of others,
-/// beginning with the ones that `yields` is true for. `spare` is how many monitors have to be left.
+/// Remembers on which monitor each pinned screen is, if that was left to the arrangement. Every
+/// paired device can change that one, and a screen that stays must not move because of it. It could
+/// get to where the user is just typing something. True if there was one.
+pub fn fix_places(config: &mut Config, me: DeviceId, monitors: &[Monitor]) -> bool {
+    if monitors.len() < 2 {
+        return false; // It is not shown now, and belongs on one that is not there.
+    }
+    let is_open = |show: &Show| show.pinned && show.monitor.is_none();
+    let open = config.paired.iter();
+    let open = open.filter(|(_, paired)| paired.show.as_ref().is_some_and(is_open));
+    let open: Vec<DeviceId> = open.map(|(id, _)| *id).collect();
+    for id in open.iter().copied() {
+        let place = monitor_for(config, me, monitors, id).map(|m| m.id.clone());
+        if let Some(show) = config.paired.get_mut(&id).and_then(|p| p.show.as_mut()) {
+            show.monitor = place;
+        }
+    }
+    !open.is_empty()
+}
+
+/// There is only room for one screen on a monitor, and one monitor has to be left for this device.
+/// Unpins those that are in the way of others, beginning with the ones that `yields` is true for.
 pub fn settle(
     config: &mut Config,
     me: DeviceId,
     monitors: &[Monitor],
     yields: impl Fn(&DeviceId) -> bool,
-    spare: usize,
 ) {
     if monitors.len() < 2 {
         return; // Nothing can be pinned now, but that is no reason to forget it.
@@ -83,7 +102,7 @@ pub fn settle(
     ids.sort_by_key(yields);
     let pinned = |id| Some((id, pinned_to(config, me, monitors, id)?.area));
     let pinned: Vec<_> = ids.into_iter().filter_map(pinned).collect();
-    let stay = choose(pinned.iter().copied(), monitors.len() + 1 - spare);
+    let stay = choose(pinned.iter().copied(), monitors.len());
     for (id, _) in pinned {
         if !stay.contains_key(&id)
             && let Some(show) = config.paired.get_mut(&id).and_then(|p| p.show.as_mut())
@@ -168,7 +187,7 @@ impl Fit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Paired, Show};
+    use crate::config::Paired;
 
     const A: DeviceId = DeviceId([1; 32]);
     const B: DeviceId = DeviceId([2; 32]);
@@ -219,40 +238,41 @@ mod tests {
     #[test]
     fn the_last_one_that_is_pinned_to_a_monitor_wins() {
         let (monitors, mut config) = docked();
-        settle(&mut config, A, &monitors, |id| *id != B, 1);
+        settle(&mut config, A, &monitors, |id| *id != B);
         assert_eq!(places(&config, &monitors), at([Some("0"), Some("2")]));
         *show(&mut config, C) = pinned(Some("0"));
-        settle(&mut config, A, &monitors, |id| *id != C, 1);
+        settle(&mut config, A, &monitors, |id| *id != C);
         assert_eq!(places(&config, &monitors), at([None, Some("0")]));
 
         // With two monitors, one of them has to be left.
         let (monitors, mut config) = docked();
-        settle(&mut config, A, &monitors[..2], |id| *id != C, 1);
+        settle(&mut config, A, &monitors[..2], |id| *id != C);
         assert_eq!(places(&config, &monitors[..2]), at([None, Some("1")]));
     }
 
+    /// Every device that is paired can change the arrangement.
     #[test]
-    fn a_screen_that_moves_onto_another_one_gives_way() {
-        for moved in [B, C] {
-            let (monitors, mut config) = docked();
-            let side = if moved == B { Side::Right } else { Side::Left };
-            // Whatever is there makes room, but not so far that it is on another side.
-            config
-                .layout
-                .cells
-                .insert(moved, if moved == B { (9, 0) } else { (-9, 0) });
-            assert_eq!(config.layout.side_of(A, moved), Some(side));
-            settle(&mut config, A, &monitors, |id| *id == moved, 0);
-            assert!(!show(&mut config, moved).pinned);
-            let other = if moved == B { C } else { B };
-            assert!(show(&mut config, other).pinned, "that one was there first");
-        }
+    fn a_pinned_screen_does_not_move_with_the_arrangement() {
+        let (monitors, mut config) = docked();
+        fix_places(&mut config, A, &monitors[..1]);
+        assert_eq!(show(&mut config, C).monitor, None, "that is not where");
+        fix_places(&mut config, A, &monitors);
+        assert_eq!(places(&config, &monitors), at([Some("0"), Some("2")]));
+        config.layout.place(A, C, Side::Left);
+        config.layout.place(A, B, Side::Right);
+        assert_eq!(places(&config, &monitors), at([Some("0"), Some("2")]));
+
+        // Those that are only shown while the pointer is there go along.
+        *show(&mut config, C) = Show::default();
+        fix_places(&mut config, A, &monitors);
+        assert_eq!(show(&mut config, C).monitor, None);
+        assert_eq!(monitor_for(&config, A, &monitors, C).unwrap().id, "0");
     }
 
     #[test]
     fn a_single_monitor_does_not_unpin_anything() {
         let (monitors, mut config) = docked();
-        settle(&mut config, A, &monitors[..1], |id| *id != B, 1);
+        settle(&mut config, A, &monitors[..1], |id| *id != B);
         assert_eq!(places(&config, &monitors), at([Some("0"), Some("2")]));
     }
 

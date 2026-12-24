@@ -120,7 +120,8 @@ setting.
 
 A picture takes this way:
 
-1. The source copies its main screen with desktop duplication, which reports only changes.
+1. The source copies its main screen with desktop duplication, which reports only changes. A
+   program can do that only once at a time, so all devices that watch share it.
 2. The graphics card converts it and encodes it as H.264, never larger than the monitor it is
    for. It does so every time the screen is drawn, up to 144 times a second, or as often as
    encoders are able to at that size. Without a suitable encoder, the processor does it, at most
@@ -151,6 +152,15 @@ screen tells how many pictures per second there were.
 A device only sends its screen if its own settings allow that, which they do not at first.
 Turning it off ends it immediately. Nothing about monitor inputs or display modes is touched.
 
+It is always the main screen, because the user does not expect others to see another one. If the
+screen of a third device is shown on it, that one has not agreed to be passed on. So its window is
+left out of the picture for as long as anybody watches, and if it is pinned there, nothing is sent.
+
+The video comes from another device, and the decoder of Windows was not made for videos that want to
+do harm: some of them keep it busy forever. It has a thread of its own, and if it does not answer
+for five seconds, the screen is taken away and that device is not shown again until the next start.
+Videos that are larger than any that is ever sent are refused, because they take up a lot of memory.
+
 ### Pinned screens
 
 A pinned screen stays when the pointer leaves. Its monitor should feel like one that is connected
@@ -166,16 +176,20 @@ to the other device, so it stops being part of this one:
 - Other devices are told that the monitor does not exist. Their pointer could otherwise get lost
   behind the picture.
 - A window that is being dragged stops at the edge, because it would end up behind the picture.
+- If the screen disappears while the user is typing, the rest could end up in some window here, and
+  it may be a password. So keys do nothing until the mouse is used or nothing is typed for two
+  seconds. The same goes for any other device that is suddenly gone.
 
 This only applies while there is something to see, which the viewer reports. When the other device
 is locked, gone, or does not allow it any more, the monitor belongs to this device again, so there
 is never a monitor that shows this device's windows but does not let the pointer in. Interruptions
 of up to two seconds are waited out, because programs that fill the screen cause them all the time.
-At least one monitor is always left for this device.
+If the other device is locked, it says so, and the picture is gone at once. At least one monitor is always left for this device.
 
-The settings remember one pin for each monitor. If two get in each other's way, the last one that
-the user has pinned stays, or the one that was there before the arrangement changed. Unplugging
-monitors does not change the settings, so everything is back when they are.
+The settings remember one pin for each monitor, and the last one that the user has pinned wins. A
+pinned screen stays on its monitor when the arrangement changes. Every device can change that one,
+and none may put itself in front of what the user is doing. Unplugging monitors does not change the
+settings, so everything is back when they are.
 
 The viewer puts its window in front again every second, because the taskbar comes to the front now
 and then. Nobody touches the other device while the pointer is elsewhere, so its screen would turn
@@ -183,10 +197,14 @@ off after a few minutes. To prevent that, `Play` is repeated every 20 seconds as
 monitors of this device are on, and keeps the other screen on for a minute. If that is off already,
 it is turned on. When everybody leaves, both turn their screens off.
 
-A screen that stays on does not lock itself either, so this must come to an end. `Play` is not
-repeated while this device is locked. Nor is it if this device is only on because another one has
-asked for its screen, and nobody has touched it since. Otherwise two devices that show each other's
+A screen that stays on does not lock itself either, so this must come to an end. For a pinned screen,
+`Play` is not sent while this device is locked, not even when the two have just found each other. Nor
+is it if nobody has touched this device for an hour, because some monitors never turn off, or if it is
+only on because another one has asked for its screen. Otherwise two devices that show each other's
 screens would keep each other on forever.
+
+All this relies on the device that watches. One that is paired and wants to keep another one on can do
+that anyway, by moving its pointer. The setting that allows others to see the screen says so.
 
 While the other device is locked, it cannot be captured. It keeps the encoder and only looks every
 few seconds whether it can again.

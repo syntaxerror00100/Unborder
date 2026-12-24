@@ -226,7 +226,8 @@ pub enum Video {
         hot: (i32, i32),
     },
     PointerVisible(bool),
-    /// The screen cannot be captured for the moment, for example while it is locked.
+    /// The screen cannot be captured for the moment. Sent once more if it is locked, because then
+    /// it will take longer.
     Interrupted,
     Failed(String),
     /// Showing its screen is not allowed on that device.
