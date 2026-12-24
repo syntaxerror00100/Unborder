@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{Sender, SyncSender},
     },
     thread,
@@ -46,8 +46,15 @@ const SILENCE: Duration = Duration::from_secs(4);
 /// A device that was removed has this long to receive the message about it and hang up.
 const GOODBYE: Duration = Duration::from_secs(2);
 const MAX_NEARBY: usize = 64;
-/// Anyone on the network can connect, so limit how many are talked to at once.
-const MAX_GREETING: usize = 16;
+/// How often to answer devices that ask who is there. Every device hears each answer.
+const ANSWER_EVERY: Duration = Duration::from_millis(500);
+/// Anyone on the network can connect, so limit how many are talked to at once, and for how long.
+/// None of them can take up all the places, and there is always one for devices that are paired.
+const MAX_GREETING: usize = 32;
+const MAX_GREETING_EACH: usize = 8;
+const GREET_FOR: Duration = Duration::from_secs(10);
+/// How many failed connections are logged per minute.
+const MAX_LOGGED: u32 = 10;
 
 pub struct Engine {
     identity: Identity,
@@ -58,8 +65,7 @@ pub struct Engine {
     peers: Mutex<HashMap<DeviceId, Peer>>,
     redial: Mutex<HashMap<DeviceId, Redial>>,
     nearby: Mutex<HashMap<DeviceId, Nearby>>,
-    pairing: Mutex<Option<pairing::Pairing>>,
-    patience: Mutex<pairing::Patience>,
+    pairing: Mutex<pairing::Pairings>,
     transfers: Mutex<Vec<transfers::Transfer>>,
     /// Clipboard contents we asked for, by transfer id.
     pulls: Mutex<HashMap<u64, transfers::Pull>>,
@@ -81,8 +87,31 @@ pub struct Engine {
     window: view::Window,
     /// Set to make `maintain` look for devices right away.
     look: (Mutex<bool>, Condvar),
-    greeting: AtomicUsize,
+    /// How many connections from each address have not introduced themselves yet.
+    greeting: Mutex<HashMap<IpAddr, usize>>,
+    /// When this minute began, and how many connections have failed in it.
+    failed: Mutex<(Option<Instant>, u32)>,
+    /// When a device that asked who is there was answered last.
+    answered: Mutex<Option<Instant>>,
     last_awake: AtomicU64,
+}
+
+/// A connection that has not introduced itself yet.
+struct Greeting {
+    engine: Arc<Engine>,
+    from: IpAddr,
+}
+
+impl Drop for Greeting {
+    fn drop(&mut self) {
+        let mut greeting = self.engine.greeting.lock().unwrap();
+        if let Some(count) = greeting.get_mut(&self.from) {
+            *count -= 1;
+            if *count == 0 {
+                greeting.remove(&self.from);
+            }
+        }
+    }
 }
 
 /// A connected device.
@@ -152,7 +181,6 @@ impl Engine {
             redial: Default::default(),
             nearby: Default::default(),
             pairing: Default::default(),
-            patience: Default::default(),
             transfers: Default::default(),
             pulls: Default::default(),
             clip_source: Default::default(),
@@ -164,13 +192,19 @@ impl Engine {
             monitors: Mutex::new(platform::screen::monitors()),
             window: Default::default(),
             look: Default::default(),
-            greeting: 0.into(),
+            greeting: Default::default(),
+            failed: Default::default(),
+            answered: Default::default(),
             last_awake: 0.into(),
         });
 
         engine.spawn("listen", move |e| {
             for stream in listener.incoming().flatten() {
-                e.spawn("accept", move |e| e.accept(stream));
+                if let Ok(address) = stream.peer_addr()
+                    && let Some(greeting) = e.begin_greeting(address.ip())
+                {
+                    e.spawn("accept", move |e| e.accept(stream, greeting));
+                }
             }
         });
         if !listen_on.is_loopback() {
@@ -261,12 +295,12 @@ impl Engine {
     }
 
     /// A hidden device only announces itself while a paired one is missing, and then without
-    /// its name.
+    /// its name. The others would not answer it, so there is no use in asking them either.
     fn announce(&self, query: bool, missing: bool) {
         let beacon = {
             let config = self.config();
             let open = config.settings.discoverable;
-            if config.listen_on.is_loopback() || !(open || missing || query) {
+            if config.listen_on.is_loopback() || !(open || missing) {
                 return;
             }
             let name = if open {
@@ -297,7 +331,8 @@ impl Engine {
             let known = nearby
                 .get(&id)
                 .is_some_and(|n| n.beacon.name == beacon.name);
-            if nearby.len() >= MAX_NEARBY && !nearby.contains_key(&id) {
+            // Anybody can make up any number of devices. That must not hide the paired ones.
+            if nearby.len() >= MAX_NEARBY && !nearby.contains_key(&id) && !paired {
                 return;
             }
             let address = SocketAddr::new(ip, beacon.port);
@@ -315,15 +350,39 @@ impl Engine {
             self.refresh();
         }
         let missing = paired && !self.is_connected(id);
-        if query {
+        if query && self.may_answer() {
             self.announce(false, missing);
         }
         if missing {
-            if appeared {
-                // It was just switched on: forget earlier failures.
-                self.redial.lock().unwrap().entry(id).or_default().next = None;
+            if appeared
+                && let Some(state) = self.redial.lock().unwrap().get_mut(&id)
+                && let Some(next) = &mut state.next
+            {
+                // It was just switched on: forget earlier failures. This never postpones anything,
+                // because it may be somebody else who only pretends to be that device.
+                state.failures = 0;
+                *next = (*next).min(Instant::now() + self.head_start(id).max(PING_EVERY));
             }
             self.redial_if_due(id);
+        }
+    }
+
+    fn may_answer(&self) -> bool {
+        let mut answered = self.answered.lock().unwrap();
+        let is_due = answered.is_none_or(|at| at.elapsed() >= ANSWER_EVERY);
+        if is_due {
+            *answered = Some(Instant::now());
+        }
+        is_due
+    }
+
+    /// Both devices want to reconnect. The one with the lower id goes first; the other steps in
+    /// only if that does not work, for example because of a firewall.
+    fn head_start(&self, id: DeviceId) -> Duration {
+        if self.identity.id < id {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(3)
         }
     }
 
@@ -343,15 +402,8 @@ impl Engine {
         {
             let mut redial = self.redial.lock().unwrap();
             let state = redial.entry(id).or_default();
-            // Both devices want to reconnect. The one with the lower id goes first; the
-            // other steps in only if that does not work, for example because of a firewall.
-            let wait = if self.identity.id < id {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(3)
-            };
             let now = Instant::now();
-            let next = *state.next.get_or_insert(now + wait);
+            let next = *state.next.get_or_insert(now + self.head_start(id));
             if state.busy || now < next {
                 return;
             }
@@ -383,7 +435,9 @@ impl Engine {
             .get(&id)
             .context("no longer paired")?
             .address;
-        let mut addresses: Vec<_> = announced.into_iter().chain(saved).collect();
+        // Anybody can announce any device. Where it was last time comes first, because there it has
+        // proven who it is.
+        let mut addresses: Vec<_> = saved.into_iter().chain(announced).collect();
         addresses.dedup();
 
         let mut last = anyhow!("no known address");
@@ -447,7 +501,7 @@ impl Engine {
         purpose: Purpose,
     ) -> Result<(Link, Reply)> {
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
-        let mut link = Link::connect(stream, &self.identity)?;
+        let mut link = Link::connect(stream, &self.identity, Instant::now() + GREET_FOR)?;
         ensure!(
             expected.is_none_or(|id| id == link.peer),
             "another device answered"
@@ -463,18 +517,47 @@ impl Engine {
         Ok((link, reply))
     }
 
-    fn accept(self: Arc<Self>, stream: TcpStream) {
-        if self.greeting.fetch_add(1, Relaxed) < MAX_GREETING
-            && let Err(e) = self.greet(stream)
-        {
-            log!("incoming connection: {e:#}");
+    /// Nothing if there are too many already.
+    fn begin_greeting(self: &Arc<Self>, from: IpAddr) -> Option<Greeting> {
+        let is_known = {
+            let config = self.config();
+            let mut addresses = config.paired.values().filter_map(|p| p.address);
+            addresses.any(|address| address.ip() == from)
+        };
+        let mut greeting = self.greeting.lock().unwrap();
+        let all: usize = greeting.values().sum();
+        let same = greeting.get(&from).copied().unwrap_or(0);
+        if same >= MAX_GREETING_EACH || (all >= MAX_GREETING && !is_known) {
+            return None;
         }
-        self.greeting.fetch_sub(1, Relaxed);
+        greeting.insert(from, same + 1);
+        Some(Greeting {
+            engine: self.clone(),
+            from,
+        })
     }
 
-    fn greet(self: &Arc<Self>, stream: TcpStream) -> Result<()> {
+    fn accept(self: Arc<Self>, stream: TcpStream, greeting: Greeting) {
+        let Err(error) = self.greet(stream, greeting) else {
+            return;
+        };
+        // Anybody can cause this, so they must not be able to fill the log.
+        let mut failed = self.failed.lock().unwrap();
+        let (since, count) = &mut *failed;
+        if since.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            (*since, *count) = (Some(Instant::now()), 0);
+        }
+        *count += 1;
+        match *count {
+            ..=MAX_LOGGED => log!("incoming connection: {error:#}"),
+            count if count == MAX_LOGGED + 1 => log!("more incoming connections have failed"),
+            _ => {}
+        }
+    }
+
+    fn greet(self: &Arc<Self>, stream: TcpStream, greeting: Greeting) -> Result<()> {
         let ip = stream.peer_addr()?.ip();
-        let mut link = Link::accept(stream, &self.identity)?;
+        let mut link = Link::accept(stream, &self.identity, Instant::now() + GREET_FOR)?;
         let hello: Hello = link.rx.recv()?;
         if hello.version != VERSION {
             return link.tx.send(&Reply::WrongVersion);
@@ -487,7 +570,7 @@ impl Engine {
         };
         let paired = self.config().paired.contains_key(&id);
         match hello.purpose {
-            Purpose::Pair => self.accept_pairing(link, welcome, name, address),
+            Purpose::Pair => self.accept_pairing(link, welcome, name, address, greeting),
             _ if !paired => link.tx.send(&Reply::NotPaired),
             Purpose::Control { session } => {
                 self.remember(id, &name, address);
@@ -600,7 +683,7 @@ impl Engine {
                     Next::Closed => break,
                 };
                 if tx.send(&message).is_err() {
-                    break;
+                    return tx.abort();
                 }
             }
             tx.close();
@@ -691,16 +774,19 @@ impl Engine {
                     .unwrap()
                     .set_peer(id, outbox.clone(), desktop);
             }
+            // Without it, the two still work together. Hanging up would not make it any better,
+            // because the next thing the other device sends is the same again.
+            Msg::Layout(layout) if !layout.is_valid() => log!("{id:?} sent an invalid layout"),
             Msg::Layout(layout) => {
-                ensure!(layout.is_valid(), "invalid layout");
                 let layout = {
                     let mut config = self.config();
                     ensure!(config.paired.contains_key(&id), "no longer paired");
-                    if layout.rev <= config.layout.rev {
+                    if !config.layout.is_replaced_by(&layout) {
                         return Ok(());
                     }
                     let old = config.layout.clone();
                     config.layout.adopt(self.identity.id, layout);
+                    config.tidy_layout(self.identity.id);
                     self.settle_pins(&mut config, &old);
                     config.save();
                     config.layout.clone()
@@ -917,4 +1003,61 @@ impl Held {
 fn now_us() -> u64 {
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
     START.elapsed().as_micros() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::encode_hex;
+
+    /// Anybody on the network can claim to be a paired device that is somewhere else.
+    #[test]
+    fn made_up_announcements_do_not_keep_a_paired_device_away() {
+        // Whoever has the lower id is the first to connect. This one has to wait, which used to
+        // start over with every announcement.
+        let friend = DeviceId([0; 32]);
+        let there = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = there.local_addr().unwrap();
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = platform::protect(&Identity::generate().to_bytes()).unwrap();
+        let config = serde_json::json!({
+            "name": "alpha", "listen_on": "127.0.0.1", "port": 0, "key": encode_hex(&key),
+            "paired": { friend.to_string(): { "name": "beta", "address": address } },
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let engine = Engine::start(&dir, platform::input::desktop()).unwrap();
+
+        let start = Instant::now();
+        there.set_nonblocking(true).unwrap();
+        for i in 0.. {
+            let beacon = Beacon {
+                id: friend,
+                name: i.to_string(),
+                port: elsewhere.local_addr().unwrap().port(),
+                query: true,
+                open: true,
+            };
+            engine.heard(beacon, address.ip());
+            if there.accept().is_ok() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6), "never tried");
+            thread::sleep(Duration::from_millis(50));
+        }
+        for i in 0..2 * MAX_NEARBY as u8 {
+            let beacon = Beacon {
+                id: DeviceId([i + 1; 32]),
+                name: "stranger".into(),
+                port: 1,
+                query: false,
+                open: true,
+            };
+            engine.heard(beacon, address.ip());
+        }
+        assert!(engine.nearby.lock().unwrap().len() <= MAX_NEARBY);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

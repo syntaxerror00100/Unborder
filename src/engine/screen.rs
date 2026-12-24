@@ -135,7 +135,7 @@ impl Engine {
             input::raise_thread_priority();
             while let Ok(message) = outgoing.recv() {
                 if tx.send(&message).is_err() {
-                    break;
+                    return tx.abort();
                 }
             }
             tx.close();

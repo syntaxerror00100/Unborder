@@ -30,6 +30,8 @@ use std::{
 const ROW: f32 = 42.0;
 const TRANSFER: f32 = 46.0;
 const MAX_ROWS: usize = 3;
+/// A code has to be there for this long, in seconds, before anybody can say that it matches.
+const READ_FOR: f64 = 1.0;
 
 /// Shows the window until it is closed.
 pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()> {
@@ -315,12 +317,23 @@ impl Window {
                     ui.add(egui::Spinner::new());
                     ui.add_space(10.0);
                     if theme::button(ui, "Cancel").clicked() {
-                        self.send(Command::CancelPairing);
+                        self.send(Command::CancelPairing(pairing.id));
                     }
                 });
             }
             return;
         };
+        // A request can appear at any moment, also right under a click that was meant for something
+        // else.
+        let now = ctx.input(|input| input.time);
+        let key = egui::Id::unique("code since");
+        let (id, since) = ctx.data(|d| d.get_temp(key)).unwrap_or((0, now));
+        let since = if id == pairing.id { since } else { now };
+        ctx.data_mut(|d| d.insert_temp(key, (pairing.id, since)));
+        let left = since + READ_FOR - now;
+        if left > 0.0 {
+            ctx.request_repaint_after_secs(left as f32);
+        }
         dialog(ctx, |ui| {
             let title = if pairing.incoming {
                 format!("{name} wants to connect")
@@ -336,12 +349,14 @@ impl Window {
                 if pairing.confirmed {
                     ui.add(egui::Spinner::new());
                     ui.label(format!("Now confirm on {name}."));
+                } else if left > 0.0 {
+                    theme::button(ui, "Numbers match");
                 } else if theme::primary_button(ui, "Numbers match").clicked() {
-                    self.send(Command::ConfirmPairing);
+                    self.send(Command::ConfirmPairing(pairing.id));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::button(ui, "Cancel").clicked() {
-                        self.send(Command::CancelPairing);
+                        self.send(Command::CancelPairing(pairing.id));
                     }
                 });
             });

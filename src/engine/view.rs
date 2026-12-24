@@ -6,7 +6,6 @@ use crate::{
     id::{clean_name, random_u64},
     ipc::{Command, DeviceView, NearbyView, ToWindow, TransferView, View},
     layout::Layout,
-    log::now_ms,
     platform,
     proto::Msg,
 };
@@ -79,7 +78,7 @@ impl Engine {
             self.window.changed.notify_all();
         }
         // Closing the window while a code is showing is an answer too.
-        self.answer_pairing(false);
+        self.cancel_pairing();
     }
 
     /// Waits for the next thing to tell the window. Ends when the window is closed.
@@ -160,12 +159,7 @@ impl Engine {
             cell: cell(self.identity.id),
             devices,
             nearby: found,
-            pairing: self
-                .pairing
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|p| p.view.clone()),
+            pairing: self.pairing.lock().unwrap().view(),
             transfers: transfers.collect(),
             settings: config.settings.clone(),
             monitors: self.monitors.lock().unwrap().clone(),
@@ -178,11 +172,8 @@ impl Engine {
         match command {
             Command::Pair(id) => self.pair_with_nearby(id),
             Command::PairAddress(text) => self.pair_with_address(&text),
-            Command::ConfirmPairing => self.answer_pairing(true),
-            Command::CancelPairing => {
-                self.answer_pairing(false);
-                self.refresh();
-            }
+            Command::ConfirmPairing(id) => self.answer_pairing(id, true),
+            Command::CancelPairing(id) => self.answer_pairing(id, false),
             Command::Unpair(id) => {
                 if let Some(peer) = self.peers.lock().unwrap().get(&id) {
                     peer.outbox.push(Msg::Unpair);
@@ -228,7 +219,7 @@ impl Engine {
             let mut config = self.config();
             let old = config.layout.clone();
             change(&mut config.layout);
-            config.layout.rev = now_ms();
+            config.layout.touch();
             self.settle_pins(&mut config, &old);
             config.save();
             config.layout.clone()

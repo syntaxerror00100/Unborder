@@ -59,8 +59,20 @@ other's. That leaves a single blind guess, with a chance of one in a million, an
 at the screens would see it fail.
 
 A stranger can ask to pair, but nothing else. Only one request is shown at a time. After one
-that is declined, others are refused for a while, and longer each time. With **Visible to
-nearby devices** off, the device does not announce itself and refuses all requests.
+that leads to nothing, others are refused for a while, and longer each time. This also goes for
+requests that stop as soon as the digits could be known, and after a pairing that was started
+here. Otherwise somebody could cut the connection right before the user confirms, and ask under
+the same name. For the same reason, each request has a number that the answer has to come with, and
+the button only works once the digits have been there for a second.
+
+With **Visible to nearby devices** off, the device refuses all requests. It does not announce
+itself either, except while a paired device is missing, so that the two find each other again. That
+announcement has no name in it, but it does contain the public key, so the device can be recognised
+by somebody who has seen it before.
+
+Everything a stranger can take part in has a time limit that does not start over when something
+arrives, and none of them can use up all the places for connections. There is always one left for
+the addresses of paired devices.
 
 Removing a device does not depend on its cooperation. It is told, so that it can remove this
 one as well. But from that moment on nothing it sends has any effect, its file and screen
@@ -78,9 +90,15 @@ screen therefore never delays the pointer.
 The third one came later. Versions without it turn it away, and everything else works with
 them as before. If it breaks, it is opened again without touching the others.
 
-Paired devices connect as soon as they see each other's announcement, or at the last known
-address. If both try at once, the newest connection wins. A device that has been silent for
-four seconds counts as gone, and all keys and buttons it was holding down are released.
+Paired devices connect as soon as they see each other's announcement. Anybody can make one of
+those up, so the last address where the device has proven who it is comes first. If both try at
+once, the newest connection wins. A device that has been silent for four seconds counts as gone,
+and all keys and buttons it was holding down are released. So does one that takes nothing of what
+it is sent.
+
+Every device has the same arrangement, and the latest edit wins. An edit is later than the one
+before it even if the clock of another device is ahead. A device only keeps the places of those it
+is paired with, whatever the others send.
 
 ## Input
 

@@ -3,11 +3,13 @@
 //! Input and the clipboard are not exercised here, because they would act on the desktop of
 //! whoever runs the tests.
 
+mod common;
+
+use common::{Device, introduce, paired};
 use std::{
     fs,
     io::copy,
     net::{Shutdown, TcpListener, TcpStream},
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -20,116 +22,13 @@ use unborder::{
     engine::Engine,
     geometry::Side,
     id::{DeviceId, encode_hex, random_u64},
-    ipc::{self, Command, DeviceView, ToWindow, View},
+    ipc::{self, Command, ToWindow, View},
     layout::Layout,
     platform::{self, Handler},
-    proto::{Bulk, Button, Hello, Key, Msg, Purpose, Reply, VERSION, Video},
+    proto::{Bulk, Button, Key, Msg, Purpose, Reply, Video},
     router::Event,
     secure::{Identity, Link},
 };
-
-struct Device {
-    engine: Arc<Engine>,
-    dir: PathBuf,
-}
-
-impl Device {
-    fn start(name: &str) -> Self {
-        Self::start_with(name, serde_json::json!({}))
-    }
-
-    /// Already paired with a device that is not an engine, but part of the test.
-    fn start_paired_with(name: &str, other: DeviceId) -> Self {
-        let me = Identity::generate();
-        let key = platform::protect(&me.to_bytes()).unwrap();
-        let settings = serde_json::json!({
-            "key": encode_hex(&key),
-            "paired": { other.to_string(): { "name": "other", "address": null } },
-            "layout": { "rev": 1, "cells": { me.id.to_string(): [0, 0], other.to_string(): [1, 0] } },
-        });
-        Self::start_with(name, settings)
-    }
-
-    fn start_with(name: &str, more: serde_json::Value) -> Self {
-        let dir = std::env::temp_dir().join(format!("unborder-{name}-{:x}", random_u64()));
-        fs::create_dir_all(dir.join("received")).unwrap();
-        let mut config = serde_json::json!({
-            "name": name, "listen_on": "127.0.0.1", "port": 0, "save_to": dir.join("received"),
-        });
-        let config = config.as_object_mut().unwrap();
-        config.extend(more.as_object().unwrap().clone());
-        let config = serde_json::to_string(config).unwrap();
-        fs::write(dir.join("config.json"), config).unwrap();
-        let engine = Engine::start(&dir, platform::input::desktop()).unwrap();
-        // With a window "open", the engine does not start one of its own.
-        engine.window_opened().unwrap();
-        Self { engine, dir }
-    }
-
-    fn until<T>(&self, what: &str, check: impl Fn(View) -> Option<T>) -> T {
-        let start = Instant::now();
-        loop {
-            if let Some(found) = check(self.engine.view()) {
-                return found;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(15),
-                "timed out: {what}"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn code(&self) -> String {
-        self.until("code", |v| v.pairing?.code)
-    }
-
-    fn id(&self) -> DeviceId {
-        self.engine.id()
-    }
-
-    fn wait_online(&self, online: bool) {
-        self.until("online", |v| {
-            v.devices.iter().any(|d| d.online == online).then_some(())
-        });
-    }
-
-    /// What this device knows about the only other one.
-    fn other(&self) -> DeviceView {
-        self.engine.view().devices[0].clone()
-    }
-
-    fn allow_screen(&self, allowed: bool) {
-        let mut settings = self.engine.view().settings;
-        settings.share_screen = allowed;
-        self.engine.command(Command::Change(settings));
-    }
-
-    fn start_pairing(&self, port: u16) {
-        self.engine
-            .command(Command::PairAddress(format!("127.0.0.1:{port}")));
-    }
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn paired(a: &Device, b: &Device, port: u16) {
-    a.start_pairing(port);
-    assert_eq!(a.code(), b.code(), "both screens show the same code");
-    a.engine.command(Command::ConfirmPairing);
-    a.until("confirmed", |v| v.pairing?.confirmed.then_some(()));
-    assert!(
-        a.engine.view().devices.is_empty(),
-        "one side alone is not enough"
-    );
-    b.engine.command(Command::ConfirmPairing);
-    a.wait_online(true);
-    b.wait_online(true);
-}
 
 #[test]
 fn pair_and_exchange_files_both_ways() {
@@ -188,8 +87,8 @@ fn declining_adds_nothing() {
     a.start_pairing(b.engine.port());
     a.code();
     b.code();
-    a.engine.command(Command::ConfirmPairing);
-    b.engine.command(Command::CancelPairing);
+    a.answer(Command::ConfirmPairing);
+    b.answer(Command::CancelPairing);
     let notice = a.until("notice", |v| v.notice);
     assert!(notice.contains("did not confirm"), "{notice}");
     b.until("closed", |v| v.pairing.is_none().then_some(()));
@@ -222,21 +121,6 @@ fn removing_a_device_removes_it_on_both_sides() {
     a.engine.command(Command::Unpair(b.id()));
     assert!(a.engine.view().devices.is_empty());
     b.until("removed", |v| v.devices.is_empty().then_some(()));
-}
-
-/// Connects the way another device does, except that it is only part of the test.
-fn introduce(device: &Device, me: &Identity, purpose: Purpose) -> (Link, Reply) {
-    let stream = TcpStream::connect(("127.0.0.1", device.engine.port())).unwrap();
-    let mut link = Link::connect(stream, me).unwrap();
-    let hello = Hello {
-        version: VERSION,
-        name: "other".into(),
-        port: 1,
-        purpose,
-    };
-    link.tx.send(&hello).unwrap();
-    let reply = link.rx.recv::<Reply>().unwrap();
-    (link, reply)
 }
 
 /// Says goodbye to a device that does not care and just goes on.

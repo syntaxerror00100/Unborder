@@ -134,8 +134,20 @@ impl Config {
             }
         };
         config.layout.cells.entry(identity.id).or_insert((0, 0));
+        config.tidy_layout(identity.id);
         config.save();
         Ok((config, identity))
+    }
+
+    /// The arrangement comes from other devices, too. Whatever they put into it, only devices that
+    /// are paired with this one stay in there, and all of them can be found.
+    pub fn tidy_layout(&mut self, me: DeviceId) {
+        let paired = &self.paired;
+        let is_known = |id: &DeviceId| *id == me || paired.contains_key(id);
+        self.layout.tidy(is_known);
+        for id in self.paired.keys() {
+            self.layout.add(me, *id);
+        }
     }
 
     pub fn save(&self) {

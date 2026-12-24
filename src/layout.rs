@@ -1,30 +1,69 @@
 //! Where devices sit relative to each other, on a simple grid. Every device holds the same
 //! layout; the most recent edit wins.
 
-use crate::{geometry::Side, id::DeviceId};
+use crate::{geometry::Side, id::DeviceId, log::now_ms};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Column and row.
 pub type Cell = (i32, i32);
 
 const MAX_DEVICES: usize = 64;
-const MAX_COORD: i32 = 1000;
+const MAX_COORD: u32 = 1000;
+/// Milliseconds in a hundred years. No clock is further ahead than that.
+const CENTURY: u64 = 100 * 366 * 24 * 3600 * 1000;
+/// No device gets here by itself.
+const MAX_REV: u64 = u64::MAX / 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
-    /// Time of the last edit, in milliseconds. Decides which layout is newer.
+    /// Time of the last edit, in milliseconds. Decides which layout is newer. If the clock of
+    /// another device is ahead, it can be later than now.
     pub rev: u64,
     pub cells: BTreeMap<DeviceId, Cell>,
 }
 
 impl Layout {
     pub fn is_valid(&self) -> bool {
-        self.cells.len() <= MAX_DEVICES
-            && self
-                .cells
-                .values()
-                .all(|c| c.0.abs() <= MAX_COORD && c.1.abs() <= MAX_COORD)
+        let is_near = |c: &Cell| c.0.unsigned_abs().max(c.1.unsigned_abs()) <= MAX_COORD;
+        self.cells.len() <= MAX_DEVICES && self.cells.values().all(is_near)
+    }
+
+    /// Whether this one from another device replaces ours. If it claims to be from much too far
+    /// in the future, it does not: nobody could ever edit it again.
+    pub fn is_replaced_by(&self, other: &Layout) -> bool {
+        let limit = now_ms().max(self.rev).saturating_add(CENTURY);
+        self.rev < other.rev && other.rev <= limit
+    }
+
+    /// It has just been edited here.
+    pub fn touch(&mut self) {
+        self.rev = now_ms().max(self.rev.saturating_add(1));
+    }
+
+    /// Forgets devices that are not `known`, and brings the others back into sight if there is
+    /// more room between them than anybody needs. Which one is next to which stays the same.
+    pub fn tidy(&mut self, known: impl Fn(&DeviceId) -> bool) {
+        self.cells.retain(|id, _| known(id));
+        if self.rev > MAX_REV {
+            self.rev = now_ms();
+        }
+        // Room for every device, wherever they are put next to each other.
+        let enough = 2 * self.cells.len() as i64 + 8;
+        let axes: [fn(&mut Cell) -> &mut i32; 2] = [|cell| &mut cell.0, |cell| &mut cell.1];
+        for axis in axes {
+            let used: BTreeSet<i32> = self.cells.values_mut().map(|cell| *axis(cell)).collect();
+            let (Some(first), Some(last)) = (used.first(), used.last()) else {
+                return;
+            };
+            let is_far = first.unsigned_abs().max(last.unsigned_abs()) > MAX_COORD / 2;
+            if is_far || *last as i64 - *first as i64 > enough {
+                for cell in self.cells.values_mut() {
+                    let place = axis(cell);
+                    *place = used.range(..*place).count() as i32;
+                }
+            }
+        }
     }
 
     /// The nearest usable device on that side. Devices that are off are skipped over.
@@ -197,6 +236,69 @@ mod tests {
         assert_eq!(mine.rev, 5);
         assert_eq!(mine.neighbor(A, Side::Left, |_| true), Some(B));
         assert_eq!(mine.neighbor(A, Side::Right, |_| true), Some(C));
+    }
+
+    #[test]
+    fn devices_cannot_be_moved_out_of_sight() {
+        let mut far = row();
+        far.cells.insert(B, (900, 0));
+        far.cells.insert(C, (900, i32::MIN));
+        assert!(!far.is_valid());
+        far.tidy(|_| true);
+        assert!(far.is_valid());
+        assert_eq!(far.cells, [(A, (0, 1)), (B, (1, 1)), (C, (1, 0))].into());
+
+        // Some room is fine, and so is any place in the middle of nowhere.
+        let mut near = Layout {
+            rev: 1,
+            cells: [(A, (-200, 7)), (B, (-196, 5))].into(),
+        };
+        let before = near.clone();
+        near.tidy(|_| true);
+        assert_eq!(near, before);
+        near.tidy(|id| *id == A);
+        assert_eq!(near.cells.len(), 1, "nobody knows the other one");
+    }
+
+    #[test]
+    fn a_layout_stays_valid_whatever_arrives() {
+        let mut mine = row();
+        for round in 0..40 {
+            let mut theirs = Layout {
+                rev: round + 1,
+                cells: [(A, (1000, -1000))].into(),
+            };
+            for i in 0..63 {
+                theirs.cells.insert(DeviceId([100 + i; 32]), (i as i32, 0));
+            }
+            assert!(theirs.is_valid());
+            mine.adopt(A, theirs);
+            mine.tidy(|id| [A, B, C].contains(id));
+            assert!(mine.is_valid(), "{mine:?}");
+            assert_eq!(mine.cells.len(), 3);
+        }
+    }
+
+    #[test]
+    fn an_edit_counts_although_another_clock_is_ahead() {
+        let ahead = now_ms() + 3_600_000;
+        let mut layout = Layout {
+            rev: ahead,
+            ..row()
+        };
+        layout.touch();
+        assert_eq!(layout.rev, ahead + 1);
+        let edited = |rev| Layout { rev, ..row() };
+        assert!(edited(5).is_replaced_by(&edited(6)) && !edited(6).is_replaced_by(&edited(6)));
+        assert!(edited(5).is_replaced_by(&edited(ahead)));
+        assert!(
+            !edited(5).is_replaced_by(&edited(u64::MAX)),
+            "the last edit ever"
+        );
+        // From before that was checked.
+        layout.rev = u64::MAX;
+        layout.tidy(|_| true);
+        assert!(layout.rev <= now_ms());
     }
 
     #[test]
