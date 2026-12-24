@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- Windows looks for most of the libraries that a program starts with next to the program first.
+       Somebody could have put one with the same name there, for example in the folder for downloads,
+       and Unborder may run as administrator. -->
+  <file name="dwmapi.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="iphlpapi.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="powrprof.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="propsys.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="sspicli.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="uiautomationcore.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="userenv.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="uxtheme.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="winhttp.dll" loadFrom="%SystemRoot%\system32\" />
+  <file name="wtsapi32.dll" loadFrom="%SystemRoot%\system32\" />
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
+      <longPathAware>true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>

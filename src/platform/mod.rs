@@ -26,6 +26,8 @@ pub trait Handler: Send + Sync + 'static {
     fn copied(&self, offer: ClipOffer);
     /// Something offered by another device is being pasted here. Blocks until it arrives.
     fn paste(&self, token: u64, kind: ClipKind) -> Option<Received>;
+    /// Files that were dragged here from another device are dropped. Blocks until they arrive.
+    fn drop_here(&self, token: u64) -> Option<Received>;
     /// Files that were dragged to another device have been let go there.
     fn dragged_out(&self, files: Vec<PathBuf>);
     fn screens_changed(&self);

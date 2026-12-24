@@ -3,7 +3,7 @@
 One mouse, one keyboard and one clipboard across all your computers.
 
 Push the pointer past the edge of one screen and it continues on the next computer. The
-keyboard goes with it. Copy on one computer, paste on another. Nothing goes through the
+keyboard goes with it. Copy on one computer, paste on another. None of that goes through the
 internet, and there is no account.
 
 [Download it, or try it out on the website](https://syntaxerror00100.github.io/Unborder/).
@@ -17,6 +17,16 @@ Run `Unborder-setup.exe` on each computer, on Windows 10 (version 1809) or later
 Unborder starts when you sign in and lives in the notification area, near the clock. Closing
 the window does not stop it. To do that, right-click the icon and choose **Quit**. The
 installer also allows Unborder through the firewall.
+
+### New versions
+
+When you open the window, Unborder asks GitHub whether there is a newer version. If there is, the
+top of the window says so, and **Download** opens its page. Run the installer from there on each
+computer, over the old version. Your connected computers and settings are kept.
+
+Nothing is downloaded or installed by itself, and Unborder does not use the internet for anything
+else. GitHub sees your IP address, like any website you visit, and the name of the program. To turn
+this off, open **Settings** and turn off **Look for new versions**.
 
 ## Connect two computers
 
@@ -43,10 +53,12 @@ networks do not let computers find each other.
 | Copy text, images or files | Copy and paste as usual |
 | Move files over | Drag them past the edge and drop them where you want, or copy and paste |
 | See the other computer's screen | [Turn it on once](#see-a-laptops-screen-on-your-monitor), then push the pointer past the edge |
+| Keep that screen on a monitor | [Pin it](#keep-it-there): click the pin on that computer or in the menu at the top of its screen, or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> while the pointer is there |
 | Send files | Drop them on the window, or click a computer and choose **Send files…** |
 | Remove a computer | Click it and choose **Remove** |
 
-Files you send arrive in `Downloads\Unborder`.
+Files you send arrive in `Downloads\Unborder`. Windows may ask before it opens a program or a script
+that came from another computer, as it does for downloads.
 
 The pointer does not switch while you move a window or select text, while a game holds on to it, or in the
 very corners of the screen, so it does not leave by accident.
@@ -69,12 +81,37 @@ Both computers need Unborder 0.2.0 or later.
 The laptop's screen has to stay on, so do not close the lid unless another screen is connected
 to it. A cable, or Wi-Fi with a strong signal, makes the picture smoother.
 
+### Keep it there
+
+If you have two monitors or more, you can pin the laptop's screen to one of them. It then stays
+there when the pointer leaves, and that monitor behaves as if it were connected to the laptop:
+the pointer moves on and off it like between any two monitors.
+
+- Click the pin on the laptop in the Unborder window. Click it again to let go.
+- Or use the menu at the top of the laptop's screen. While the pointer is there, a small tab in the
+  middle of the top edge shows where it is. Click that, or rest the pointer there for a moment, and
+  pin or unpin the screen. The menu hides itself when you move on.
+- Or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> while the pointer is on
+  the laptop.
+
+It is still pinned after a restart. If you have not chosen a monitor in the settings, it is the
+one at the edge that leads to the laptop. Your own windows on that monitor stay behind the
+laptop's screen until you unpin it. While the laptop is off, locked or out of reach, the monitor
+is yours as usual.
+
+As long as the monitors of your computer are on, the laptop's screen does not turn itself off, and
+the laptop does not lock itself. That ends soon after you lock your computer, or an hour after you
+have used it the last time. For this, both computers need Unborder 0.3.0 or later.
+
 ## Limits
 
 - The lock screen and permission prompts cannot be controlled from another computer.
 - When a computer's screen is shown on another one, that is always its main screen, without
   sound, and not if it is rotated. The lock screen, permission prompts, and protected videos
-  are not shown.
+  are not shown. Neither are screens of other computers on it. If one is pinned to the main
+  monitor, that computer cannot show its own screen elsewhere.
+- On a pinned screen, you only see the pointer that you move there from this computer, and not one
+  that somebody moves on the laptop itself.
 - If you turn off the administrator option in the installer, programs that run as
   administrator cannot be controlled, and the pointer cannot leave the screen while one is in
   front. Run the installer again to change it.

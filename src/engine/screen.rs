@@ -1,20 +1,24 @@
 //! Shows the screens of other devices here, and this device's screen on them.
 //!
-//! The video link is opened together with the others and stays idle. A screen is shown for
-//! exactly as long as the router says that the pointer is on that device, so there is nothing
-//! else that could disagree about it.
+//! The video link is opened together with the others and stays idle. A screen is shown for as
+//! long as the router says that the pointer is on that device, or all the time if it is pinned.
+//! The router in turn is told which monitors that takes away from this device, but only while
+//! they really show something.
 
 use super::{Engine, VideoLink};
 use crate::{
-    geometry::{Screen, Side},
+    config::Show,
+    geometry::Screen,
     id::{DeviceId, random_u64},
     log,
+    menu::{Part, Visitor},
+    pins,
     platform::{
         self, input,
         screen::{Source, Viewer, monitors},
     },
-    proto::{Purpose, Reply, Video},
-    screen::{Assembler, Item, choose_monitor},
+    proto::{Button, Msg, Purpose, Reply, Video},
+    screen::{Assembler, Item},
     secure::Link,
 };
 use anyhow::{Context, Result, ensure};
@@ -33,6 +37,11 @@ pub struct Shown {
     /// The video link and the part of this desktop it was made for.
     link: u64,
     area: Screen,
+    /// It stays when the pointer leaves.
+    is_pinned: bool,
+    /// The user knows that the other device does not allow it. A pinned screen is asked for again
+    /// and again.
+    is_refused: bool,
     viewer: Viewer,
 }
 
@@ -125,7 +134,7 @@ impl Engine {
             input::raise_thread_priority();
             while let Ok(message) = outgoing.recv() {
                 if tx.send(&message).is_err() {
-                    break;
+                    return tx.abort();
                 }
             }
             tx.close();
@@ -161,7 +170,7 @@ impl Engine {
     }
 
     fn received_video(
-        &self,
+        self: &Arc<Self>,
         id: DeviceId,
         link: u64,
         message: Video,
@@ -178,9 +187,12 @@ impl Engine {
                     config.settings.share_screen && config.paired.contains_key(&id)
                 };
                 if is_allowed {
-                    let shared = shared.entry(link).or_insert_with(|| Shared {
-                        source: Source::start(queue.clone()),
-                        link: queue.clone(),
+                    let shared = shared.entry(link).or_insert_with(|| {
+                        let engine = self.clone();
+                        Shared {
+                            source: Source::start(queue.clone(), move || engine.main_screen()),
+                            link: queue.clone(),
+                        }
                     });
                     shared.source.handle(&message);
                 } else {
@@ -194,14 +206,6 @@ impl Engine {
                 }
                 return Ok(());
             }
-            Video::Refused => {
-                let name = self.name_of(id);
-                self.notice(format!(
-                    "{name} does not show its screen to others. Turn on “Let other computers \
-                     show this screen” in the settings there."
-                ));
-                Item::Interrupted
-            }
             message => match assembler.add(message)? {
                 Some(item) => item,
                 None => return Ok(()),
@@ -211,12 +215,149 @@ impl Engine {
             let name = self.name_of(id);
             self.notice(format!("{name} cannot show its screen: {reason}."));
         }
-        if let Some(shown) = self.shown_screens.lock().unwrap().get(&id)
+        let is_refused = item == Item::Refused;
+        let mut is_known = false;
+        if let Some(shown) = self.shown_screens.lock().unwrap().get_mut(&id)
             && shown.link == link
         {
+            if is_refused {
+                is_known = shown.is_pinned && shown.is_refused;
+                shown.is_refused = true;
+            } else if matches!(item, Item::Picture(_)) {
+                shown.is_refused = false;
+            }
             shown.viewer.receive(item)?;
         }
+        if is_refused && !is_known {
+            let name = self.name_of(id);
+            self.notice(format!(
+                "{name} does not show its screen to others. Turn on “Let other computers show \
+                 this screen” in the settings there."
+            ));
+        }
         Ok(())
+    }
+
+    /// Whether and where to show the screen of a device.
+    pub(super) fn set_show(self: &Arc<Self>, id: DeviceId, show: Option<Show>) {
+        {
+            let mut config = self.config();
+            let (me, monitors) = (self.identity.id, self.monitors.lock().unwrap());
+            let was_pinned = pins::pinned_to(&config, me, &monitors, id).is_some();
+            let Some(paired) = config.paired.get_mut(&id) else {
+                return;
+            };
+            let is_pinned = show.as_ref().is_some_and(|show| show.pinned);
+            paired.show = show;
+            paired.show_offered = true;
+            if is_pinned {
+                if !was_pinned {
+                    pins::use_connected(&mut config, me, &monitors, id);
+                }
+                pins::fix_places(&mut config, me, &monitors);
+                pins::settle(&mut config, me, &monitors, |other| *other != id);
+            }
+            config.save();
+        }
+        self.update_viewers();
+        self.refresh();
+    }
+
+    /// The screen of this device that others can see. It is always the main one, because the user
+    /// does not expect them to see any other. So there is none if that one shows the screen of
+    /// another device all the time.
+    fn main_screen(&self) -> Result<Screen> {
+        // The router hears about changes a moment later.
+        let main = input::desktop().screens.into_iter().next();
+        let main = main.context("no screen is on")?;
+        ensure!(
+            !self.router.lock().unwrap().is_taken(&main),
+            "its main monitor shows the screen of another computer"
+        );
+        Ok(main)
+    }
+
+    /// Makes the screen of a device stay here when the pointer leaves, or no longer.
+    pub(super) fn toggle_pin(self: &Arc<Self>, id: DeviceId) {
+        if self.monitors.lock().unwrap().len() < 2 {
+            let text = "This computer has only one monitor, and needs that itself.";
+            platform::notify("That screen cannot stay here", text, |h| h.open_window());
+            return;
+        }
+        // What the user sees counts. It may not be what they have chosen, for example because that
+        // monitor is not connected.
+        let shown = self.shown_screens.lock().unwrap();
+        let is_pinned = shown.get(&id).map(|shown| shown.is_pinned);
+        drop(shown);
+        let show = {
+            let config = self.config();
+            let Some(paired) = config.paired.get(&id) else {
+                return;
+            };
+            let mut show = paired.show.clone().unwrap_or_default();
+            show.pinned = !is_pinned.unwrap_or(show.pinned);
+            show
+        };
+        self.set_show(id, Some(show));
+    }
+
+    /// A button of the mouse is pressed. True if that was on the menu of a screen that is shown
+    /// here, so that the device it belongs to must not know about it.
+    pub(super) fn press_menu(self: &Arc<Self>, button: Button) -> bool {
+        let pressed = {
+            let shown = self.shown_screens.lock().unwrap();
+            let mut router = self.router.lock().unwrap();
+            let on = router.position().map(|(id, _)| id);
+            let part = on.and_then(|id| Some((id, shown.get(&id)?.viewer.press()?)));
+            if part.is_some() {
+                router.keep_press(button);
+            }
+            part
+        };
+        if let Some((id, Part::Pin)) = pressed
+            && button == Button::Left
+        {
+            // This writes a file, and the input thread must not wait for that.
+            self.spawn("pin-screen", move |e| e.toggle_pin(id));
+        }
+        pressed.is_some()
+    }
+
+    /// Tells the router which monitors show the screen of another device all the time, and the
+    /// other devices which ones are left. Until there is something to see, and whenever there is
+    /// not, a monitor belongs to this device as usual.
+    pub(super) fn update_pins(&self) {
+        let pointer = {
+            let shown = self.shown_screens.lock().unwrap();
+            let pins = shown
+                .iter()
+                .filter(|(_, s)| s.is_pinned && s.viewer.is_visible())
+                .map(|(id, s)| (*id, s.area))
+                .collect();
+            let is_shown = |id| shown.get(&id).is_some_and(|s| s.viewer.is_visible());
+            self.router.lock().unwrap().set_pins(pins, is_shown)
+        };
+        if pointer.is_some() {
+            self.set_pointer(pointer);
+        }
+        if self.announce_screens() {
+            for shared in self.shared_screens.lock().unwrap().values() {
+                shared.source.screens_changed();
+            }
+        }
+    }
+
+    /// Tells the other devices which monitors their pointer can go to here, if that has changed.
+    /// True if the main one is not the same as before.
+    pub(super) fn announce_screens(&self) -> bool {
+        let mut told = self.told_screens.lock().unwrap();
+        let desktop = self.router.lock().unwrap().desktop().clone();
+        if *told == desktop {
+            return false;
+        }
+        self.broadcast(&Msg::Screens(desktop.clone()), None);
+        let old = std::mem::replace(&mut *told, desktop);
+        old.screens.first() != told.screens.first()
     }
 
     /// Tells the user once that the screen of the device the pointer has gone to can be shown
@@ -262,15 +403,26 @@ impl Engine {
         if shown.is_empty() {
             return;
         }
-        let pointer = self.router.lock().unwrap().position();
+        let (pointer, is_pressing) = {
+            let router = self.router.lock().unwrap();
+            (router.position(), router.is_button_held())
+        };
         for (id, shown) in shown.iter() {
-            let at = pointer.filter(|(on, _)| on == id).map(|(_, at)| at);
-            shown.viewer.follow(at);
+            let visitor = pointer.filter(|(on, _)| on == id);
+            let visitor = visitor.map(|(_, at)| Visitor { at, is_pressing });
+            shown.viewer.follow(visitor, shown.is_pinned);
         }
     }
 
     pub(super) fn update_monitors(self: &Arc<Self>) {
-        *self.monitors.lock().unwrap() = monitors();
+        let monitors = monitors();
+        {
+            let mut config = self.config();
+            if pins::fix_places(&mut config, self.identity.id, &monitors) {
+                config.save();
+            }
+            *self.monitors.lock().unwrap() = monitors;
+        }
         for shared in self.shared_screens.lock().unwrap().values() {
             shared.source.screens_changed();
         }
@@ -282,20 +434,30 @@ impl Engine {
     /// right monitor. Those that are still right are left alone.
     pub(super) fn update_viewers(self: &Arc<Self>) {
         let _one_at_a_time = self.viewer_update.lock().unwrap();
-        let wanted: HashMap<DeviceId, (u64, Screen, Sender<Video>)> = {
+        let (wanted, pins, names) = {
             let config = self.config();
             let peers = self.peers.lock().unwrap();
-            let monitors = self.monitors.lock().unwrap();
-            let wanted = config.paired.iter().filter_map(|(id, paired)| {
-                let show = paired.show.as_ref()?;
-                let peer = peers.get(id)?;
-                let video = peer.video.as_ref()?;
-                let edge = config.layout.side_of(self.identity.id, *id);
-                let edge = edge.unwrap_or(Side::Right);
-                let monitor = choose_monitor(&monitors, show.monitor.as_deref(), edge)?;
+            let (me, monitors) = (self.identity.id, self.monitors.lock().unwrap());
+            let hopeless = self.hopeless_screens.lock().unwrap();
+            let possible = config.paired.keys().filter(|id| !hopeless.contains(id));
+            let wanted = possible.filter_map(|id| {
+                let monitor = pins::monitor_for(&config, me, &monitors, *id)?;
+                let video = peers.get(id)?.video.as_ref()?;
                 Some((*id, (video.id, monitor.area, video.queue.clone())))
             });
-            wanted.collect()
+            let wanted: HashMap<DeviceId, (u64, Screen, Sender<Video>)> = wanted.collect();
+            let pinned = config.paired.keys().filter(|id| wanted.contains_key(id));
+            let pinned = pinned.filter_map(|id| {
+                let monitor = pins::pinned_to(&config, me, &monitors, *id)?;
+                Some((*id, monitor.area))
+            });
+            let pins = pins::choose(pinned, monitors.len());
+            // With only one monitor, there is nothing to choose in the menu.
+            let named = config.paired.iter().filter(|_| monitors.len() > 1);
+            let names: HashMap<DeviceId, String> = named
+                .map(|(id, paired)| (*id, paired.name.clone()))
+                .collect();
+            (wanted, pins, names)
         };
         // The input thread needs this lock, so it is never held for long.
         let is_right = |id: &DeviceId, shown: &mut Shown| {
@@ -308,18 +470,37 @@ impl Engine {
                 continue;
             }
             let engine = self.clone();
-            let report = move |error: String| {
+            let report = move |error: String, is_final: bool| {
                 let name = engine.name_of(id);
-                engine.notice(format!("The screen of {name} cannot be shown: {error}."));
+                let mut text = format!("The screen of {name} cannot be shown: {error}.");
+                if is_final {
+                    text += " It is not tried again until Unborder is restarted.";
+                    engine.hopeless_screens.lock().unwrap().insert(id);
+                    engine.update_viewers();
+                }
+                engine.notice(text);
             };
-            match Viewer::open(area, queue, report) {
+            let engine = self.clone();
+            let appeared = move || engine.update_pins();
+            match Viewer::open(area, queue, report, appeared) {
                 Ok(viewer) => {
-                    let shown = Shown { link, area, viewer };
+                    let shown = Shown {
+                        link,
+                        area,
+                        is_pinned: false,
+                        is_refused: false,
+                        viewer,
+                    };
                     self.shown_screens.lock().unwrap().insert(id, shown);
                 }
                 Err(e) => log!("opening a viewer: {e:#}"),
             }
         }
+        for (id, shown) in self.shown_screens.lock().unwrap().iter_mut() {
+            shown.is_pinned = pins.contains_key(id);
+            shown.viewer.set_menu(names.get(id).map(String::as_str));
+        }
         self.follow_pointer();
+        self.update_pins();
     }
 }

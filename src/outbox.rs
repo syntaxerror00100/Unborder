@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+/// Far more than can be waiting while the connection still works. A device that asks for answers
+/// and does not take them must not use up the memory.
+const MAX_WAITING: usize = 10_000;
+
 #[derive(Default)]
 pub struct Outbox {
     state: Mutex<State>,
@@ -34,6 +38,14 @@ impl Outbox {
             (&message, state.queue.back_mut())
         {
             *last = message;
+            return;
+        }
+        if state.queue.len() >= MAX_WAITING {
+            state.queue.clear();
+            state.closed = true;
+        }
+        if state.closed {
+            self.ready.notify_all();
             return;
         }
         state.queue.push_back(message);
@@ -68,6 +80,18 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_takes_nothing_is_given_up() {
+        let outbox = Outbox::default();
+        for sent in 0..MAX_WAITING as u64 {
+            outbox.push(Msg::Pong { sent });
+        }
+        assert!(!outbox.is_closed());
+        outbox.push(Msg::Lock);
+        assert!(outbox.is_closed());
+        assert!(matches!(outbox.pop(Duration::ZERO), Next::Closed));
+    }
 
     #[test]
     fn only_consecutive_moves_are_merged() {

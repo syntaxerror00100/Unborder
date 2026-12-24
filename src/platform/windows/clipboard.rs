@@ -14,7 +14,7 @@ use std::{
     ptr::{null, null_mut},
     slice,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed},
     },
     thread,
@@ -41,7 +41,8 @@ const WM_OFFER: u32 = WM_APP + 1;
 const SETTLE_TIMER: usize = 1;
 
 static WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
-/// Identifies what is on the clipboard now, so that late requests do not get newer data.
+/// Identifies what is on the clipboard now, so that late requests do not get newer data. Zero
+/// while that is something nobody was told about, because it was there before this program.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -135,7 +136,10 @@ pub fn set_offer(offer: ClipOffer) {
 
 /// Reads what is on the clipboard now, if it is still what `token` refers to.
 pub fn read(token: u64, kind: ClipKind) -> Option<Received> {
-    if CURRENT.load(Relaxed) != token {
+    // Several devices can ask at the same time, and each of them can do so several times.
+    static READING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = READING.lock().unwrap();
+    if token == 0 || CURRENT.load(Relaxed) != token {
         return None;
     }
     let _open = Open::new(null_mut())?;
@@ -201,7 +205,7 @@ fn accept_offer(hwnd: HWND, offer: ClipOffer) {
     let Some(_open) = Open::new(hwnd) else { return };
     unsafe {
         EmptyClipboard();
-        for kind in &offer.kinds {
+        for kind in KINDS.iter().filter(|kind| offer.kinds.contains(kind)) {
             match (kind, &offer.text) {
                 (ClipKind::Text, Some(text)) => put_text(text),
                 // No data yet: we will be asked for it with WM_RENDERFORMAT.
@@ -241,14 +245,26 @@ fn render(format: u32) {
 }
 
 /// Keeps the clipboard open until dropped.
-struct Open;
+///
+/// The system only keeps programs apart, and not the threads of one: with two of them in here, one
+/// can read memory that the other has just freed.
+struct Open {
+    _only_one: MutexGuard<'static, ()>,
+}
 
 impl Open {
     fn new(owner: HWND) -> Option<Self> {
-        // Only one program can have it open, so give others a moment to finish.
+        static OPEN: Mutex<()> = Mutex::new(());
+        // Only one program can have it open, so give others a moment to finish. The same goes for
+        // our own threads. One of them may be waiting for this one to deliver something, so this
+        // does not wait forever.
         for _ in 0..20 {
-            if unsafe { OpenClipboard(owner) } != 0 {
-                return Some(Self);
+            if let Ok(only_one) = OPEN.try_lock()
+                && unsafe { OpenClipboard(owner) } != 0
+            {
+                return Some(Self {
+                    _only_one: only_one,
+                });
             }
             thread::sleep(Duration::from_millis(10));
         }

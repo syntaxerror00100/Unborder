@@ -1,4 +1,5 @@
-//! The window. It only shows the engine's `View` and sends back `Command`s.
+//! The window. It only shows the engine's `View` and sends back `Command`s, and looks for a newer
+//! version.
 
 mod desk;
 mod raster;
@@ -10,6 +11,7 @@ use crate::{
     geometry::Side,
     id::DeviceId,
     ipc::{self, Command, DeviceView, PairingView, ToWindow, TransferView, View},
+    update::{self, Version},
 };
 use anyhow::Result;
 use egui::{
@@ -28,6 +30,8 @@ use std::{
 const ROW: f32 = 42.0;
 const TRANSFER: f32 = 46.0;
 const MAX_ROWS: usize = 3;
+/// A code has to be there for this long, in seconds, before anybody can say that it matches.
+const READ_FOR: f64 = 1.0;
 
 /// Shows the window until it is closed.
 pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()> {
@@ -47,7 +51,11 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
         settings_open: false,
         address: None,
         dropped: None,
+        newer: Default::default(),
     };
+    if window.view.lock().unwrap().settings.look_for_updates {
+        window.look_for_updates(&ctx);
+    }
 
     let (shared, context) = (window.view.clone(), ctx.clone());
     thread::spawn(move || {
@@ -87,6 +95,8 @@ struct Window {
     name: String,
     /// Files waiting for the user to choose where they go.
     dropped: Option<Vec<PathBuf>>,
+    /// A version that is newer than this one, once it is known.
+    newer: Arc<Mutex<Option<Version>>>,
 }
 
 impl Window {
@@ -105,6 +115,7 @@ impl Window {
                 for command in desk::show(ui, &view) {
                     match command {
                         Command::SendFiles(id, files) if files.is_empty() => self.choose_files(id),
+                        Command::Show(id, show) => self.show_screen(id, show),
                         command => self.send(command),
                     }
                 }
@@ -119,6 +130,14 @@ impl Window {
     fn send(&self, command: Command) {
         // If this fails the background process is gone, and the window closes by itself.
         let _ = ipc::write_line(&mut self.commands.lock().unwrap(), &command);
+    }
+
+    fn look_for_updates(&self, ctx: &Context) {
+        let (newer, context) = (self.newer.clone(), ctx.clone());
+        thread::spawn(move || {
+            *newer.lock().unwrap() = update::find();
+            context.request_repaint();
+        });
     }
 
     fn header(&mut self, ui: &mut Ui, view: &View) {
@@ -144,6 +163,14 @@ impl Window {
                         if theme::quiet_button(ui, label).clicked() || escape {
                             self.settings_open = !self.settings_open;
                             self.name = view.name.clone();
+                        }
+                        let newer = *self.newer.lock().unwrap();
+                        if let Some(version) = newer.filter(|_| view.settings.look_for_updates) {
+                            if theme::quiet_button(ui, "Download").clicked() {
+                                update::show_page();
+                            }
+                            let text = format!("Version {version} is available");
+                            ui.label(theme::muted(ui, text));
                         }
                     });
                 });
@@ -290,12 +317,23 @@ impl Window {
                     ui.add(egui::Spinner::new());
                     ui.add_space(10.0);
                     if theme::button(ui, "Cancel").clicked() {
-                        self.send(Command::CancelPairing);
+                        self.send(Command::CancelPairing(pairing.id));
                     }
                 });
             }
             return;
         };
+        // A request can appear at any moment, also right under a click that was meant for something
+        // else.
+        let now = ctx.input(|input| input.time);
+        let key = egui::Id::unique("code since");
+        let (id, since) = ctx.data(|d| d.get_temp(key)).unwrap_or((0, now));
+        let since = if id == pairing.id { since } else { now };
+        ctx.data_mut(|d| d.insert_temp(key, (pairing.id, since)));
+        let left = since + READ_FOR - now;
+        if left > 0.0 {
+            ctx.request_repaint_after_secs(left as f32);
+        }
         dialog(ctx, |ui| {
             let title = if pairing.incoming {
                 format!("{name} wants to connect")
@@ -311,12 +349,14 @@ impl Window {
                 if pairing.confirmed {
                     ui.add(egui::Spinner::new());
                     ui.label(format!("Now confirm on {name}."));
+                } else if left > 0.0 {
+                    theme::button(ui, "Numbers match");
                 } else if theme::primary_button(ui, "Numbers match").clicked() {
-                    self.send(Command::ConfirmPairing);
+                    self.send(Command::ConfirmPairing(pairing.id));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::button(ui, "Cancel").clicked() {
-                        self.send(Command::CancelPairing);
+                        self.send(Command::CancelPairing(pairing.id));
                     }
                 });
             });
@@ -433,9 +473,19 @@ impl Window {
                         ui,
                         &mut s.share_screen,
                         "Let other computers show this screen",
-                        "Your connected devices can see it, for example while their pointer is here.",
+                        "Your connected devices can see it at any time, also if their pointer is not here. \
+                         While one of them shows it, this computer stays on and does not lock itself.",
+                    );
+                    theme::toggle(
+                        ui,
+                        &mut s.look_for_updates,
+                        "Look for new versions",
+                        "Asks GitHub when you open this window. Nothing is installed by itself.",
                     );
                     if s != view.settings {
+                        if s.look_for_updates && !view.settings.look_for_updates {
+                            self.look_for_updates(ui.ctx());
+                        }
                         // Show the change right away; the engine confirms it a moment later.
                         self.view.lock().unwrap().settings = s.clone();
                         self.send(Command::Change(s));
@@ -455,6 +505,10 @@ impl Window {
                                     "Move to the device on that side",
                                 ),
                                 ("Ctrl + Alt + Shift + Home", "Bring the pointer back here"),
+                                (
+                                    "Ctrl + Alt + Shift + P",
+                                    "Pin the screen that the pointer is on, or unpin it",
+                                ),
                                 ("Ctrl + Alt + Shift + L", "Lock all devices"),
                             ] {
                                 ui.label(RichText::new(keys).font(theme::semibold(13.5)));
@@ -522,16 +576,35 @@ impl Window {
                 .iter()
                 .find(|m| Some(&m.id) == show.monitor.as_ref());
             if theme::choice(ui, chosen.is_none(), "The monitor at that edge").clicked() {
-                self.show_screen(*id, Some(Show::default()));
+                let monitor = None;
+                self.show_screen(*id, Some(Show { monitor, ..*show }));
             }
             for monitor in &view.monitors {
                 let is_chosen = chosen.is_some_and(|c| c.id == monitor.id);
                 if theme::choice(ui, is_chosen, &monitor.name).clicked() {
                     let monitor = Some(monitor.id.clone());
-                    self.show_screen(*id, Some(Show { monitor }));
+                    self.show_screen(*id, Some(Show { monitor, ..*show }));
                 }
             }
         });
+        if view.monitors.len() > 1 {
+            let mut pinned = show.pinned;
+            let changed = theme::toggle(
+                ui,
+                &mut pinned,
+                "Pin it to that monitor",
+                "It stays when the pointer leaves, as if that monitor were connected to it.",
+            );
+            if changed {
+                self.show_screen(
+                    *id,
+                    Some(Show {
+                        pinned,
+                        ..show.clone()
+                    }),
+                );
+            }
+        }
         ui.add_space(8.0);
     }
 

@@ -69,6 +69,9 @@ pub struct NearbyView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PairingView {
+    /// An answer has to come with this number. Otherwise it could be taken for the answer to a
+    /// request that has replaced the one the user was looking at.
+    pub id: u64,
     pub name: String,
     /// Absent while still connecting.
     pub code: Option<String>,
@@ -92,8 +95,8 @@ pub struct TransferView {
 pub enum Command {
     Pair(DeviceId),
     PairAddress(String),
-    ConfirmPairing,
-    CancelPairing,
+    ConfirmPairing(u64),
+    CancelPairing(u64),
     Unpair(DeviceId),
     Move(DeviceId, Cell),
     /// Move it next to this device, on that side.

@@ -7,7 +7,7 @@ There is one program with two roles.
 - `unborder.exe --background` watches input, keeps the connections, and shows the icon in
   the notification area. It is what runs all day, so it is small: about 3 MB of memory and
   no processor time while nothing happens.
-- `unborder.exe` shows the window. It is a separate process that only displays what the
+- `unborder.exe` shows the window. It is a separate process that displays what the
   background process tells it and sends back what the user clicked. A problem in the window
   cannot interrupt the mouse. They talk over a local connection, protected by a token that
   only the same user can read.
@@ -31,9 +31,12 @@ have the background process fetch files for it that only administrators may see.
 | `outbox.rs` | Messages waiting to be sent. Merges pointer movement if the network is slow. |
 | `transfer.rs` | Files and large clipboard contents. |
 | `screen.rs`, `engine/screen.rs` | Showing the screens of other devices. |
+| `pins.rs` | Screens that stay on a monitor, and how the pointer gets on and off them. |
+| `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
 | `ui/` | The window. |
+| `update.rs` | Finds out whether there is a newer version. |
 
 ## Pairing
 
@@ -56,8 +59,20 @@ other's. That leaves a single blind guess, with a chance of one in a million, an
 at the screens would see it fail.
 
 A stranger can ask to pair, but nothing else. Only one request is shown at a time. After one
-that is declined, others are refused for a while, and longer each time. With **Visible to
-nearby devices** off, the device does not announce itself and refuses all requests.
+that leads to nothing, others are refused for a while, and longer each time. This also goes for
+requests that stop as soon as the digits could be known, and after a pairing that was started
+here. Otherwise somebody could cut the connection right before the user confirms, and ask under
+the same name. For the same reason, each request has a number that the answer has to come with, and
+the button only works once the digits have been there for a second.
+
+With **Visible to nearby devices** off, the device refuses all requests. It does not announce
+itself either, except while a paired device is missing, so that the two find each other again. That
+announcement has no name in it, but it does contain the public key, so the device can be recognised
+by somebody who has seen it before.
+
+Everything a stranger can take part in has a time limit that does not start over when something
+arrives, and none of them can use up all the places for connections. There is always one left for
+the addresses of paired devices.
 
 Removing a device does not depend on its cooperation. It is told, so that it can remove this
 one as well. But from that moment on nothing it sends has any effect, its file and screen
@@ -75,9 +90,15 @@ screen therefore never delays the pointer.
 The third one came later. Versions without it turn it away, and everything else works with
 them as before. If it breaks, it is opened again without touching the others.
 
-Paired devices connect as soon as they see each other's announcement, or at the last known
-address. If both try at once, the newest connection wins. A device that has been silent for
-four seconds counts as gone, and all keys and buttons it was holding down are released.
+Paired devices connect as soon as they see each other's announcement. Anybody can make one of
+those up, so the last address where the device has proven who it is comes first. If both try at
+once, the newest connection wins. A device that has been silent for four seconds counts as gone,
+and all keys and buttons it was holding down are released. So does one that takes nothing of what
+it is sent.
+
+Every device has the same arrangement, and the latest edit wins. An edit is later than the one
+before it even if the clock of another device is ahead. A device only keeps the places of those it
+is paired with, whatever the others send.
 
 ## Input
 
@@ -91,14 +112,16 @@ cursor. If the program ends unexpectedly, that window disappears and the pointer
 
 ## Showing screens
 
-The screen of another device is shown for exactly as long as the pointer is on it, as decided
-by `router.rs`. There is no second state that could disagree. So whatever brings the pointer
-back, be it the edge, a shortcut, locking, or a lost connection, also hides the screen. Which
-edge leads there is the arrangement of the screens and not a separate setting.
+Unless it is [pinned](#pinned-screens), the screen of another device is shown for exactly as long
+as the pointer is on it, as decided by `router.rs`. There is no second state that could disagree.
+So whatever brings the pointer back, be it the edge, a shortcut, locking, or a lost connection,
+also hides the screen. Which edge leads there is the arrangement of the screens and not a separate
+setting.
 
 A picture takes this way:
 
-1. The source copies its main screen with desktop duplication, which reports only changes.
+1. The source copies its main screen with desktop duplication, which reports only changes. A
+   program can do that only once at a time, so all devices that watch share it.
 2. The graphics card converts it and encodes it as H.264, never larger than the monitor it is
    for. It does so every time the screen is drawn, up to 144 times a second, or as often as
    encoders are able to at that size. Without a suitable encoder, the processor does it, at most
@@ -129,8 +152,95 @@ screen tells how many pictures per second there were.
 A device only sends its screen if its own settings allow that, which they do not at first.
 Turning it off ends it immediately. Nothing about monitor inputs or display modes is touched.
 
+It is always the main screen, because the user does not expect others to see another one. If the
+screen of a third device is shown on it, that one has not agreed to be passed on. So its window is
+left out of the picture for as long as anybody watches, and if it is pinned there, nothing is sent.
+
+Shortly before Windows turns the monitors off, it dims them, and there may be no pictures of the
+screen any more. So that has to end, too, when somebody wants to see it.
+
+The video comes from another device, and the decoder of Windows was not made for videos that want to
+do harm: some of them keep it busy forever. It has a thread of its own, and if it does not answer
+for five seconds, the screen is taken away and that device is not shown again until the next start.
+Videos that are larger than any that is ever sent are refused, because they take up a lot of memory.
+
+### Pinned screens
+
+A pinned screen stays when the pointer leaves. Its monitor should feel like one that is connected
+to the other device, so it stops being part of this one:
+
+- The router takes it out of this device's desktop. A pointer that would move onto that monitor
+  goes to the other device instead, to the spot that is shown there, and comes back the same way.
+  Where the monitor stands decides this, and not the arrangement. There are no dead corners, and
+  the pointer covers the same distance on the monitor as on the one next to it.
+- For all other devices, the arrangement still counts, and the pinned screen is part of this
+  device: behind its monitor is whatever is next to this device, and who comes from there gets to
+  the nearest monitor, whatever it shows.
+- Other devices are told that the monitor does not exist. Their pointer could otherwise get lost
+  behind the picture.
+- A window that is being dragged stops at the edge, because it would end up behind the picture.
+- If the screen disappears while the user is typing, the rest could end up in some window here, and
+  it may be a password. So keys do nothing until the mouse is used or nothing is typed for two
+  seconds. The same goes for any other device that is suddenly gone.
+
+This only applies while there is something to see, which the viewer reports. When the other device
+is locked, gone, or does not allow it any more, the monitor belongs to this device again, so there
+is never a monitor that shows this device's windows but does not let the pointer in. Interruptions
+of up to two seconds are waited out, because programs that fill the screen cause them all the time.
+If the other device is locked, it says so, and the picture is gone at once. At least one monitor is always left for this device.
+
+The settings remember one pin for each monitor, and the last one that the user has pinned wins. A
+pinned screen stays on its monitor when the arrangement changes. Every device can change that one,
+and none may put itself in front of what the user is doing. Unplugging monitors does not change the
+settings, so everything is back when they are.
+
+The viewer puts its window in front again every second, because the taskbar comes to the front now
+and then. Nobody touches the other device while the pointer is elsewhere, so its screen would turn
+off after a few minutes. To prevent that, `Play` is repeated every 20 seconds as long as the
+monitors of this device are on, and keeps the other screen on for a minute. If that is off already,
+it is turned on. When everybody leaves, both turn their screens off.
+
+A screen that stays on does not lock itself either, so this must come to an end. For a pinned screen,
+`Play` is not sent while this device is locked, not even when the two have just found each other. Nor
+is it if nobody has touched this device for an hour, because some monitors never turn off, or if it is
+only on because another one has asked for its screen. Otherwise two devices that show each other's
+screens would keep each other on forever.
+
+All this relies on the device that watches. One that is paired and wants to keep another one on can do
+that anyway, by moving its pointer. The setting that allows others to see the screen says so.
+
+While the other device is locked, it cannot be captured. It keeps the encoder and only looks every
+few seconds whether it can again.
+
+### The menu on a screen
+
+The viewer draws a small menu over the picture, to pin the screen and to unpin it. The other device
+does not know about it. The part of its screen underneath, often the tabs of a browser, has to stay
+usable, so `menu.rs` is reluctant to open it: the pointer has to rest at the edge for a third of a
+second, and a click before that belongs to the other device and keeps the menu away until the
+pointer comes again. It opens by itself only when the pointer gets there for the first time and
+when the screen has been pinned or unpinned, for two and a half seconds.
+
+A small tab shows where the menu is. Whoever clicks what they see means that, so a click on the tab
+opens the menu and is not sent on. The tab is only there together with the pointer: not on a pinned
+screen that somebody just looks at, and not while a program there hides the pointer, as most do
+when they play a film.
+
+A click on the menu is taken out before the router sees it, and so is the release that follows,
+wherever the pointer is by then. A click only counts once the menu has stopped sliding, because
+until then it was meant for something else.
+
+With only one monitor there is nothing to choose, and no menu.
+
+### System libraries
+
 The system libraries for this are loaded when they are first needed. Some editions of Windows
 do not have all of them, and Unborder has to start there, too.
+
+All libraries have to come from the system's own folder. Windows would look next to the program
+first, where somebody could have put one with the same name, and Unborder may run as administrator.
+Those that it starts with are listed in `assets/unborder.manifest`. `tests/libraries.rs` tells which
+ones are missing there.
 
 ## Clipboard
 
@@ -138,6 +248,26 @@ Copying only announces what is available. The contents are fetched when somethin
 so copying a large file costs nothing until it is needed. Short text is sent right away.
 Contents that a program marks as private, as password managers do, never leave the device.
 The others only learn that something was copied, and empty their clipboard.
+
+While a program waits for contents from another device, no other program can use the clipboard. So
+this ends after eight seconds without anything new, and after 30 in any case, which is about when
+the system gives up, too. What arrives later is refused. Nobody can have a device fetch something
+that they offer themselves, because then it would do that all the time.
+
+## Received files
+
+Files arrive in a folder of their own, and always with a message, even if only some of them do.
+Nothing in there is ever replaced. If a name is taken, the new file or folder gets a number. A name
+only counts as free once this transfer has taken it, because others can arrive at the same time. A
+file has a different name until it is complete.
+
+Names, sizes and dates come from another device. They cannot lead out of the folder, and neither a
+strange date nor a thousand folders inside each other do any harm.
+
+Files are marked like those from the internet, so that Windows asks before it runs a program or a
+script. Pictures, films, plain text and documents without macros are not. They only show something,
+Office does not let the user edit marked documents at first, and nearly all files come from the
+user's own devices.
 
 ## Dragging files
 
@@ -152,10 +282,24 @@ The window is drawn by the processor (`ui/raster.rs`), not the graphics card. It
 only redrawn when something changes. Using the graphics card would take hundreds of megabytes
 of memory, and leaves the window empty on computers without a suitable driver.
 
+## New versions
+
+When the window opens, it asks for `releases/latest` on GitHub. The answer is the address of the
+latest release, which ends with its version, so there is nothing to download and nothing to tell
+but the name of the program. If that version is newer, the window says so next to **Settings**. If
+there is no answer, it says nothing.
+
+This is the only thing that uses the internet. The window does it by itself, because the background
+process may run as administrator. The button opens a fixed address in the browser, and nothing from
+the answer except the three numbers is ever used.
+
+So the tag of a release has to be `v` and the version in `Cargo.toml`, such as `v0.3.0`. Drafts and
+pre-releases do not count.
+
 ## Supporting another operating system
 
-1. Add a folder next to `src/platform/windows` with the same public functions: `input`,
-   `clipboard`, `drag`, `screen`, and the small ones from `mod.rs` and `shell.rs`.
+1. Add a folder next to `src/platform/windows` with the same public functions: `input`, `power`,
+   `clipboard`, `drag`, `screen`, `web`, and the small ones from `mod.rs` and `shell.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`

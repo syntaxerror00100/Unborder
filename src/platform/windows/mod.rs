@@ -1,14 +1,22 @@
 pub mod clipboard;
 pub mod drag;
 pub mod input;
+pub mod power;
 pub mod screen;
 mod shell;
+pub mod web;
 
 pub use shell::*;
 
 use anyhow::{Result, ensure};
 use std::{
-    cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut, slice,
+    cell::Cell,
+    ffi::OsString,
+    fs,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr::null_mut,
+    slice,
 };
 use windows_sys::{
     Win32::{
@@ -65,6 +73,8 @@ pub fn use_normal_rights() -> Result<()> {
 /// in real pixels.
 pub fn init() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // The system answers a moment later, so it is asked before anybody needs to know.
+    power::is_screen_on();
 }
 
 pub fn computer_name() -> String {
@@ -90,6 +100,31 @@ fn known_folder(id: &GUID) -> PathBuf {
         };
         CoTaskMemFree(path.cast());
         folder
+    }
+}
+
+/// Files that only show something when they are opened. Everything else is marked, because nobody
+/// knows all kinds of files that can do more than that.
+///
+/// These are left alone because Office and others do not let the user edit marked documents at
+/// first, and most files come from the user's own computers.
+const HARMLESS: &str = "
+    txt md log csv tsv json yaml yml toml
+    png jpg jpeg jfif gif bmp webp avif heic heif tif tiff ico psd
+    mp3 m4a aac wav flac ogg opus wma mp4 m4v mov mkv avi webm wmv srt vtt
+    pdf docx xlsx pptx odt ods odp rtf epub
+    ttf otf woff woff2
+";
+
+/// Has the system ask before it opens this file, as for one from the internet, unless it is
+/// harmless. `name` is what it will be called. Not every drive can remember that.
+pub fn mark_as_received(file: &Path, name: &Path) {
+    let extension = name.extension().unwrap_or_default().to_string_lossy();
+    let extension = extension.to_lowercase();
+    if !HARMLESS.split_whitespace().any(|known| known == extension) {
+        let mut mark = file.to_owned().into_os_string();
+        mark.push(":Zone.Identifier");
+        let _ = fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
     }
 }
 
@@ -202,6 +237,29 @@ mod tests {
         assert_ne!(sealed, b"secret");
         assert_eq!(unprotect(&sealed).unwrap(), b"secret");
         assert_eq!(unprotect(b"junk"), None);
+    }
+
+    #[test]
+    fn files_are_marked_unless_they_are_harmless() {
+        let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", crate::id::random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, is_marked) in [
+            ("Setup.EXE", true),
+            ("macros.docm", true),
+            ("unknown.kind", true),
+            ("program", true),
+            ("letter.DOCX", false),
+            ("photo.jpg", false),
+        ] {
+            let (part, path) = (dir.join("part"), dir.join(name));
+            fs::write(&part, "content").unwrap();
+            mark_as_received(&part, &path);
+            fs::rename(&part, &path).unwrap();
+            let mark = fs::read_to_string(dir.join(format!("{name}:Zone.Identifier")));
+            assert_eq!(mark.is_ok_and(|m| m.contains("ZoneId=3")), is_marked);
+            assert_eq!(fs::read_to_string(path).unwrap(), "content");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

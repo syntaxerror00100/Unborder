@@ -27,6 +27,8 @@ pub struct Settings {
     /// Let paired devices show this device's screen. Has to be allowed explicitly, because
     /// nothing here tells that somebody is looking.
     pub share_screen: bool,
+    /// Ask on the internet whether there is a newer version when the window opens.
+    pub look_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             discoverable: true,
             start_at_sign_in: true,
             share_screen: false,
+            look_for_updates: true,
         }
     }
 }
@@ -46,7 +49,7 @@ pub struct Paired {
     pub name: String,
     /// Where it was last seen, for networks that block discovery.
     pub address: Option<SocketAddr>,
-    /// If set, its screen is shown here while the pointer is on it.
+    /// If set, its screen is shown here while the pointer is on it, or all the time.
     #[serde(default)]
     pub show: Option<Show>,
     /// The user has been told that this is possible, or has found out.
@@ -59,6 +62,9 @@ pub struct Paired {
 pub struct Show {
     /// See `Monitor::id`. If not set, it is the monitor next to that device.
     pub monitor: Option<String>,
+    /// It stays there when the pointer leaves.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -128,8 +134,20 @@ impl Config {
             }
         };
         config.layout.cells.entry(identity.id).or_insert((0, 0));
+        config.tidy_layout(identity.id);
         config.save();
         Ok((config, identity))
+    }
+
+    /// The arrangement comes from other devices, too. Whatever they put into it, only devices that
+    /// are paired with this one stay in there, and all of them can be found.
+    pub fn tidy_layout(&mut self, me: DeviceId) {
+        let paired = &self.paired;
+        let is_known = |id: &DeviceId| *id == me || paired.contains_key(id);
+        self.layout.tidy(is_known);
+        for id in self.paired.keys() {
+            self.layout.add(me, *id);
+        }
     }
 
     pub fn save(&self) {
@@ -165,6 +183,7 @@ mod tests {
                 address: None,
                 show: Some(Show {
                     monitor: Some("right".into()),
+                    pinned: true,
                 }),
                 show_offered: true,
             },
@@ -177,6 +196,7 @@ mod tests {
         assert_eq!(again.paired[&other].name, "Laptop");
         let show = again.paired[&other].show.clone().unwrap();
         assert_eq!(show.monitor.as_deref(), Some("right"));
+        assert!(show.pinned);
         assert!(!again.settings.share_clipboard);
 
         let text = fs::read_to_string(dir.join("config.json")).unwrap();
@@ -196,6 +216,8 @@ mod tests {
             !settings.share_screen,
             "nobody can look without being allowed to"
         );
+        let show: Show = serde_json::from_str(r#"{"monitor":null}"#).unwrap();
+        assert!(!show.pinned, "from before screens could stay");
     }
 
     #[test]

@@ -1,23 +1,29 @@
 //! Turning pictures into H.264 and back, with the encoder and decoder of the graphics card.
 
-use super::{gpu::Gpu, libraries};
+use super::{
+    super::input,
+    gpu::Gpu,
+    libraries::{self, Media},
+};
 use crate::{
     log,
-    screen::{Size, USUAL_RATE, bit_rate},
+    screen::{MAX_ENCODED, Size, USUAL_RATE, bit_rate},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
+    fmt,
     mem::ManuallyDrop,
     ptr::{null_mut, slice_from_raw_parts},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Foundation::E_NOTIMPL,
         Graphics::{
-            Direct3D11::{D3D11_MAP_READ, ID3D11Texture2D},
+            Direct3D11::{D3D11_MAP_READ, ID3D11Device, ID3D11Texture2D},
             Dxgi::Common::DXGI_FORMAT_NV12,
         },
         Media::MediaFoundation::*,
@@ -328,9 +334,13 @@ pub struct Decoded {
     _sample: IMFSample,
 }
 
+/// The device is safe to use on several threads (see `Gpu`), and so is everything it makes.
+unsafe impl Send for Decoded {}
+
 impl Decoder {
-    pub fn new(gpu: &Gpu, size: Size) -> Result<Self> {
-        let manager = libraries::device_manager(&gpu.device)?;
+    /// Works best with pictures of this size, but takes others, too.
+    pub fn new(device: &ID3D11Device, size: Size) -> Result<Self> {
+        let manager = libraries::device_manager(device)?;
         unsafe {
             let transform: IMFTransform =
                 CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
@@ -355,6 +365,12 @@ impl Decoder {
             for i in 0.. {
                 let output = self.transform.GetOutputAvailableType(0, i)?;
                 if output.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
+                    // The decoder is about to make room for many pictures, which can take more
+                    // than a gigabyte if they are huge.
+                    let size = output.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                    let (w, h) = ((size >> 32) as u32, size as u32);
+                    let is_right = w <= MAX_ENCODED.0 && h <= MAX_ENCODED.1;
+                    ensure!(is_right, "the video is larger than any that is ever sent");
                     return Ok(self.transform.SetOutputType(0, &output, 0)?);
                 }
             }
@@ -377,15 +393,92 @@ impl Decoder {
             let sample = libraries::sample_of(&buffer)?;
             self.transform.ProcessInput(0, &sample, 0)?;
         }
-        let mut newest = None;
+        let (mut newest, mut changes) = (None, 0);
         loop {
             match process_output(&self.transform)? {
                 Output::Sample(sample) => newest = Some(sample),
-                Output::NewType => self.choose_output()?,
+                Output::NewType => {
+                    changes += 1;
+                    ensure!(changes < 10, "the decoder does not come to an end");
+                    self.choose_output()?;
+                }
                 Output::Nothing => break,
             }
         }
         newest.map(Decoded::new).transpose()
+    }
+}
+
+/// A decoder on a thread of its own.
+///
+/// There are damaged videos that the decoder of Windows never comes back from. Whoever shows a
+/// screen has to be able to take it away again then, instead of waiting forever, too.
+pub struct PatientDecoder {
+    pictures: Sender<Vec<u8>>,
+    results: Receiver<Result<Option<Decoded>>>,
+}
+
+/// The decoder has not come back. Neither has its thread, and nothing can be done about it, so it
+/// is not a good idea to try the same again.
+#[derive(Debug)]
+pub struct Stuck;
+
+impl fmt::Display for Stuck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "its video has stopped the decoder of Windows")
+    }
+}
+
+impl std::error::Error for Stuck {}
+
+impl PatientDecoder {
+    pub fn new(gpu: &Gpu, size: Size) -> Result<Self> {
+        struct Sendable(ID3D11Device);
+        unsafe impl Send for Sendable {} // See `Decoded`.
+        let device = Sendable(gpu.device.clone());
+        let (pictures, inbox) = channel::<Vec<u8>>();
+        let (done, results) = channel();
+        let run = move || {
+            input::raise_thread_priority();
+            let device = device;
+            let start = || -> Result<_> {
+                let media = Media::start()?;
+                Ok((Decoder::new(&device.0, size)?, media))
+            };
+            let (mut decoder, _media) = match start() {
+                Ok(started) => started,
+                Err(e) => return drop(done.send(Err(e))),
+            };
+            let mut result = Ok(None);
+            while done.send(result).is_ok() {
+                let Ok(picture) = inbox.recv() else { break };
+                result = decoder.decode(&picture);
+            }
+        };
+        thread::Builder::new()
+            .name("screen-decoder".into())
+            .spawn(run)?;
+        let decoder = Self { pictures, results };
+        decoder.result()?;
+        Ok(decoder)
+    }
+
+    /// Returns the newest picture that is ready. Fails with `Stuck` if there is no answer.
+    pub fn decode(&mut self, picture: Vec<u8>) -> Result<Option<Decoded>> {
+        self.pictures
+            .send(picture)
+            .context("the decoder has stopped")?;
+        self.result()
+    }
+
+    fn result(&self) -> Result<Option<Decoded>> {
+        /// Even the very first picture takes less than a tenth of this.
+        const TOO_LONG: Duration = Duration::from_secs(5);
+        match self.results.recv_timeout(TOO_LONG) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(Stuck.into()),
+            Err(RecvTimeoutError::Disconnected) => bail!("the decoder has stopped"),
+        }
     }
 }
 

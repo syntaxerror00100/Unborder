@@ -200,6 +200,9 @@ pub enum Video {
     Prepare(Size),
     /// Send the screen from now on, starting with a complete picture. The number comes back with
     /// every picture. Those with an older one were on their way for too long to be shown.
+    ///
+    /// Repeated with the same number now and then while somebody may be looking at the monitors of
+    /// the other device, so that the screen stays on although nobody is using this one.
     Play {
         room: Size,
         visit: u64,
@@ -223,7 +226,8 @@ pub enum Video {
         hot: (i32, i32),
     },
     PointerVisible(bool),
-    /// The screen cannot be captured for the moment, for example while it is locked.
+    /// The screen cannot be captured for the moment. Sent once more if it is locked, because then
+    /// it will take longer.
     Interrupted,
     Failed(String),
     /// Showing its screen is not allowed on that device.

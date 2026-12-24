@@ -7,17 +7,18 @@ use blake2::{Blake2s256, Digest};
 use serde::{Serialize, de::DeserializeOwned};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use std::{
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     net::{Shutdown, TcpStream},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"unborder/1";
 const TAG: usize = 16;
 const MAX_FRAME: usize = u16::MAX as usize;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Whoever takes nothing for this long is gone, or does not want to read.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Identity {
@@ -70,26 +71,59 @@ pub struct Sender {
 }
 
 pub struct Receiver {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Incoming>,
     noise: Arc<StatelessTransportState>,
     nonce: u64,
     frame: Vec<u8>,
     plain: Vec<u8>,
 }
 
+/// The receiving side of a connection. The limit of a socket starts over with every byte that
+/// arrives, so somebody who sends one now and then could keep us waiting forever. A deadline does
+/// not move.
+struct Incoming {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for Incoming {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // Less than a millisecond would mean no limit at all.
+            let left = left.max(Duration::from_millis(1));
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
 impl Link {
-    pub fn connect(stream: TcpStream, me: &Identity) -> Result<Self> {
-        Self::handshake(stream, me, true)
+    /// Everything that is received has to be there by `deadline`, until `set_timeout` is called.
+    pub fn connect(stream: TcpStream, me: &Identity, deadline: Instant) -> Result<Self> {
+        Self::handshake(stream, me, true, deadline)
     }
 
-    pub fn accept(stream: TcpStream, me: &Identity) -> Result<Self> {
-        Self::handshake(stream, me, false)
+    /// The same for a connection that somebody else has opened.
+    pub fn accept(stream: TcpStream, me: &Identity, deadline: Instant) -> Result<Self> {
+        Self::handshake(stream, me, false, deadline)
     }
 
-    fn handshake(mut stream: TcpStream, me: &Identity, initiator: bool) -> Result<Self> {
+    fn handshake(
+        mut stream: TcpStream,
+        me: &Identity,
+        initiator: bool,
+        deadline: Instant,
+    ) -> Result<Self> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let mut incoming = Incoming {
+            stream: stream.try_clone()?,
+            deadline: Some(deadline),
+        };
 
         let builder = builder()
             .local_private_key(&me.private)?
@@ -109,11 +143,11 @@ impl Link {
                 stream.write_all(&frame)?;
             } else {
                 let mut len = [0; 2];
-                stream.read_exact(&mut len)?;
+                incoming.read_exact(&mut len)?;
                 let len = u16::from_le_bytes(len) as usize;
                 let mut frame = [0; 256];
                 ensure!(len <= frame.len(), "oversized handshake");
-                stream.read_exact(&mut frame[..len])?;
+                incoming.read_exact(&mut frame[..len])?;
                 noise.read_message(&frame[..len], &mut buf)?;
             }
         }
@@ -127,14 +161,14 @@ impl Link {
         let noise = Arc::new(noise.into_stateless_transport_mode()?);
         Ok(Self {
             tx: Sender {
-                stream: stream.try_clone()?,
+                stream,
                 noise: noise.clone(),
                 nonce: 0,
                 plain: Vec::new(),
                 frame: Vec::new(),
             },
             rx: Receiver {
-                stream: BufReader::with_capacity(MAX_FRAME + 2, stream),
+                stream: BufReader::with_capacity(MAX_FRAME + 2, incoming),
                 noise,
                 nonce: 0,
                 frame: Vec::new(),
@@ -171,6 +205,12 @@ impl Sender {
     pub fn close(&self) {
         let _ = self.stream.shutdown(Shutdown::Write);
     }
+
+    /// For when sending has failed. Without this, the other end could go on talking to us
+    /// although nothing we say gets there any more.
+    pub fn abort(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
 }
 
 impl Receiver {
@@ -191,8 +231,16 @@ impl Receiver {
         Ok(postcard::from_bytes(&self.plain[..n])?)
     }
 
-    pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        Ok(self.stream.get_ref().set_read_timeout(timeout)?)
+    /// How long the other end may be silent from now on. There is no deadline after this.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+        let incoming = self.stream.get_mut();
+        incoming.deadline = None;
+        Ok(incoming.stream.set_read_timeout(timeout)?)
+    }
+
+    /// Nothing is received after this.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.stream.get_mut().deadline = Some(deadline);
     }
 }
 
@@ -231,13 +279,19 @@ mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
 
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
     fn pair() -> (Link, Link, Identity, Identity) {
         let (a, b) = (Identity::generate(), Identity::generate());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = b.clone();
-        let t = thread::spawn(move || Link::accept(listener.accept().unwrap().0, &server).unwrap());
-        let client = Link::connect(TcpStream::connect(addr).unwrap(), &a).unwrap();
+        let t = thread::spawn(move || {
+            Link::accept(listener.accept().unwrap().0, &server, soon()).unwrap()
+        });
+        let client = Link::connect(TcpStream::connect(addr).unwrap(), &a, soon()).unwrap();
         (client, t.join().unwrap(), a, b)
     }
 
@@ -264,6 +318,24 @@ mod tests {
         let frame = client.tx.frame.clone();
         client.tx.stream.write_all(&frame).unwrap();
         assert!(server.rx.recv::<u32>().is_err());
+    }
+
+    #[test]
+    fn a_byte_now_and_then_does_not_push_back_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream = listener.accept().unwrap().0;
+        let start = Instant::now();
+        let feeding = thread::spawn(move || {
+            // The beginning of a message that would take a long time at this pace.
+            while slow.write_all(&[32]).is_ok() && start.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let deadline = start + Duration::from_millis(400);
+        assert!(Link::accept(stream, &Identity::generate(), deadline).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        feeding.join().unwrap();
     }
 
     #[test]

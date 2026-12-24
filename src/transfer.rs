@@ -1,11 +1,12 @@
 //! Sending and receiving files and large clipboard contents over a bulk link.
 
-use crate::proto::Bulk;
+use crate::{platform, proto::Bulk};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, ErrorKind, Read, Write},
+    iter,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -16,6 +17,13 @@ use std::{
 };
 
 const CHUNK: usize = 60 * 1024;
+/// How many folders can be inside each other. Nobody needs more, and each one makes everything
+/// in it take longer.
+const MAX_DEPTH: usize = 100;
+/// How many files and folders can be next to each other at the top.
+const MAX_TOPS: usize = 10_000;
+/// How many numbers are tried for a name that is taken.
+const MAX_NAMES: usize = 10_000;
 /// Largest clipboard item kept in memory.
 pub const MAX_IN_MEMORY: u64 = 256 * 1024 * 1024;
 
@@ -40,8 +48,13 @@ impl Progress {
         })
     }
 
-    fn advance(&self, bytes: usize) -> Result<()> {
+    fn go_on(&self) -> Result<()> {
         ensure!(!self.stopped.load(Relaxed), "stopped");
+        Ok(())
+    }
+
+    fn advance(&self, bytes: usize) -> Result<()> {
+        self.go_on()?;
         let done = self.done.fetch_add(bytes as u64, Relaxed) + bytes as u64;
         ensure!(done <= self.total, "more data than announced");
         Ok(())
@@ -80,7 +93,7 @@ impl Plan {
                 .file_name()
                 .context("not a file or folder")?
                 .to_string_lossy();
-            plan.add(path, name.to_string())?;
+            plan.add(path, name.to_string(), 0)?;
         }
         let first = paths.first().context("nothing to send")?;
         let first = first.file_name().unwrap_or_default().to_string_lossy();
@@ -91,7 +104,8 @@ impl Plan {
         Ok(plan)
     }
 
-    fn add(&mut self, source: &Path, path: String) -> Result<()> {
+    fn add(&mut self, source: &Path, path: String, depth: usize) -> Result<()> {
+        ensure!(depth <= MAX_DEPTH, "too many folders inside each other");
         let meta = fs::symlink_metadata(source).with_context(|| format!("reading {path}"))?;
         if meta.is_symlink() {
             return Ok(()); // A link could point anywhere, including back at its own folder.
@@ -103,6 +117,7 @@ impl Plan {
                 self.add(
                     &entry.path(),
                     format!("{path}/{}", entry.file_name().to_string_lossy()),
+                    depth + 1,
                 )?;
             }
         } else {
@@ -219,8 +234,10 @@ pub struct Incoming {
     memory: Vec<u8>,
     memory_limit: u64,
     open: Option<OpenFile>,
-    /// Top-level names as sent, and where they ended up.
-    tops: HashMap<String, PathBuf>,
+    /// Top-level folders as sent, and where they ended up.
+    folders: HashMap<String, PathBuf>,
+    /// Everything that has arrived at the top level.
+    tops: Vec<PathBuf>,
 }
 
 struct OpenFile {
@@ -240,25 +257,34 @@ impl Incoming {
             memory: vec![],
             memory_limit,
             open: None,
-            tops: HashMap::new(),
+            folders: HashMap::new(),
+            tops: vec![],
         }
     }
 
+    /// Whether at least some of the files or folders are there.
+    pub fn has_files(&self) -> bool {
+        !self.tops.is_empty()
+    }
+
     pub fn folder(&mut self, path: &str) -> Result<()> {
-        let path = self.resolve(path)?;
-        Ok(fs::create_dir_all(path)?)
+        self.progress.go_on()?;
+        let names = safe_path(path)?;
+        if let [top] = &names[..] {
+            // Two that are called the same can come from different places.
+            self.claim_folder(top)?;
+            return Ok(());
+        }
+        Ok(fs::create_dir_all(self.place(names)?)?)
     }
 
     pub fn file(&mut self, path: &str, size: u64, modified: u64) -> Result<()> {
+        self.progress.go_on()?;
         ensure!(self.open.is_none(), "a file is still open");
-        let path = self.resolve(path)?;
+        ensure!(self.tops.len() < MAX_TOPS, "too many items");
+        let path = self.place(safe_path(path)?)?;
         fs::create_dir_all(path.parent().context("no parent folder")?)?;
-        // Written under another name until complete, so a half-received file is never
-        // mistaken for a whole one.
-        let mut part = path.clone().into_os_string();
-        part.push(".unborder-part");
-        let part = PathBuf::from(part);
-        let file = File::create(&part).with_context(|| format!("creating {}", path.display()))?;
+        let (path, part, file) = create_part(&path)?;
         self.open = Some(OpenFile {
             file,
             part,
@@ -291,46 +317,53 @@ impl Incoming {
         if self.tops.is_empty() {
             return Ok(Received::Bytes(std::mem::take(&mut self.memory)));
         }
-        let mut files: Vec<_> = std::mem::take(&mut self.tops).into_values().collect();
+        let mut files = std::mem::take(&mut self.tops);
         files.sort();
         Ok(Received::Files(files))
     }
 
     fn finish_file_if_complete(&mut self) -> Result<()> {
-        if self.open.as_ref().is_some_and(|o| o.left == 0) {
-            let OpenFile {
-                file,
-                part,
-                path,
-                modified,
-                ..
-            } = self.open.take().expect("checked");
-            if modified > 0 {
-                let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(modified));
-            }
-            drop(file);
-            fs::rename(part, path)?;
+        let Some(open) = self.open.take_if(|open| open.left == 0) else {
+            return Ok(());
+        };
+        platform::mark_as_received(&open.part, &open.path);
+        // The other device can send any number, also one that is not a date.
+        let modified = Duration::from_secs(open.modified);
+        if let Some(modified) = SystemTime::UNIX_EPOCH.checked_add(modified)
+            && open.modified > 0
+        {
+            let _ = open.file.set_modified(modified);
+        }
+        drop(open.file);
+        let path = move_to_unused(&open.part, &open.path)
+            .inspect_err(|_| drop(fs::remove_file(&open.part)))?;
+        if path.parent() == Some(&self.root) {
+            self.tops.push(path);
         }
         Ok(())
     }
 
-    /// Turns a received path into a safe one below our folder. Existing files are never
-    /// overwritten: the top-level name gets a number instead.
-    fn resolve(&mut self, path: &str) -> Result<PathBuf> {
-        let mut parts = path.split('/').map(safe_name);
-        let top = parts.next().context("empty path")?;
-        let top = match self.tops.get(&top) {
-            Some(path) => path.clone(),
-            None => {
-                if self.tops.len() >= 10_000 {
-                    bail!("too many items");
-                }
-                let path = unused_path(&self.root, &top);
-                self.tops.insert(top, path.clone());
-                path
-            }
+    /// Where something goes, below our folder.
+    fn place(&mut self, names: Vec<String>) -> Result<PathBuf> {
+        let (top, rest) = names.split_first().context("empty path")?;
+        if rest.is_empty() {
+            return Ok(self.root.join(top));
+        }
+        let folder = match self.folders.get(top) {
+            Some(folder) => folder.clone(),
+            None => self.claim_folder(top)?,
         };
-        Ok(parts.fold(top, |path, part| path.join(part)))
+        Ok(rest.iter().fold(folder, |path, name| path.join(name)))
+    }
+
+    /// Makes a new folder at the top level that nobody else puts anything into.
+    fn claim_folder(&mut self, name: &str) -> Result<PathBuf> {
+        ensure!(self.tops.len() < MAX_TOPS, "too many items");
+        fs::create_dir_all(&self.root)?;
+        let path = first_unused(&self.root.join(name), |path| fs::create_dir(path))?.0;
+        self.folders.insert(name.to_owned(), path.clone());
+        self.tops.push(path.clone());
+        Ok(path)
     }
 }
 
@@ -379,19 +412,59 @@ fn safe_name(name: &str) -> String {
     }
 }
 
-fn unused_path(root: &Path, name: &str) -> PathBuf {
-    let path = root.join(name);
-    if !path.exists() {
-        return path;
-    }
+/// The harmless names of folders, and of what is in the last one.
+fn safe_path(path: &str) -> Result<Vec<String>> {
+    let names: Vec<String> = path.split('/').take(MAX_DEPTH + 2).map(safe_name).collect();
+    let is_deep = names.len() > MAX_DEPTH + 1;
+    ensure!(!is_deep, "too many folders inside each other");
+    Ok(names)
+}
+
+/// Existing files are never overwritten: the name gets a number instead. Whether one is free only
+/// shows when `claim` takes it. If somebody looked first, another transfer or program could take
+/// it right after that.
+fn first_unused<T>(path: &Path, claim: impl Fn(&Path) -> io::Result<T>) -> Result<(PathBuf, T)> {
+    let name = path.file_name().context("no name")?.to_string_lossy();
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
+        _ => (&*name, String::new()),
     };
-    (2..)
-        .map(|n| root.join(format!("{stem} ({n}){extension}")))
-        .find(|p| !p.exists())
-        .expect("some number is free")
+    let numbered = |n| path.with_file_name(format!("{stem} ({n}){extension}"));
+    for path in iter::once(path.to_owned()).chain((2..MAX_NAMES).map(numbered)) {
+        match claim(&path) {
+            Ok(claimed) => return Ok((path, claimed)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+    bail!("too many files with the same name")
+}
+
+/// Creates the file that everything is written to until it is complete, so that a half-received
+/// one is never mistaken for a whole one.
+fn create_part(path: &Path) -> Result<(PathBuf, PathBuf, File)> {
+    let part_of = |path: &Path| {
+        let mut part = path.to_owned().into_os_string();
+        part.push(".unborder-part");
+        PathBuf::from(part)
+    };
+    let (path, file) = first_unused(path, |path| {
+        if path.exists() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        File::create_new(part_of(path))
+    })?;
+    let part = part_of(&path);
+    Ok((path, part, file))
+}
+
+/// Gives a complete file its name, or a similar one if that has been taken since. Returns it.
+fn move_to_unused(part: &Path, path: &Path) -> Result<PathBuf> {
+    // Moving replaces whatever is there, so there has to be something that is ours.
+    let (path, empty) = first_unused(path, |path| File::create_new(path))?;
+    drop(empty);
+    fs::rename(part, &path).inspect_err(|_| drop(fs::remove_file(&path)))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -468,7 +541,7 @@ mod tests {
         ];
         let mut incoming = Incoming::new(Progress::new(1, String::new(), 0), root.clone(), 0);
         for path in hostile {
-            let resolved = incoming.resolve(path).unwrap();
+            let resolved = incoming.place(safe_path(path).unwrap()).unwrap();
             let rest = resolved.strip_prefix(&root).expect(path);
             assert!(
                 rest.components()
@@ -477,6 +550,95 @@ mod tests {
             );
             assert!(!rest.to_string_lossy().contains(':'));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn receive(incoming: &mut Incoming, path: &str, content: &[u8]) {
+        incoming.file(path, content.len() as u64, 0).unwrap();
+        if !content.is_empty() {
+            incoming.data(content).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_taken_meanwhile_gets_a_number() {
+        let root = temp_dir();
+        let new = || Incoming::new(Progress::new(1, String::new(), 1000), root.clone(), 0);
+        let (mut a, mut b) = (new(), new());
+        a.file("report.txt", 6, 0).unwrap();
+        receive(&mut b, "report.txt", b"from b");
+        // The user saves something under this name while it is on its way.
+        fs::write(root.join("report.txt"), b"my own").unwrap();
+        a.data(b"from a").unwrap();
+        let mut texts: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["from a", "from b", "my own"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn things_that_are_called_the_same_do_not_mix() {
+        let root = temp_dir();
+        let new = || Incoming::new(Progress::new(1, String::new(), 1000), root.clone(), 0);
+        let (mut a, mut b) = (new(), new());
+        for incoming in [&mut a, &mut b] {
+            incoming.folder("photos").unwrap();
+        }
+        receive(&mut a, "photos/1.jpg", b"a");
+        receive(&mut b, "photos/1.jpg", b"b");
+        // Two folders and two files from different places, in one transfer.
+        a.folder("photos").unwrap();
+        receive(&mut a, "photos/1.jpg", b"c");
+        receive(&mut a, "note", b"d");
+        receive(&mut a, "note", b"e");
+        // These are different names only over there.
+        receive(&mut a, "photos/a:b", b"f");
+        receive(&mut a, "photos/A_B", b"g");
+        for (path, content) in [
+            ("photos/1.jpg", "a"),
+            ("photos (2)/1.jpg", "b"),
+            ("photos (3)/1.jpg", "c"),
+            ("note", "d"),
+            ("note (2)", "e"),
+            ("photos (3)/a_b", "f"),
+            ("photos (3)/A_B (2)", "g"),
+        ] {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), content);
+        }
+        let expected = ["note", "note (2)", "photos", "photos (3)"];
+        let expected = expected.map(|name| root.join(name)).to_vec();
+        assert_eq!(a.finish().unwrap(), Received::Files(expected));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn any_date_is_fine() {
+        let root = temp_dir();
+        let mut incoming = Incoming::new(Progress::new(1, String::new(), 0), root.clone(), 0);
+        incoming.file("a.txt", 0, u64::MAX).unwrap();
+        incoming.file("b.txt", 0, 1_000_000_000).unwrap();
+        let modified = fs::metadata(root.join("b.txt")).unwrap().modified();
+        let since = modified.unwrap().duration_since(SystemTime::UNIX_EPOCH);
+        assert_eq!(since.unwrap().as_secs(), 1_000_000_000);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folders_cannot_be_too_deep() {
+        let root = temp_dir();
+        let deep = |levels| vec!["a"; levels].join("/");
+        let mut incoming = Incoming::new(Progress::new(1, String::new(), 0), root.clone(), 0);
+        incoming.folder(&deep(MAX_DEPTH + 1)).unwrap();
+        assert!(incoming.folder(&deep(MAX_DEPTH + 2)).is_err());
+        assert!(incoming.folder(&deep(60_000)).is_err());
+
+        let plan = Plan::new(&[root.join("a")]).unwrap();
+        assert_eq!(plan.items.len(), MAX_DEPTH + 1);
+        fs::create_dir(root.join(deep(MAX_DEPTH + 1)).join("a")).unwrap();
+        assert!(Plan::new(&[root.join("a")]).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

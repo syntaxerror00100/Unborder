@@ -13,13 +13,13 @@ use std::{
         atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::Relaxed},
     },
     thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM},
     Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
     System::{
         LibraryLoader::GetModuleHandleW,
-        Power::{ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         SystemInformation::GetTickCount,
         Threading::{
             GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -317,8 +317,24 @@ pub fn set_pointer(pointer: Pointer) {
                 SetCursorPos(x, y);
                 ShowWindowAsync(cover, SW_HIDE);
             }
+            Pointer::KeepAt(x, y) => {
+                SetCursorPos(x, y);
+            }
         }
     }
+}
+
+/// How long nobody has touched the mouse or the keyboard.
+pub(super) fn idle() -> Duration {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let since = unsafe {
+        GetLastInputInfo(&mut last);
+        GetTickCount().wrapping_sub(last.dwTime)
+    };
+    Duration::from_millis(since as u64)
 }
 
 /// A game or other full-screen program is holding the pointer inside its window.
@@ -412,10 +428,10 @@ fn mouse_record(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
     }
 }
 
-/// Restarts the timers that turn off the screen and put the computer to sleep. Input that
-/// goes to, or comes from, another device does not do that reliably by itself.
-pub fn stay_awake() {
-    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+/// Moves the pointer by one pixel and back, so that the system notices somebody.
+pub(super) fn nudge() {
+    let moves = [1, -1].map(|by| mouse_record(by, 0, 0, MOUSEEVENTF_MOVE));
+    unsafe { SendInput(2, moves.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
 /// With no mouse plugged in, the system hides the pointer even when it is moved by us.

@@ -1,9 +1,12 @@
 //! The graphics card a monitor is connected to, and converting pictures on it.
 
-use super::libraries;
+use super::{camera::Camera, libraries};
 use crate::{geometry::Screen, screen::Size};
 use anyhow::{Context, Result};
-use std::mem::ManuallyDrop;
+use std::{
+    mem::ManuallyDrop,
+    sync::{Arc, Mutex, Weak},
+};
 use windows::{
     Win32::{
         Foundation::{LUID, POINT, RECT},
@@ -11,8 +14,8 @@ use windows::{
             Direct3D11::*,
             Dxgi::{Common::*, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1},
             Gdi::{
-                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, MONITOR_DEFAULTTONEAREST,
-                MonitorFromPoint,
+                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
             },
         },
     },
@@ -26,19 +29,47 @@ pub struct Gpu {
     /// The monitor this was made for. Nothing if it is not connected to any graphics card,
     /// as in a remote session.
     pub output: Option<IDXGIOutput1>,
+    /// Captures the monitor, as long as anybody wants to see it.
+    pub camera: Mutex<Option<Arc<Camera>>>,
+    monitor: HMONITOR,
     adapter: LUID,
 }
 
+/// The device looks after itself, see below, and everything else here can be used on any thread.
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+fn monitor_of(screen: &Screen) -> HMONITOR {
+    let center = POINT {
+        x: screen.x + screen.w / 2,
+        y: screen.y + screen.h / 2,
+    };
+    unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) }
+}
+
 impl Gpu {
+    /// The same one for everybody who captures this screen at the same time.
+    pub fn to_capture(screen: &Screen) -> Result<Arc<Self>> {
+        static LATEST: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+        let mut latest = LATEST.lock().unwrap();
+        let works = |gpu: &Arc<Self>| unsafe {
+            gpu.monitor == monitor_of(screen)
+                && gpu.factory.IsCurrent().as_bool()
+                && gpu.device.GetDeviceRemovedReason().is_ok()
+        };
+        if let Some(gpu) = latest.upgrade().filter(works) {
+            return Ok(gpu);
+        }
+        let gpu = Arc::new(Self::for_screen(screen)?);
+        *latest = Arc::downgrade(&gpu);
+        Ok(gpu)
+    }
+
     /// Uses the graphics card that the monitor is connected to, because only that one can
     /// capture it, and any other would have to copy every picture to it.
     pub fn for_screen(screen: &Screen) -> Result<Self> {
         unsafe {
-            let center = POINT {
-                x: screen.x + screen.w / 2,
-                y: screen.y + screen.h / 2,
-            };
-            let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+            let monitor = monitor_of(screen);
             let factory = libraries::graphics_factory()?;
             let mut first = None::<IDXGIAdapter1>;
             let mut found = None;
@@ -72,6 +103,8 @@ impl Gpu {
                 device,
                 factory,
                 output,
+                camera: Mutex::default(),
+                monitor,
                 adapter: adapter.GetDesc1()?.AdapterLuid,
             })
         }

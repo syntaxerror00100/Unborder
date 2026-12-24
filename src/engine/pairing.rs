@@ -4,14 +4,13 @@
 //! only match when nobody sits in between. After that the devices recognise each other by
 //! their keys and never ask again.
 
-use super::Engine;
+use super::{Engine, Greeting};
 use crate::{
     config::Paired,
     discovery,
-    id::{DeviceId, clean_name},
+    id::{DeviceId, clean_name, random_u64},
     ipc::PairingView,
     log,
-    log::now_ms,
     proto::{PairMsg, Purpose, Reply},
     secure::{Link, commitment, new_nonce, pairing_code},
 };
@@ -23,18 +22,98 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// For the messages that lead to the code. No person is involved in those.
+const EXCHANGE: Duration = Duration::from_secs(5);
 const BROKEN: &str = "The connection was lost.";
+const BUSY: &str = "It is not accepting new devices right now.";
 
-pub struct Pairing {
-    pub view: PairingView,
+struct Pairing {
+    view: PairingView,
     /// Where the user's answer goes, once there is a code to answer about.
     answers: Option<mpsc::Sender<Event>>,
 }
 
-/// After a request from another device that led to nothing, further ones are refused for a
-/// while, and longer each time. Otherwise a stranger could make the window pop up forever.
+/// The pairing that is going on. There is only one at a time, so nobody can flood the user with
+/// requests. Everything that happens to it names it by its id: when it has ended, the next one may
+/// be with a stranger.
 #[derive(Default)]
-pub struct Patience {
+pub struct Pairings {
+    current: Option<Pairing>,
+    /// In here, so that nothing can happen between the end of one and a decision about the next.
+    patience: Patience,
+}
+
+impl Pairings {
+    pub fn view(&self) -> Option<PairingView> {
+        self.current.as_ref().map(|p| p.view.clone())
+    }
+
+    /// Whether another device may ask now.
+    fn is_open(&self) -> bool {
+        self.current.is_none() && !self.patience.is_over()
+    }
+
+    /// Returns the id of the new one.
+    fn begin(&mut self, name: &str, incoming: bool) -> Option<u64> {
+        if incoming {
+            if !self.is_open() {
+                return None;
+            }
+        } else {
+            // The user has not seen a request without a code, so it must not be in their way.
+            let is_unseen = |p: &Pairing| p.view.incoming && p.view.code.is_none();
+            if !self.current.as_ref().is_none_or(is_unseen) {
+                return None;
+            }
+            self.patience = Patience::default();
+        }
+        let id = random_u64();
+        self.current = Some(Pairing {
+            view: PairingView {
+                id,
+                name: name.into(),
+                code: None,
+                incoming,
+                confirmed: false,
+            },
+            answers: None,
+        });
+        Some(id)
+    }
+
+    fn get(&mut self, id: u64) -> Option<&mut Pairing> {
+        self.current.as_mut().filter(|p| p.view.id == id)
+    }
+
+    fn answer(&mut self, id: u64, accept: bool) {
+        let Some(pairing) = self.get(id) else { return };
+        if let Some(answers) = &pairing.answers {
+            drop(answers.send(Event::Here(accept)));
+        } else if !accept && !pairing.view.incoming {
+            self.current = None; // Still connecting.
+        }
+    }
+
+    /// Returns what the user has seen of it last, unless they have cancelled it.
+    fn end(&mut self, id: u64, incoming: bool, was_added: bool) -> Option<PairingView> {
+        let ended = self.current.take_if(|p| p.view.id == id).map(|p| p.view);
+        let had_code = ended.as_ref().is_some_and(|view| view.code.is_some());
+        if was_added {
+            self.patience = Patience::default();
+        } else if incoming || had_code {
+            // The same goes for one that was started here. Somebody could cut the connection and
+            // ask under the same name, right when the user is about to confirm.
+            self.patience.lose();
+        }
+        ended.filter(|_| had_code || !incoming)
+    }
+}
+
+/// After a pairing that led to nothing, requests from other devices are refused for a while, and
+/// longer each time. Otherwise a stranger could make the window pop up forever, or try until the
+/// codes happen to match.
+#[derive(Default)]
+struct Patience {
     failures: u32,
     refuse_until: Option<Instant>,
 }
@@ -75,31 +154,40 @@ impl Engine {
         }
     }
 
-    pub(super) fn answer_pairing(&self, accept: bool) {
-        let mut pairing = self.pairing.lock().unwrap();
-        match pairing.as_ref().map(|p| &p.answers) {
-            Some(Some(answers)) => drop(answers.send(Event::Here(accept))),
-            Some(None) if !accept => *pairing = None, // Still connecting.
-            _ => {}
+    pub(super) fn answer_pairing(&self, id: u64, accept: bool) {
+        self.pairing.lock().unwrap().answer(id, accept);
+        self.refresh();
+    }
+
+    /// For when the window is closed.
+    pub(super) fn cancel_pairing(&self) {
+        let shown = self.pairing.lock().unwrap().view();
+        if let Some(view) = shown {
+            self.answer_pairing(view.id, false);
         }
     }
 
-    fn start_pairing(self: &Arc<Self>, address: SocketAddr, id: Option<DeviceId>, name: String) {
-        *self.patience.lock().unwrap() = Patience::default();
-        if !self.begin_pairing(&name, false) {
+    fn start_pairing(self: &Arc<Self>, address: SocketAddr, to: Option<DeviceId>, name: String) {
+        let Some(id) = self.pairing.lock().unwrap().begin(&name, false) else {
             return;
-        }
+        };
+        self.refresh();
         self.spawn("pair", move |e| {
-            let result = e.open(address, id, Purpose::Pair).map_err(|error| {
+            let result = e.open(address, to, Purpose::Pair).map_err(|error| {
                 log!("pairing: {error:#}");
                 anyhow!("It could not be reached.")
             });
-            let result = result.and_then(|(link, reply)| match reply {
-                Reply::Welcome { name } => e.pair(link, &clean_name(&name), address, false),
+            let result = result.and_then(|(mut link, reply)| match reply {
+                Reply::Welcome { name } => {
+                    let is_wanted = e.pairing.lock().unwrap().get(id).is_some();
+                    ensure!(is_wanted, "cancelled"); // Do not bother anybody over there.
+                    let code = ask_for_code(&mut link)?;
+                    e.pair(id, link, code, &clean_name(&name), address, false)
+                }
                 Reply::WrongVersion => bail!("It uses a different version of Unborder."),
-                _ => bail!("It is not accepting new devices right now."),
+                _ => bail!(BUSY),
             });
-            e.end_pairing(result, &name);
+            e.end_pairing(id, false, result, &name);
         });
     }
 
@@ -109,70 +197,60 @@ impl Engine {
         welcome: Reply,
         name: String,
         address: SocketAddr,
+        greeting: Greeting,
     ) -> Result<()> {
-        let closed =
-            !self.config().settings.discoverable || self.patience.lock().unwrap().is_over();
-        if closed || !self.begin_pairing(&name, true) {
+        let is_open = self.config().settings.discoverable && self.pairing.lock().unwrap().is_open();
+        if !is_open {
             return link.tx.send(&Reply::Refused);
         }
-        let result = link
-            .tx
-            .send(&welcome)
-            .and_then(|_| self.pair(link, &name, address, true));
-        match result {
-            Ok(true) => *self.patience.lock().unwrap() = Patience::default(),
-            _ => self.patience.lock().unwrap().lose(),
-        }
-        self.end_pairing(result, &name);
+        link.tx.send(&welcome)?;
+        // Whoever stops here has learned nothing, and is not in the way of anybody else. From the
+        // next message on, they know what the code will be, so it counts as an attempt.
+        let PairMsg::Commit(commit) = link.rx.recv().context(BROKEN)? else {
+            bail!(BROKEN)
+        };
+        let Some(id) = self.pairing.lock().unwrap().begin(&name, true) else {
+            return link.tx.send(&PairMsg::Decline);
+        };
+        drop(greeting);
+        let result = answer_for_code(&mut link, commit)
+            .and_then(|code| self.pair(id, link, code, &name, address, true));
+        self.end_pairing(id, true, result, &name);
         Ok(())
     }
 
-    /// Only one pairing at a time, so nobody can flood the user with requests.
-    fn begin_pairing(&self, name: &str, incoming: bool) -> bool {
-        {
-            let mut pairing = self.pairing.lock().unwrap();
-            if pairing.is_some() {
-                return false;
-            }
-            let view = PairingView {
-                name: name.into(),
-                code: None,
-                incoming,
-                confirmed: false,
-            };
-            *pairing = Some(Pairing {
-                view,
-                answers: None,
-            });
-        }
-        self.refresh();
-        true
-    }
-
-    fn end_pairing(&self, result: Result<bool>, name: &str) {
-        let cancelled = self.pairing.lock().unwrap().take().is_none();
+    fn end_pairing(&self, id: u64, incoming: bool, result: Result<bool>, name: &str) {
+        let was_added = matches!(result, Ok(true));
+        let seen = self
+            .pairing
+            .lock()
+            .unwrap()
+            .end(id, incoming, was_added)
+            .is_some();
         if let Err(e) = result {
             log!("pairing with {name}: {e:#}");
-            if !cancelled {
+            if seen {
                 self.notice(format!("{name} was not added. {e}"));
             }
         }
         self.refresh();
     }
 
-    /// Returns whether the device was added. Declining here is not an error.
+    /// Shows the code and waits for both answers. Returns whether the device was added. Declining
+    /// here is not an error.
     fn pair(
         self: &Arc<Self>,
+        id: u64,
         mut link: Link,
+        code: String,
         name: &str,
         address: SocketAddr,
         incoming: bool,
     ) -> Result<bool> {
-        let code = agree_on_code(&mut link, incoming)?;
         let (answers, events) = mpsc::channel();
         {
             let mut pairing = self.pairing.lock().unwrap();
-            let pairing = pairing.as_mut().context("cancelled")?;
+            let pairing = pairing.get(id).context("cancelled")?;
             pairing.view.name = name.into();
             pairing.view.code = Some(code);
             pairing.answers = Some(answers.clone());
@@ -180,7 +258,7 @@ impl Engine {
         self.refresh();
         self.show_window();
 
-        link.rx.set_timeout(Some(TIMEOUT))?;
+        link.rx.set_deadline(Instant::now() + TIMEOUT + EXCHANGE);
         let (peer, mut tx, mut rx) = (link.peer, link.tx, link.rx);
         self.spawn("pair-answer", move |_| {
             while let Ok(message) = rx.recv() {
@@ -200,7 +278,7 @@ impl Engine {
                     if !here {
                         here = true;
                         tx.send(&PairMsg::Accept).context(BROKEN)?;
-                        if let Some(pairing) = self.pairing.lock().unwrap().as_mut() {
+                        if let Some(pairing) = self.pairing.lock().unwrap().get(id) {
                             pairing.view.confirmed = true;
                         }
                         self.refresh();
@@ -242,7 +320,7 @@ impl Engine {
             );
             config.layout.add(self.identity.id, id);
             if decides {
-                config.layout.rev = now_ms();
+                config.layout.touch();
             }
             config.save();
             config.layout.clone()
@@ -253,32 +331,35 @@ impl Engine {
     }
 }
 
-/// Runs the exchange described in `secure::commitment`.
-fn agree_on_code(link: &mut Link, incoming: bool) -> Result<String> {
+/// Runs the exchange described in `secure::commitment`, on the device that started this.
+fn ask_for_code(link: &mut Link) -> Result<String> {
     let mine = new_nonce();
-    if incoming {
-        let PairMsg::Commit(commit) = link.rx.recv().context(BROKEN)? else {
-            bail!(BROKEN)
-        };
-        link.tx.send(&PairMsg::Nonce(mine)).context(BROKEN)?;
-        let PairMsg::Reveal(theirs) = link.rx.recv().context(BROKEN)? else {
-            bail!(BROKEN)
-        };
-        ensure!(
-            commitment(&theirs) == commit,
-            "The connection was tampered with."
-        );
-        Ok(pairing_code(&link.fingerprint, &theirs, &mine))
-    } else {
-        link.tx
-            .send(&PairMsg::Commit(commitment(&mine)))
-            .context(BROKEN)?;
-        let PairMsg::Nonce(theirs) = link.rx.recv().context(BROKEN)? else {
-            bail!(BROKEN)
-        };
-        link.tx.send(&PairMsg::Reveal(mine)).context(BROKEN)?;
-        Ok(pairing_code(&link.fingerprint, &mine, &theirs))
-    }
+    link.rx.set_deadline(Instant::now() + EXCHANGE);
+    link.tx
+        .send(&PairMsg::Commit(commitment(&mine)))
+        .context(BROKEN)?;
+    let theirs = match link.rx.recv().context(BROKEN)? {
+        PairMsg::Nonce(theirs) => theirs,
+        PairMsg::Decline => bail!(BUSY), // Somebody else was faster.
+        _ => bail!(BROKEN),
+    };
+    link.tx.send(&PairMsg::Reveal(mine)).context(BROKEN)?;
+    Ok(pairing_code(&link.fingerprint, &mine, &theirs))
+}
+
+/// The same on the other device, after the first message.
+fn answer_for_code(link: &mut Link, commit: [u8; 32]) -> Result<String> {
+    let mine = new_nonce();
+    link.rx.set_deadline(Instant::now() + EXCHANGE);
+    link.tx.send(&PairMsg::Nonce(mine)).context(BROKEN)?;
+    let PairMsg::Reveal(theirs) = link.rx.recv().context(BROKEN)? else {
+        bail!(BROKEN)
+    };
+    ensure!(
+        commitment(&theirs) == commit,
+        "The connection was tampered with."
+    );
+    Ok(pairing_code(&link.fingerprint, &theirs, &mine))
 }
 
 /// Accepts "192.168.1.20" and "192.168.1.20:47630".
@@ -300,5 +381,63 @@ mod tests {
         assert_eq!(parse_address("10.0.0.5").unwrap().port(), discovery::PORT);
         assert_eq!(parse_address("10.0.0.5:99").unwrap().port(), 99);
         assert_eq!(parse_address("my-laptop"), None);
+    }
+
+    /// Whether the user's answer has arrived there.
+    fn show(pairings: &mut Pairings, id: u64) -> mpsc::Receiver<Event> {
+        let (answers, events) = mpsc::channel();
+        let pairing = pairings.get(id).unwrap();
+        pairing.view.code = Some("123456".into());
+        pairing.answers = Some(answers);
+        events
+    }
+
+    #[test]
+    fn an_answer_is_never_taken_for_another_request() {
+        let mut pairings = Pairings::default();
+        let first = pairings.begin("laptop", false).unwrap();
+        drop(show(&mut pairings, first));
+        assert!(pairings.end(first, false, false).is_some());
+        // Whoever has cut the connection cannot take its place at once,
+        assert!(!pairings.is_open());
+        assert_eq!(pairings.begin("laptop", true), None);
+        // and if they come later, the answer to the first one is not theirs.
+        pairings.patience = Patience::default();
+        let second = pairings.begin("laptop", true).unwrap();
+        let events = show(&mut pairings, second);
+        pairings.answer(first, true);
+        assert!(events.try_recv().is_err());
+        pairings.answer(second, true);
+        assert!(matches!(events.try_recv(), Ok(Event::Here(true))));
+    }
+
+    #[test]
+    fn a_pairing_that_was_cancelled_does_not_end_the_next_one() {
+        let mut pairings = Pairings::default();
+        let first = pairings.begin("laptop", false).unwrap();
+        pairings.answer(first, false);
+        let second = pairings.begin("desk", false).unwrap();
+        assert_eq!(pairings.end(first, false, false), None);
+        assert!(pairings.get(second).is_some());
+        assert!(pairings.end(second, false, false).is_some());
+        assert!(pairings.is_open(), "nobody has seen a code");
+    }
+
+    #[test]
+    fn a_request_without_a_code_is_not_in_the_way() {
+        let mut pairings = Pairings::default();
+        let stranger = pairings.begin("stranger", true).unwrap();
+        assert_eq!(pairings.begin("another", true), None);
+        pairings.answer(stranger, false);
+        assert!(pairings.get(stranger).is_some(), "the user has not seen it");
+        let own = pairings.begin("laptop", false).unwrap();
+        assert_eq!(pairings.end(stranger, true, false), None);
+        assert!(pairings.get(own).is_some());
+        assert!(
+            pairings.patience.is_over(),
+            "it was an attempt all the same"
+        );
+        drop(show(&mut pairings, own));
+        assert_eq!(pairings.begin("desk", false), None, "one at a time");
     }
 }

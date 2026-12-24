@@ -1,19 +1,55 @@
 //! A small log file for troubleshooting. Never log keys, clipboard contents or typed text.
 
-use std::{fs::File, io::Write, path::Path, sync::Mutex, time::SystemTime};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
+};
 
-static FILE: Mutex<Option<File>> = Mutex::new(None);
+/// Devices that are not paired can cause entries, too, so this must not grow forever.
+const MAX_BYTES: usize = 1 << 20;
 
-/// Starts a new log, keeping the previous one.
+static LOG: Mutex<Option<Log>> = Mutex::new(None);
+
+struct Log {
+    file: File,
+    written: usize,
+    dir: PathBuf,
+}
+
+impl Log {
+    /// Starts a new file, keeping the previous one.
+    fn new(dir: &Path) -> Option<Self> {
+        let path = dir.join("unborder.log");
+        let _ = fs::rename(&path, dir.join("unborder.previous.log"));
+        Some(Self {
+            file: File::create(path).ok()?,
+            written: 0,
+            dir: dir.to_owned(),
+        })
+    }
+
+    fn write(&mut self, line: &str) {
+        self.written += line.len();
+        let _ = self.file.write_all(line.as_bytes());
+    }
+}
+
 pub fn start(dir: &Path) {
-    let path = dir.join("unborder.log");
-    let _ = std::fs::rename(&path, dir.join("unborder.previous.log"));
-    *FILE.lock().unwrap() = File::create(path).ok();
+    *LOG.lock().unwrap() = Log::new(dir);
 }
 
 pub fn write(line: std::fmt::Arguments) {
-    if let Some(file) = FILE.lock().unwrap().as_mut() {
-        let _ = writeln!(file, "{} {line}", now_ms());
+    let mut log = LOG.lock().unwrap();
+    if let Some(full) = log.take_if(|log| log.written >= MAX_BYTES) {
+        let dir = full.dir.clone();
+        drop(full); // Files that are open cannot be renamed.
+        *log = Log::new(&dir);
+    }
+    if let Some(log) = log.as_mut() {
+        log.write(&format!("{} {line}\n", now_ms()));
     }
 }
 
@@ -27,4 +63,29 @@ pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_does_not_grow_forever() {
+        let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", crate::id::random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        start(&dir);
+        let line = "x".repeat(1000);
+        for _ in 0..3 * MAX_BYTES / line.len() {
+            write(format_args!("{line}"));
+        }
+        *LOG.lock().unwrap() = None;
+        let sizes = ["unborder.log", "unborder.previous.log"]
+            .map(|name| fs::metadata(dir.join(name)).unwrap().len() as usize);
+        assert!(
+            sizes.iter().all(|size| *size < MAX_BYTES + 2000),
+            "{sizes:?}"
+        );
+        assert!(sizes[1] >= MAX_BYTES, "the previous one is kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

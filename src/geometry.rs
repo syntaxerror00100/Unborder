@@ -29,8 +29,8 @@ impl Screen {
     pub fn is_valid(&self) -> bool {
         (1..=65_536).contains(&self.w)
             && (1..=65_536).contains(&self.h)
-            && self.x.abs() <= 1_000_000
-            && self.y.abs() <= 1_000_000
+            && self.x.unsigned_abs() <= 1_000_000
+            && self.y.unsigned_abs() <= 1_000_000
             && (0.25..=10.0).contains(&self.scale)
     }
 
@@ -47,10 +47,11 @@ impl Screen {
     fn bottom(&self) -> f64 {
         (self.y + self.h - 1) as f64
     }
-    fn contains(&self, (x, y): Point) -> bool {
+    pub fn contains(&self, (x, y): Point) -> bool {
         x >= self.left() && x < self.right() + 1.0 && y >= self.top() && y < self.bottom() + 1.0
     }
-    fn clamp(&self, (x, y): Point) -> Point {
+    /// The nearest point that is on it.
+    pub fn clamp(&self, (x, y): Point) -> Point {
         (
             x.clamp(self.left(), self.right()),
             y.clamp(self.top(), self.bottom()),
@@ -261,6 +262,11 @@ mod tests {
             }
             .is_valid()
         );
+        // There is no positive number for this one.
+        for (x, y) in [(i32::MIN, 0), (0, i32::MIN)] {
+            let screens = vec![screen(x, y, 10, 10)];
+            assert!(!Desktop { screens }.is_valid());
+        }
         let nan = Screen {
             scale: f32::NAN,
             ..screen(0, 0, 10, 10)
