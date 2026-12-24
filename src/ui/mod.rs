@@ -1,4 +1,5 @@
-//! The window. It only shows the engine's `View` and sends back `Command`s.
+//! The window. It only shows the engine's `View` and sends back `Command`s, and looks for a newer
+//! version.
 
 mod desk;
 mod raster;
@@ -10,6 +11,7 @@ use crate::{
     geometry::Side,
     id::DeviceId,
     ipc::{self, Command, DeviceView, PairingView, ToWindow, TransferView, View},
+    update::{self, Version},
 };
 use anyhow::Result;
 use egui::{
@@ -47,7 +49,11 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
         settings_open: false,
         address: None,
         dropped: None,
+        newer: Default::default(),
     };
+    if window.view.lock().unwrap().settings.look_for_updates {
+        window.look_for_updates(&ctx);
+    }
 
     let (shared, context) = (window.view.clone(), ctx.clone());
     thread::spawn(move || {
@@ -87,6 +93,8 @@ struct Window {
     name: String,
     /// Files waiting for the user to choose where they go.
     dropped: Option<Vec<PathBuf>>,
+    /// A version that is newer than this one, once it is known.
+    newer: Arc<Mutex<Option<Version>>>,
 }
 
 impl Window {
@@ -122,6 +130,14 @@ impl Window {
         let _ = ipc::write_line(&mut self.commands.lock().unwrap(), &command);
     }
 
+    fn look_for_updates(&self, ctx: &Context) {
+        let (newer, context) = (self.newer.clone(), ctx.clone());
+        thread::spawn(move || {
+            *newer.lock().unwrap() = update::find();
+            context.request_repaint();
+        });
+    }
+
     fn header(&mut self, ui: &mut Ui, view: &View) {
         let p = theme::palette(ui.ctx());
         Panel::top("header")
@@ -145,6 +161,14 @@ impl Window {
                         if theme::quiet_button(ui, label).clicked() || escape {
                             self.settings_open = !self.settings_open;
                             self.name = view.name.clone();
+                        }
+                        let newer = *self.newer.lock().unwrap();
+                        if let Some(version) = newer.filter(|_| view.settings.look_for_updates) {
+                            if theme::quiet_button(ui, "Download").clicked() {
+                                update::show_page();
+                            }
+                            let text = format!("Version {version} is available");
+                            ui.label(theme::muted(ui, text));
                         }
                     });
                 });
@@ -436,7 +460,16 @@ impl Window {
                         "Let other computers show this screen",
                         "Your connected devices can see it at any time, also if their pointer is not here.",
                     );
+                    theme::toggle(
+                        ui,
+                        &mut s.look_for_updates,
+                        "Look for new versions",
+                        "Asks GitHub when you open this window. Nothing is installed by itself.",
+                    );
                     if s != view.settings {
+                        if s.look_for_updates && !view.settings.look_for_updates {
+                            self.look_for_updates(ui.ctx());
+                        }
                         // Show the change right away; the engine confirms it a moment later.
                         self.view.lock().unwrap().settings = s.clone();
                         self.send(Command::Change(s));

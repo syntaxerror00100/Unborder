@@ -27,6 +27,8 @@ pub struct Settings {
     /// Let paired devices show this device's screen. Has to be allowed explicitly, because
     /// nothing here tells that somebody is looking.
     pub share_screen: bool,
+    /// Ask on the internet whether there is a newer version when the window opens.
+    pub look_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             discoverable: true,
             start_at_sign_in: true,
             share_screen: false,
+            look_for_updates: true,
         }
     }
 }

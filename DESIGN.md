@@ -7,7 +7,7 @@ There is one program with two roles.
 - `unborder.exe --background` watches input, keeps the connections, and shows the icon in
   the notification area. It is what runs all day, so it is small: about 3 MB of memory and
   no processor time while nothing happens.
-- `unborder.exe` shows the window. It is a separate process that only displays what the
+- `unborder.exe` shows the window. It is a separate process that displays what the
   background process tells it and sends back what the user clicked. A problem in the window
   cannot interrupt the mouse. They talk over a local connection, protected by a token that
   only the same user can read.
@@ -36,6 +36,7 @@ have the background process fetch files for it that only administrators may see.
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
 | `ui/` | The window. |
+| `update.rs` | Finds out whether there is a newer version. |
 
 ## Pairing
 
@@ -217,10 +218,24 @@ The window is drawn by the processor (`ui/raster.rs`), not the graphics card. It
 only redrawn when something changes. Using the graphics card would take hundreds of megabytes
 of memory, and leaves the window empty on computers without a suitable driver.
 
+## New versions
+
+When the window opens, it asks for `releases/latest` on GitHub. The answer is the address of the
+latest release, which ends with its version, so there is nothing to download and nothing to tell
+but the name of the program. If that version is newer, the window says so next to **Settings**. If
+there is no answer, it says nothing.
+
+This is the only thing that uses the internet. The window does it by itself, because the background
+process may run as administrator. The button opens a fixed address in the browser, and nothing from
+the answer except the three numbers is ever used.
+
+So the tag of a release has to be `v` and the version in `Cargo.toml`, such as `v0.3.0`. Drafts and
+pre-releases do not count.
+
 ## Supporting another operating system
 
 1. Add a folder next to `src/platform/windows` with the same public functions: `input`, `power`,
-   `clipboard`, `drag`, `screen`, and the small ones from `mod.rs` and `shell.rs`.
+   `clipboard`, `drag`, `screen`, `web`, and the small ones from `mod.rs` and `shell.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`

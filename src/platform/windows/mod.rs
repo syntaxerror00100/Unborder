@@ -4,6 +4,7 @@ pub mod input;
 pub mod power;
 pub mod screen;
 mod shell;
+pub mod web;
 
 pub use shell::*;
 

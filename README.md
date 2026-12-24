@@ -3,7 +3,7 @@
 One mouse, one keyboard and one clipboard across all your computers.
 
 Push the pointer past the edge of one screen and it continues on the next computer. The
-keyboard goes with it. Copy on one computer, paste on another. Nothing goes through the
+keyboard goes with it. Copy on one computer, paste on another. None of that goes through the
 internet, and there is no account.
 
 [Download it, or try it out on the website](https://syntaxerror00100.github.io/Unborder/).
@@ -17,6 +17,16 @@ Run `Unborder-setup.exe` on each computer, on Windows 10 (version 1809) or later
 Unborder starts when you sign in and lives in the notification area, near the clock. Closing
 the window does not stop it. To do that, right-click the icon and choose **Quit**. The
 installer also allows Unborder through the firewall.
+
+### New versions
+
+When you open the window, Unborder asks GitHub whether there is a newer version. If there is, the
+top of the window says so, and **Download** opens its page. Run the installer from there on each
+computer, over the old version. Your connected computers and settings are kept.
+
+Nothing is downloaded or installed by itself, and Unborder does not use the internet for anything
+else. GitHub sees your IP address, like any website you visit, and the name of the program. To turn
+this off, open **Settings** and turn off **Look for new versions**.
 
 ## Connect two computers
 
@@ -89,8 +99,8 @@ laptop's screen until you unpin it. While the laptop is off, locked or out of re
 is yours as usual.
 
 As long as the monitors of your computer are on, the laptop's screen does not turn itself off, and
-the laptop does not lock itself. That ends soon after you lock your computer. For this, install the
-same version of Unborder on the laptop, too.
+the laptop does not lock itself. That ends soon after you lock your computer. For this, both
+computers need Unborder 0.3.0 or later.
 
 ## Limits
 

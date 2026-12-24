@@ -18,3 +18,4 @@ pub mod screen;
 pub mod secure;
 pub mod transfer;
 pub mod ui;
+pub mod update;

@@ -225,12 +225,21 @@ pub fn lock_screen() {
 
 pub fn open_folder(path: &Path) {
     let _ = std::fs::create_dir_all(path);
-    let path = wide(&path.to_string_lossy());
+    open("explore", &path.to_string_lossy());
+}
+
+/// Shows a website in the user's browser.
+pub fn open_page(url: &str) {
+    open("open", url);
+}
+
+fn open(how: &str, what: &str) {
+    let (how, what) = (wide(how), wide(what));
     unsafe {
         ShellExecuteW(
             null_mut(),
-            wide("explore").as_ptr(),
-            path.as_ptr(),
+            how.as_ptr(),
+            what.as_ptr(),
             null(),
             null(),
             SW_SHOWNORMAL,
