@@ -7,7 +7,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Mutex, Once,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicU8, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -80,7 +80,7 @@ pub(super) fn show_to_other() {
         return; // Others can ask as often as they like, but that changes nothing.
     }
     stay_awake();
-    if !is_screen_on() {
+    if display() != Display::On {
         input::nudge(); // Staying awake does not turn it on, but input does.
     }
     *asked = Some(Instant::now());
@@ -123,16 +123,27 @@ pub(super) fn is_unlocked() -> bool {
     }
 }
 
-/// Whether the monitors of this device are on, as far as the system has told. The first answer is
-/// only a guess.
+/// Whether the monitors of this device are on, also if they are about to turn off.
 pub(super) fn is_screen_on() -> bool {
-    static IS_ON: AtomicBool = AtomicBool::new(true);
+    display() != Display::Off
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Display {
+    Off,
+    On,
+    /// About to turn off. There may not be any pictures of it any more.
+    Dimmed,
+}
+
+/// As far as the system has told. The first answer is only a guess.
+fn display() -> Display {
+    static STATE: AtomicU8 = AtomicU8::new(1);
     static ASK: Once = Once::new();
     unsafe extern "system" fn told(_: *const c_void, kind: u32, setting: *const c_void) -> u32 {
         if kind == PBT_POWERSETTINGCHANGE && !setting.is_null() {
-            // Off, on or dimmed.
             let state = unsafe { (*setting.cast::<POWERBROADCAST_SETTING>()).Data[0] };
-            IS_ON.store(state != 0, Relaxed);
+            STATE.store(state, Relaxed);
         }
         0
     }
@@ -149,7 +160,11 @@ pub(super) fn is_screen_on() -> bool {
             log!("the system does not tell whether the screen is on: {error}");
         }
     });
-    IS_ON.load(Relaxed)
+    match STATE.load(Relaxed) {
+        0 => Display::Off,
+        1 => Display::On,
+        _ => Display::Dimmed,
+    }
 }
 
 #[cfg(test)]

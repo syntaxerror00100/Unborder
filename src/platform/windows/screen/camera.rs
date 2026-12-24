@@ -168,6 +168,7 @@ impl Camera {
     fn start(gpu: &Gpu, size: Size) -> Result<Self> {
         let output = gpu.output.as_ref();
         let output = output.context("the screen is not connected to a graphics card")?;
+        let privacy = viewer::OutOfPicture::new()?;
         let duplication = match unsafe { output.DuplicateOutput(&gpu.device) } {
             // There is still an older one here, which is just about to end.
             Err(e) if e.code() == E_INVALIDARG => Err(lost()),
@@ -193,7 +194,7 @@ impl Camera {
             context: gpu.context.clone(),
             size,
             picture: gpu.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM)?,
-            _privacy: viewer::OutOfPicture::new(),
+            _privacy: privacy,
         })
     }
 

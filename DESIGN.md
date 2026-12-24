@@ -156,6 +156,9 @@ It is always the main screen, because the user does not expect others to see ano
 screen of a third device is shown on it, that one has not agreed to be passed on. So its window is
 left out of the picture for as long as anybody watches, and if it is pinned there, nothing is sent.
 
+Shortly before Windows turns the monitors off, it dims them, and there may be no pictures of the
+screen any more. So that has to end, too, when somebody wants to see it.
+
 The video comes from another device, and the decoder of Windows was not made for videos that want to
 do harm: some of them keep it busy forever. It has a thread of its own, and if it does not answer
 for five seconds, the screen is taken away and that device is not shown again until the next start.
@@ -233,6 +236,11 @@ With only one monitor there is nothing to choose, and no menu.
 
 The system libraries for this are loaded when they are first needed. Some editions of Windows
 do not have all of them, and Unborder has to start there, too.
+
+All libraries have to come from the system's own folder. Windows would look next to the program
+first, where somebody could have put one with the same name, and Unborder may run as administrator.
+Those that it starts with are listed in `assets/unborder.manifest`. `tests/libraries.rs` tells which
+ones are missing there.
 
 ## Clipboard
 

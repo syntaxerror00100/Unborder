@@ -545,9 +545,14 @@ fn viewer_in_corner(gpu: &Gpu) -> Viewer {
     let (link, requests) = channel();
     let viewer = Viewer::open(corner(), link, |e, _| panic!("{e}"), || ()).unwrap();
     viewer.follow(None, true);
+    let start = Instant::now();
     let visit = loop {
-        if let Video::Play { visit, .. } = requests.recv_timeout(Duration::from_secs(3)).unwrap() {
-            break visit;
+        // It does not ask for anything while nobody is here. An earlier test may have asked for
+        // this screen, which does not count as somebody.
+        super::super::input::nudge();
+        match requests.recv_timeout(Duration::from_millis(500)) {
+            Ok(Video::Play { visit, .. }) => break visit,
+            _ => assert!(start.elapsed() < Duration::from_secs(5), "it does not ask"),
         }
     };
     let mut encoder = Encoder::new(gpu, SIZE, 60).unwrap();
@@ -589,8 +594,11 @@ fn others_do_not_see_the_screens_that_are_shown_here() {
     let at = (area.x + White::AT.0, area.y + White::AT.1);
     let viewer = viewer_in_corner(&gpu);
     assert_eq!(pixel(at.0, at.1), [0, 0, 0], "it is shown here");
-    let color = seen_by_others(&gpu, at);
-    assert!(is_white(color), "others see what is behind it: {color:?}");
+    // Not even in the very first picture, which shows what was there before anybody watched.
+    let colors: Vec<_> = (0..12).map(|_| seen_by_others(&gpu, at)).collect();
+    println!("others see {colors:?}");
+    let is_hidden = colors.iter().all(|color| is_white(*color));
+    assert!(is_hidden, "others see what is behind it");
     thread::sleep(Duration::from_millis(100));
     let color = pixel(at.0, at.1);
     assert_eq!(color, [0, 0, 0], "the user can take pictures of it");

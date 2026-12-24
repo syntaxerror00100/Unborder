@@ -29,8 +29,8 @@ impl Screen {
     pub fn is_valid(&self) -> bool {
         (1..=65_536).contains(&self.w)
             && (1..=65_536).contains(&self.h)
-            && self.x.abs() <= 1_000_000
-            && self.y.abs() <= 1_000_000
+            && self.x.unsigned_abs() <= 1_000_000
+            && self.y.unsigned_abs() <= 1_000_000
             && (0.25..=10.0).contains(&self.scale)
     }
 
@@ -262,6 +262,11 @@ mod tests {
             }
             .is_valid()
         );
+        // There is no positive number for this one.
+        for (x, y) in [(i32::MIN, 0), (0, i32::MIN)] {
+            let screens = vec![screen(x, y, 10, 10)];
+            assert!(!Desktop { screens }.is_valid());
+        }
         let nan = Screen {
             scale: f32::NAN,
             ..screen(0, 0, 10, 10)

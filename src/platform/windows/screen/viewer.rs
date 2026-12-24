@@ -46,7 +46,9 @@ use windows::{
     },
     core::{Interface, PCWSTR, w},
 };
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+};
 
 /// The pointer can move much more often than a monitor can show.
 const DRAW_EVERY: Duration = Duration::from_millis(4);
@@ -111,34 +113,46 @@ static WINDOWS: Mutex<(Vec<isize>, usize)> = Mutex::new((vec![], 0));
 pub struct OutOfPicture(());
 
 impl OutOfPicture {
-    pub fn new() -> Self {
-        change_windows(|_, cameras| *cameras += 1);
-        Self(())
+    /// Has to be there before the first picture is taken.
+    pub fn new() -> Result<Self> {
+        let changed = change_windows(|_, cameras| *cameras += 1);
+        let this = Self(());
+        if changed? > 0 {
+            // They are gone from what others see when the system has put the screen together again.
+            unsafe { DwmFlush() };
+        }
+        Ok(this)
     }
 }
 
 impl Drop for OutOfPicture {
     fn drop(&mut self) {
-        change_windows(|_, cameras| *cameras -= 1);
+        let _ = change_windows(|_, cameras| *cameras -= 1);
     }
 }
 
-/// Otherwise they can be captured as usual, so that the user can take pictures of them.
-fn change_windows(change: impl FnOnce(&mut Vec<isize>, &mut usize)) {
+/// Otherwise they can be captured as usual, so that the user can take pictures of them. Returns how
+/// many of them can be seen here now, and fails if one of them could be seen by others.
+fn change_windows(change: impl FnOnce(&mut Vec<isize>, &mut usize)) -> Result<usize> {
     let mut both = WINDOWS.lock().unwrap();
     let (windows, cameras) = &mut *both;
     change(windows, cameras);
+    let mut visible = 0;
+    let mut result = Ok(());
     for window in windows {
         let window = HWND(*window as _);
         unsafe {
+            visible += IsWindowVisible(window).as_bool() as usize;
             if *cameras == 0 {
                 let _ = SetWindowDisplayAffinity(window, WDA_NONE);
             } else if SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE).is_err() {
                 // Older versions of Windows can only make them black.
-                let _ = SetWindowDisplayAffinity(window, WDA_MONITOR);
+                result = result.and(SetWindowDisplayAffinity(window, WDA_MONITOR));
             }
         }
     }
+    result.context("the screen of another computer cannot be left out of the picture")?;
+    Ok(visible)
 }
 
 struct Wake(HANDLE);
@@ -553,8 +567,9 @@ impl Window {
                 (&raw const no_animation).cast(),
                 size_of_val(&no_animation) as u32,
             );
-            change_windows(|windows, _| windows.push(handle.0 as isize));
-            Ok(Self { handle, area })
+            let this = Self { handle, area };
+            change_windows(|windows, _| windows.push(handle.0 as isize))?;
+            Ok(this)
         }
     }
 
@@ -615,7 +630,8 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        change_windows(|windows, _| windows.retain(|window| *window != self.handle.0 as isize));
+        let is_other = |window: &isize| *window != self.handle.0 as isize;
+        let _ = change_windows(|windows, _| windows.retain(is_other));
         let _ = unsafe { DestroyWindow(self.handle) };
     }
 }
