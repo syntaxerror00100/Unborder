@@ -8,8 +8,9 @@
 use super::{Engine, VideoLink};
 use crate::{
     config::{Config, Show},
-    geometry::{Screen, Side},
+    geometry::Screen,
     id::{DeviceId, random_u64},
+    layout::Layout,
     log,
     menu::{Part, Visitor},
     pins,
@@ -18,7 +19,7 @@ use crate::{
         screen::{Source, Viewer, monitors},
     },
     proto::{Button, Msg, Purpose, Reply, Video},
-    screen::{Assembler, Item, Monitor, choose_monitor},
+    screen::{Assembler, Item},
     secure::Link,
 };
 use anyhow::{Context, Result, ensure};
@@ -242,78 +243,32 @@ impl Engine {
     pub(super) fn set_show(self: &Arc<Self>, id: DeviceId, show: Option<Show>) {
         {
             let mut config = self.config();
+            let (me, monitors) = (self.identity.id, self.monitors.lock().unwrap());
+            let was_pinned = pins::pinned_to(&config, me, &monitors, id).is_some();
             let Some(paired) = config.paired.get_mut(&id) else {
                 return;
             };
+            let is_pinned = show.as_ref().is_some_and(|show| show.pinned);
             paired.show = show;
             paired.show_offered = true;
-            self.make_room(&mut config, id);
+            if is_pinned {
+                if !was_pinned {
+                    pins::use_connected(&mut config, me, &monitors, id);
+                }
+                pins::settle(&mut config, me, &monitors, |other| *other != id, 1);
+            }
             config.save();
         }
         self.update_viewers();
         self.refresh();
     }
 
-    /// There is only room for one screen on a monitor, and one monitor has to be left. If this
-    /// one is pinned, others that are in the way are not any more.
-    fn make_room(&self, config: &mut Config, id: DeviceId) {
-        let monitors = self.monitors.lock().unwrap();
-        let place = |config: &Config, id| {
-            let monitor = self.pinned_to(config, &monitors, id)?;
-            Some(monitor.id.clone())
-        };
-        let Some(taken) = place(config, id) else {
-            return;
-        };
-        let others: Vec<DeviceId> = config
-            .paired
-            .keys()
-            .filter(|o| **o != id)
-            .copied()
-            .collect();
-        let mut left = monitors.len().saturating_sub(2);
-        for other in others {
-            let Some(monitor) = place(config, other) else {
-                continue;
-            };
-            if monitor != taken && left > 0 {
-                left -= 1;
-            } else if let Some(paired) = config.paired.get_mut(&other)
-                && let Some(show) = &mut paired.show
-            {
-                show.pinned = false;
-            }
-        }
-    }
-
-    /// The monitor that the screen of a device is shown on, if it is.
-    fn monitor_for<'a>(
-        &self,
-        config: &Config,
-        monitors: &'a [Monitor],
-        id: DeviceId,
-    ) -> Option<&'a Monitor> {
-        let show = config.paired.get(&id)?.show.as_ref()?;
-        let edge = config.layout.side_of(self.identity.id, id);
-        choose_monitor(
-            monitors,
-            show.monitor.as_deref(),
-            edge.unwrap_or(Side::Right),
-        )
-    }
-
-    /// The monitor that it is pinned to. If a certain one was chosen and is not connected, that is
-    /// none: the screen would cover another one all the time that nobody has chosen for it.
-    fn pinned_to<'a>(
-        &self,
-        config: &Config,
-        monitors: &'a [Monitor],
-        id: DeviceId,
-    ) -> Option<&'a Monitor> {
-        let monitor = self.monitor_for(config, monitors, id)?;
-        let show = config.paired[&id].show.as_ref()?;
-        let is_right = show.monitor.as_ref().is_none_or(|m| *m == monitor.id);
-        (show.pinned && is_right).then_some(monitor)
+    /// Screens without a certain monitor go along when the arrangement changes. If there is one
+    /// already where they get to, that one stays.
+    pub(super) fn settle_pins(&self, config: &mut Config, old: &Layout) {
+        let (me, new) = (self.identity.id, config.layout.clone());
+        let has_moved = |id: &DeviceId| old.side_of(me, *id) != new.side_of(me, *id);
+        pins::settle(config, me, &self.monitors.lock().unwrap(), has_moved, 0);
     }
 
     /// The screen of this device that others can see. It is the main one, unless that shows the
@@ -340,16 +295,11 @@ impl Engine {
         drop(shown);
         let show = {
             let config = self.config();
-            let monitors = self.monitors.lock().unwrap();
             let Some(paired) = config.paired.get(&id) else {
                 return;
             };
             let mut show = paired.show.clone().unwrap_or_default();
             show.pinned = !is_pinned.unwrap_or(show.pinned);
-            if show.pinned && show.monitor.is_some() {
-                let monitor = self.monitor_for(&config, &monitors, id);
-                show.monitor = monitor.map(|monitor| monitor.id.clone());
-            }
             show
         };
         self.set_show(id, Some(show));
@@ -484,16 +434,16 @@ impl Engine {
         let (wanted, pins, names) = {
             let config = self.config();
             let peers = self.peers.lock().unwrap();
-            let monitors = self.monitors.lock().unwrap();
+            let (me, monitors) = (self.identity.id, self.monitors.lock().unwrap());
             let wanted = config.paired.keys().filter_map(|id| {
-                let monitor = self.monitor_for(&config, &monitors, *id)?;
+                let monitor = pins::monitor_for(&config, me, &monitors, *id)?;
                 let video = peers.get(id)?.video.as_ref()?;
                 Some((*id, (video.id, monitor.area, video.queue.clone())))
             });
             let wanted: HashMap<DeviceId, (u64, Screen, Sender<Video>)> = wanted.collect();
             let pinned = config.paired.keys().filter(|id| wanted.contains_key(id));
             let pinned = pinned.filter_map(|id| {
-                let monitor = self.pinned_to(&config, &monitors, *id)?;
+                let monitor = pins::pinned_to(&config, me, &monitors, *id)?;
                 Some((*id, monitor.area))
             });
             let pins = pins::choose(pinned, monitors.len());

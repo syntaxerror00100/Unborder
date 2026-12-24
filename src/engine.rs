@@ -699,7 +699,9 @@ impl Engine {
                     if layout.rev <= config.layout.rev {
                         return Ok(());
                     }
+                    let old = config.layout.clone();
                     config.layout.adopt(self.identity.id, layout);
+                    self.settle_pins(&mut config, &old);
                     config.save();
                     config.layout.clone()
                 };
@@ -761,7 +763,7 @@ impl Engine {
         let now = now_ms();
         if now.saturating_sub(self.last_awake.load(Relaxed)) > 20_000 {
             self.last_awake.store(now, Relaxed);
-            platform::input::stay_awake();
+            platform::power::stay_awake();
         }
     }
 }

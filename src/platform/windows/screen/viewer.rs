@@ -5,7 +5,7 @@
 //! monitor to another mode.
 
 use super::{
-    super::{input, wide},
+    super::{input, power, wide},
     codec::{Decoded, Decoder},
     gpu::{Converter, Direction, Gpu},
     libraries::{self, Media},
@@ -405,6 +405,7 @@ impl Shared {
                 let is_usable = wanted && fresh && stage.painter.is_some();
                 let picture = stage.picture.as_ref().filter(|_| is_usable);
                 inbox.menu.set_screen(picture.map(|(_, _, screen)| *screen));
+                inbox.menu.hide_pointer(!stage.pointer_visible);
                 let (look, due) = inbox.menu.look(Instant::now());
                 menu_due = due;
                 look.map(|look| (look, inbox.name.clone()))
@@ -425,9 +426,9 @@ impl Shared {
             if wanted && checked.elapsed() >= CHECK_EVERY {
                 checked = Instant::now();
                 let since = asked_at.elapsed();
-                // Somebody uses this device, and to them, the screen is one of its monitors. It
-                // should turn itself off when this device's own ones do, and not before.
-                let is_needed = since >= KEEP_AWAKE_EVERY && input::idle() < since;
+                // To whoever sits here, the screen is one of this device's monitors. It should turn
+                // itself off when the others do, and not before.
+                let is_needed = since >= KEEP_AWAKE_EVERY && power::is_screen_on();
                 if is_pinned && ((fresh && is_needed) || (refused && since >= ASK_EVERY)) {
                     asked_at = Instant::now();
                     self.send(Video::Play { room, visit: asked });
@@ -662,12 +663,11 @@ impl Stage {
             converter.convert(texture, slice, *size, &self.surface, place)?;
         }
 
-        // A program there can hide the pointer, for example while a film is playing. The tab goes
-        // with it, but in the open menu the pointer is needed.
+        // A program there can hide the pointer, but in the open menu it is needed.
         let is_open = menu.is_some_and(|(look, _)| matches!(look, Look::Bar(_)));
         let has_pointer = self.pointer_visible || is_open;
         unsafe { self.drawing.BeginDraw() };
-        if let Some((look, name)) = menu.filter(|_| has_pointer)
+        if let Some((look, name)) = menu
             && let Some(painter) = &self.painter
         {
             painter.draw(&self.drawing, look, name);

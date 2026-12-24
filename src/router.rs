@@ -219,6 +219,12 @@ impl Router {
 
     /// A device can be reached once its screens are known.
     pub fn set_peer(&mut self, id: DeviceId, outbox: Arc<Outbox>, desktop: Desktop) {
+        // The monitor the pointer is on may have been unplugged, or pinned there.
+        if let Focus::On { id: on, at } = &mut self.focus
+            && *on == id
+        {
+            *at = desktop.clamp(*at);
+        }
         self.peers.insert(id, Peer { outbox, desktop });
     }
 
@@ -276,6 +282,10 @@ impl Router {
                 SWALLOW
             }
             Event::Key { key, down } => {
+                // It repeats while it is held down, also when the others have been released.
+                if down && key.vk == PIN && self.pinning {
+                    return SWALLOW;
+                }
                 if down && let Some(outcome) = self.on_shortcut(key) {
                     return outcome;
                 }
@@ -351,21 +361,8 @@ impl Router {
         {
             // Whatever is on the monitor next to it. If there is none, this is the same one.
             let past = self.monitors.clamp(past);
-            match self.pinned_at(past) {
-                None => {
-                    return Outcome {
-                        pointer: self.come_home(past),
-                        ..SWALLOW
-                    };
-                }
-                Some((next, at)) if next != id => {
-                    return Outcome {
-                        pointer: self.go_to(next, |_| at),
-                        drag: self.dragging.map(|token| (next, token)),
-                        ..SWALLOW
-                    };
-                }
-                Some(_) => {}
+            if self.pinned_at(past).is_none_or(|(next, _)| next != id) {
+                return self.arrive(past);
             }
         }
         if self.switch_at_edges
@@ -374,15 +371,12 @@ impl Router {
             && let Some(next) = self.across(id, side)
         {
             let fraction = peer.desktop.fraction(side, at);
-            let pointer = if next == self.me {
-                self.come_home(self.desktop.entry(side, fraction))
-            } else {
-                self.go_to(next, |desktop| desktop.entry(side, fraction))
-            };
-            let drag = self.dragging.filter(|_| next != self.me);
+            if self.is_here(next) {
+                return self.arrive(self.monitors.entry(side, fraction));
+            }
             return Outcome {
-                pointer,
-                drag: drag.map(|token| (next, token)),
+                pointer: self.go_to(next, |desktop| desktop.entry(side, fraction)),
+                drag: self.dragging.map(|token| (next, token)),
                 ..SWALLOW
             };
         }
@@ -499,17 +493,30 @@ impl Router {
         })
     }
 
-    /// The same for the pointer when it crosses an edge. Between this device and a screen that
-    /// stays here, only the place of its monitor counts, and not the arrangement.
+    /// The same for the pointer when it crosses an edge. A screen that stays here belongs to this
+    /// device then, whatever the arrangement says. Behind it is what is next to this device, and
+    /// from elsewhere, the pointer gets to the monitors of this device.
     fn across(&self, from: DeviceId, side: Side) -> Option<DeviceId> {
-        let is_pinned = |id: &DeviceId| self.pins.contains_key(id);
-        self.layout.neighbor(from, side, |id| {
-            if *id == self.me {
-                !is_pinned(&from)
-            } else {
-                self.peers.contains_key(id) && !(from == self.me && is_pinned(id))
-            }
-        })
+        let next = |start| {
+            self.layout.neighbor(start, side, |id| {
+                if self.is_here(*id) {
+                    !self.is_here(from)
+                } else {
+                    self.peers.contains_key(id)
+                }
+            })
+        };
+        if self.is_here(from) {
+            // Some may only be next to the other device.
+            next(self.me).or_else(|| next(from))
+        } else {
+            next(from)
+        }
+    }
+
+    /// Whether this is the device itself, or one whose screen stays on a monitor of it.
+    fn is_here(&self, id: DeviceId) -> bool {
+        id == self.me || self.pins.contains_key(&id)
     }
 
     /// How the screen of a device lies on the monitor that always shows it, if there is one. That
@@ -562,6 +569,21 @@ impl Router {
             self.send(Msg::Drag { token, x, y });
         }
         was_here.then_some(Pointer::Hide)
+    }
+
+    /// From another device to this position on the monitors of this one. That can be the screen of
+    /// yet another one.
+    fn arrive(&mut self, at: Point) -> Outcome {
+        let pointer = match self.pinned_at(at) {
+            Some((next, at)) => self.go_to(next, |_| at),
+            None => self.come_home(at),
+        };
+        let drag = self.dragging.zip(self.focus());
+        Outcome {
+            pointer,
+            drag: drag.map(|(token, on)| (on, token)),
+            ..SWALLOW
+        }
     }
 
     fn come_home(&mut self, at: Point) -> Option<Pointer> {
@@ -891,8 +913,9 @@ mod tests {
         // The edge on the right is free for the device behind it.
         r.go((1919, 540), (1930, 540));
         assert_eq!(r.router.focus(), Some(C));
-        r.push(-50, 0);
-        assert_eq!(r.router.focus(), Some(B), "C's neighbor has not changed");
+        let out = r.push(-50, 0);
+        assert_eq!(r.router.focus(), None, "and leads back to the same edge");
+        assert!(matches!(out.pointer, Some(Pointer::ShowAt(1919, _))));
     }
 
     #[test]
@@ -1036,6 +1059,52 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_screen_is_not_in_the_way_of_other_devices() {
+        // B is above this device, C on the right, and B's screen on the monitor on the right.
+        let mut r = pinned_rig();
+        let mut layout = Layout::default();
+        layout.add(A, C);
+        layout.cells.insert(B, (0, -1));
+        r.router.set_layout(layout.clone());
+        r.go((1919, 540), (1950, 540));
+        assert_eq!(r.router.focus(), Some(B));
+        r.push(5000, 0);
+        assert_eq!(r.router.focus(), Some(C), "past its monitor");
+        r.push(-50, 0);
+        assert_eq!(r.router.focus(), Some(B), "and back over it");
+        let out = r.push(-5000, 0);
+        assert!(matches!(out.pointer, Some(Pointer::ShowAt(..))));
+
+        // C can only be reached from there, and also leads back.
+        layout.cells.insert(C, (0, -2));
+        layout.cells.insert(B, (1, 0));
+        layout.cells.insert(C, (1, 1));
+        r.router.set_layout(layout);
+        r.go((1919, 540), (1950, 540));
+        r.push(0, 5000);
+        assert_eq!(r.router.focus(), Some(C));
+        r.push(0, -5000);
+        assert_ne!(r.router.focus(), Some(C));
+    }
+
+    #[test]
+    fn the_pointer_stays_on_a_device_that_loses_a_monitor() {
+        let mut r = rig();
+        let (left, right) = (LEFT_MONITOR, RIGHT_MONITOR);
+        let both = vec![left, right];
+        let of = |screens| Desktop { screens };
+        r.router.set_peer(B, r.b.clone(), of(both));
+        r.go((1919, 540), (1930, 540));
+        r.push(3000, 0);
+        assert_eq!(r.router.position(), Some((B, (3000, 540))));
+        r.router.set_peer(C, r.c.clone(), desktop(800, 600, 1.0));
+        assert_eq!(r.router.position(), Some((B, (3000, 540))));
+        r.router.set_peer(B, r.b.clone(), of(vec![left]));
+        r.push(-1, 0);
+        assert_eq!(r.router.position(), Some((B, (1918, 540))));
+    }
+
+    #[test]
     fn a_shortcut_pins_the_screen_that_the_pointer_is_on() {
         const P: u16 = 0x50;
         let mut r = rig();
@@ -1051,7 +1120,15 @@ mod tests {
             assert_eq!(r.key(P, true), SWALLOW, "once until it is released");
             r.key(P, false);
         }
+        r.key(P, true);
+        for vk in [0xA2, 0xA4, 0xA0] {
+            r.key(vk, false);
+            assert_eq!(r.key(P, true), SWALLOW, "it still repeats");
+        }
+        r.key(P, false);
         assert_eq!(drain(&r.b), [], "no part of the shortcut is sent");
+        r.key(P, true);
+        assert_eq!(drain(&r.b).len(), 1, "now it is an ordinary key");
     }
 
     #[test]

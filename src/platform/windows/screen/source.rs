@@ -1,7 +1,7 @@
 //! Captures this device's screen for another one.
 
 use super::{
-    super::input,
+    super::{input, power},
     codec::{Encoder, MAX_PENDING},
     gpu::{Converter, Direction, Gpu},
     libraries::Media,
@@ -30,10 +30,11 @@ use windows::{
     core::Interface,
 };
 
-/// If capturing does not work. It may be a while, for example if the device is locked, so the
-/// attempts get rarer.
+/// How long to wait if capturing does not work. Most of the time, it does again in a moment. If
+/// not, it may be a while, for example because the device is locked.
 const RETRY: Duration = Duration::from_millis(500);
-const MAX_RETRY: Duration = Duration::from_secs(3);
+const RETRY_LATER: Duration = Duration::from_secs(3);
+const MOMENT: Duration = Duration::from_secs(10);
 
 /// Exists as long as the other device may ask for the screen.
 pub struct Source {
@@ -101,7 +102,8 @@ impl Source {
                 state.prepare = true;
             }
             Video::Play { room, visit } => {
-                input::stay_awake();
+                power::stay_awake();
+                power::wake_screen();
                 let is_repeated = state.playing && (state.room, state.visit) == (*room, *visit);
                 if is_repeated {
                     return;
@@ -141,7 +143,7 @@ impl Shared {
         let mut studio = None::<Studio>;
         // What the other device was told last, if capturing does not work.
         let mut told = None::<Item>;
-        let mut retry = RETRY;
+        let mut failing = None::<Instant>;
         while let Some(task) = self.next_task() {
             let mut work = || -> Result<()> {
                 studio = studio
@@ -161,12 +163,12 @@ impl Shared {
                 }
             };
             let Err(error) = work() else { continue };
-            studio = None;
-            retry = if told.is_none() {
-                RETRY // It has worked since the last time.
-            } else {
-                (retry * 2).min(MAX_RETRY)
-            };
+            studio = studio.filter(|studio| studio.is_waiting);
+            if told.is_none() {
+                failing = None; // It has worked since the last time.
+            }
+            let since = failing.get_or_insert_with(Instant::now).elapsed();
+            let retry = if since < MOMENT { RETRY } else { RETRY_LATER };
             let item = if will_pass(&error) {
                 Item::Interrupted
             } else {
@@ -228,6 +230,13 @@ impl Shared {
     }
 }
 
+/// If the screen cannot be captured: whether that is because of what it shows, which can be the
+/// lock screen, or how it is rotated. Otherwise the system wants to have everything made again.
+fn is_only_forbidden(error: &anyhow::Error) -> bool {
+    let code = error.downcast_ref::<windows::core::Error>();
+    code.is_none_or(|e| e.code() == E_ACCESSDENIED)
+}
+
 /// Things that happen now and then, like the lock screen or a new resolution.
 fn will_pass(error: &anyhow::Error) -> bool {
     let code = error.downcast_ref::<windows::core::Error>();
@@ -259,6 +268,9 @@ struct Studio {
     /// The same, ready to be encoded. An encoder may still be reading the previous one.
     pictures: [ID3D11Texture2D; MAX_PENDING + 1],
     current: usize,
+    /// The screen cannot be captured now, but nothing is wrong with any of this. It takes a lot of
+    /// work to set up, so it is not done again and again while the device is locked.
+    is_waiting: bool,
     gpu: Gpu,
     /// Has to be the last one to go.
     _media: Media,
@@ -284,6 +296,7 @@ impl Studio {
             captured: gpu.texture(whole, DXGI_FORMAT_B8G8R8A8_UNORM)?,
             pictures: [picture()?, picture()?, picture()?, picture()?],
             current: 0,
+            is_waiting: false,
             gpu,
             _media: media,
         })
@@ -326,7 +339,9 @@ impl Studio {
 
     /// Sends the screen until the other device has seen enough.
     fn play(&mut self, shared: &Shared, visit: u64, told: &mut Option<Item>) -> Result<()> {
-        let mut capture = Capture::start(&self.gpu, &self.output)?;
+        let capture = Capture::start(&self.gpu, &self.output);
+        self.is_waiting = capture.as_ref().is_err_and(is_only_forbidden);
+        let mut capture = capture?;
         let rate = self.encoder.rate;
         let mut pace = Pace::new(rate);
         // Whether anything has been captured yet, and how often to repeat it.

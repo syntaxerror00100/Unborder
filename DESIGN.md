@@ -139,9 +139,11 @@ to the other device, so it stops being part of this one:
 
 - The router takes it out of this device's desktop. A pointer that would move onto that monitor
   goes to the other device instead, to the spot that is shown there, and comes back the same way.
-  Where the monitor stands decides this, and not the arrangement, which still leads to all other
-  devices. There are no dead corners, and the pointer covers the same distance on the monitor as
-  on the one next to it.
+  Where the monitor stands decides this, and not the arrangement. There are no dead corners, and
+  the pointer covers the same distance on the monitor as on the one next to it.
+- For all other devices, the arrangement still counts, and the pinned screen is part of this
+  device: behind its monitor is whatever is next to this device, and who comes from there gets to
+  the nearest monitor, whatever it shows.
 - Other devices are told that the monitor does not exist. Their pointer could otherwise get lost
   behind the picture.
 - A window that is being dragged stops at the edge, because it would end up behind the picture.
@@ -152,10 +154,18 @@ is never a monitor that shows this device's windows but does not let the pointer
 of up to two seconds are waited out, because programs that fill the screen cause them all the time.
 At least one monitor is always left for this device.
 
+The settings remember one pin for each monitor. If two get in each other's way, the last one that
+the user has pinned stays, or the one that was there before the arrangement changed. Unplugging
+monitors does not change the settings, so everything is back when they are.
+
 The viewer puts its window in front again every second, because the taskbar comes to the front now
 and then. Nobody touches the other device while the pointer is elsewhere, so its screen would turn
-off after a few minutes. To prevent that, `Play` is repeated every 20 seconds as long as somebody
-is using this device. When they leave, both turn their screens off.
+off after a few minutes. To prevent that, `Play` is repeated every 20 seconds as long as the
+monitors of this device are on, and keeps the other screen on for a minute. If that is off already,
+it is turned on. When everybody leaves, both turn their screens off.
+
+While the other device is locked, it cannot be captured. It keeps the encoder and only looks every
+few seconds whether it can again.
 
 ### The menu on a screen
 
@@ -204,7 +214,7 @@ of memory, and leaves the window empty on computers without a suitable driver.
 
 ## Supporting another operating system
 
-1. Add a folder next to `src/platform/windows` with the same public functions: `input`,
+1. Add a folder next to `src/platform/windows` with the same public functions: `input`, `power`,
    `clipboard`, `drag`, `screen`, and the small ones from `mod.rs` and `shell.rs`.
 2. Select it in `src/platform/mod.rs`.
 

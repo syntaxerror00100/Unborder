@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod drag;
 pub mod input;
+pub mod power;
 pub mod screen;
 mod shell;
 
@@ -65,6 +66,8 @@ pub fn use_normal_rights() -> Result<()> {
 /// in real pixels.
 pub fn init() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // The system answers a moment later, so it is asked before anybody needs to know.
+    power::is_screen_on();
 }
 
 pub fn computer_name() -> String {

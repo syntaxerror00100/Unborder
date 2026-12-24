@@ -657,7 +657,9 @@ fn a_pinned_screen_stays_when_the_pointer_leaves() {
         assert_eq!(focus(), Some(b.id()), "the pointer stays where it is");
     }
     unsafe { DestroyWindow(catcher) };
-    assert!(go(middle, near).pointer.is_some());
+    // It is not in the middle now, so it has further to go.
+    let far = (2 * near.0 - middle.0, 2 * near.1 - middle.1);
+    assert!(go(middle, far).pointer.is_some());
 
     // The shortcut lets go of it, but not before the pointer has left.
     let key = |vk, down| {

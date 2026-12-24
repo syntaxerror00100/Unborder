@@ -226,8 +226,10 @@ impl Engine {
     fn arrange(self: &Arc<Self>, change: impl FnOnce(&mut Layout)) {
         let layout = {
             let mut config = self.config();
+            let old = config.layout.clone();
             change(&mut config.layout);
             config.layout.rev = now_ms();
+            self.settle_pins(&mut config, &old);
             config.save();
             config.layout.clone()
         };

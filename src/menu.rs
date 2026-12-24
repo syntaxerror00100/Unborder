@@ -88,6 +88,8 @@ pub struct Menu {
     /// The screen of the other device that can be seen right now.
     screen: Option<Screen>,
     visitor: Option<Visitor>,
+    /// A program there can hide the pointer, for example while a film is playing.
+    is_pointer_hidden: bool,
     is_open: bool,
     /// When that has changed last.
     since: Option<Instant>,
@@ -110,6 +112,7 @@ impl Menu {
             is_pinned: false,
             screen: None,
             visitor: None,
+            is_pointer_hidden: false,
             is_open: false,
             since: None,
             due: None,
@@ -125,6 +128,14 @@ impl Menu {
     /// The screen that can be seen now, if any.
     pub fn set_screen(&mut self, screen: Option<Screen>) {
         self.screen = screen;
+    }
+
+    /// While it is hidden, there is no tab, and the menu does not open by itself.
+    pub fn hide_pointer(&mut self, is_hidden: bool) {
+        self.is_pointer_hidden = is_hidden;
+        if is_hidden && !self.is_open {
+            self.due = None;
+        }
     }
 
     pub fn follow(&mut self, visitor: Option<Visitor>, is_pinned: bool, now: Instant) {
@@ -147,7 +158,8 @@ impl Menu {
         } else {
             self.due.map(|due| due.saturating_duration_since(now))
         };
-        let look = self.pointer().map(|(at, top)| {
+        let can_be_seen = part > 0.0 || !self.is_pointer_hidden;
+        let look = self.pointer().filter(|_| can_be_seen).map(|(at, top)| {
             let hidden = (1.0 - part) * HEIGHT * self.scale();
             let [bar, button, tab] = self.areas(top);
             let place = |[left, top, right, bottom]: [f64; 4]| Area {
@@ -190,7 +202,7 @@ impl Menu {
             });
         }
         // Except for the tab, which may be clicked twice.
-        contains(tab, at).then(|| {
+        (contains(tab, at) && !self.is_pointer_hidden).then(|| {
             self.is_unwanted = false;
             self.turn(true, now);
             Part::Rest
@@ -244,7 +256,7 @@ impl Menu {
         let edge = [bar[0], top, bar[2], top + EDGE * scale];
         let is_at_edge = contains(edge, at) || contains(tab, at);
         self.is_unwanted = is_at_edge && (self.is_unwanted || is_pressing);
-        if is_at_edge && !self.is_unwanted {
+        if is_at_edge && !self.is_unwanted && !self.is_pointer_hidden {
             self.due.get_or_insert(now + REST);
         } else {
             self.due = None;
@@ -439,6 +451,23 @@ mod tests {
         assert!(r.after(500), "until the pointer comes again");
         r.go(50, 0, true);
         assert!(!r.after(200), "dragging something there closes it");
+    }
+
+    #[test]
+    fn it_is_not_there_while_the_pointer_is_hidden() {
+        let mut r = rig();
+        r.go(0, 0, false);
+        r.menu.hide_pointer(true);
+        assert!(!r.after(5000));
+        assert_eq!(r.menu.look(r.now), (None, None), "not even the tab");
+        assert_eq!(r.press(), None, "a click is meant for the film");
+        r.menu.hide_pointer(false);
+        assert!(!r.after(0));
+        assert!(r.after(500));
+        // Once it is open, the pointer is needed there.
+        r.menu.hide_pointer(true);
+        assert!(r.after(500));
+        assert_eq!(r.press(), Some(Part::Rest));
     }
 
     #[test]
