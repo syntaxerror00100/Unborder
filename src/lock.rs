@@ -88,7 +88,9 @@ pub struct Hands {
     state: State,
     helper: Option<Sender<Input>>,
     pressed: Vec<Press>,
-    /// Let go of while locked and without a helper, but still down on the desktop.
+    /// Let go of before the user has rested, and down on the desktop until then. That this has got
+    /// through is not certain: the helper may end, and the system may say too early that the
+    /// computer is unlocked. So it is sent again and again. Nothing is owed while unlocked.
     owed: Vec<Input>,
 }
 
@@ -140,14 +142,16 @@ impl Hands {
     pub fn set_session(&mut self, session: Session, now: Instant, here: impl Fn(Input)) {
         match session {
             Session::Locked => self.state = State::Locked,
-            Session::Unlocked if self.state == State::Locked => {
-                self.state = State::Resting {
-                    since: now,
-                    last_key: now,
-                };
-                self.owed.drain(..).for_each(here);
+            Session::Unlocked => {
+                if self.state == State::Locked {
+                    self.state = State::Resting {
+                        since: now,
+                        last_key: now,
+                    };
+                }
+                self.owed.iter().copied().for_each(here);
             }
-            Session::Unlocked | Session::Unknown => {}
+            Session::Unknown => {}
         }
     }
 
@@ -157,8 +161,8 @@ impl Hands {
         for press in &mut self.pressed {
             press.there = false;
         }
-        if let Some(helper) = &self.helper {
-            self.owed.retain(|&input| helper.send(input).is_err());
+        for &input in &self.owed {
+            self.give(input);
         }
     }
 
@@ -186,6 +190,7 @@ impl Hands {
                 return Place::Nowhere;
             }
             self.state = State::Unlocked;
+            self.owed.clear();
         }
         here(input);
         Place::Desktop
@@ -233,12 +238,15 @@ impl Hands {
         let press = self.pressed.swap_remove(at);
         let is_locked = self.state == State::Locked;
         // What was pressed on the desktop can be let go of on the lock screen, too.
-        let is_given = (press.there || press.here && is_locked) && self.give(input);
+        if press.there || press.here && is_locked {
+            self.give(input);
+        }
         if press.here {
+            if self.state != State::Unlocked {
+                self.owed.push(input);
+            }
             if !is_locked {
                 here(input);
-            } else if !is_given {
-                self.owed.push(input);
             }
         }
     }
@@ -697,9 +705,9 @@ mod tests {
         let_go(&mut computer);
         assert_eq!(got(&helper), [up(L), up(WIN)]);
         assert_eq!(computer.here(), []);
-        // Nothing is left to do.
+        // The helper may have ended before it could press them.
         computer.set_session(30, Session::Unlocked);
-        assert_eq!(computer.here(), []);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
 
         // The next helper gets them, also if it was not known that the last one is gone.
         for is_dropped in [false, true] {
@@ -712,7 +720,7 @@ mod tests {
             let helper = computer.helper();
             assert_eq!(got(&helper), [up(L), up(WIN)]);
             computer.set_session(30, Session::Unlocked);
-            assert_eq!(computer.here(), []);
+            assert_eq!(computer.here(), [up(L), up(WIN)]);
         }
 
         // None comes.
@@ -732,7 +740,98 @@ mod tests {
         computer.set_session(30, Session::Unlocked);
         computer.put(40, Session::Unlocked, up(L));
         computer.put(40, Session::Unlocked, up(WIN));
+        // The first one comes again with the next answer, which does nothing.
+        assert_eq!(computer.here(), [up(L), up(L), up(WIN)]);
+    }
+
+    /// With Windows and L down on the desktop, and locked.
+    fn locked_with_windows_down() -> Computer {
+        let mut computer = Computer::new();
+        computer.put_unasked(0, down(WIN));
+        computer.put_unasked(0, down(L));
+        computer.here();
+        computer.set_session(10, Session::Locked);
+        computer
+    }
+
+    /// Right after locking, the system may still say that it is unlocked. What gets to the desktop
+    /// then is lost.
+    #[test]
+    fn letting_go_outlasts_a_late_answer() {
+        let mut computer = locked_with_windows_down();
+        computer.put(20, Session::Locked, up(L));
+        computer.put(30, Session::Unlocked, up(WIN));
         assert_eq!(computer.here(), [up(L), up(WIN)]);
+        // It was locked after all.
+        computer.put(40, Session::Locked, down(A));
+        let helper = computer.helper();
+        assert_eq!(got(&helper), [up(L), up(WIN)]);
+        computer.set_session(5000, Session::Unlocked);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
+    }
+
+    /// The message about unlocking may be all that comes after such an answer.
+    #[test]
+    fn letting_go_gets_to_the_desktop_with_the_message_alone() {
+        let mut computer = locked_with_windows_down();
+        computer.put(20, Session::Unlocked, up(WIN));
+        computer.here();
+        computer.set_session(5000, Session::Unlocked);
+        assert_eq!(computer.here(), [up(WIN)]);
+    }
+
+    /// It may only have got into the channel.
+    #[test]
+    fn letting_go_outlasts_a_helper_that_ends() {
+        let mut computer = locked_with_windows_down();
+        let first = computer.helper();
+        computer.put(20, Session::Locked, up(WIN));
+        assert_eq!(got(&first), [up(WIN)]);
+        computer.hands.set_helper(None);
+        // The next one may end right away, too.
+        for _ in 0..2 {
+            let next = computer.helper();
+            assert_eq!(got(&next), [up(WIN)]);
+        }
+        computer.set_session(30, Session::Unlocked);
+        assert_eq!(computer.here(), [up(WIN)]);
+    }
+
+    #[test]
+    fn nothing_is_owed_once_the_user_has_rested() {
+        let mut computer = locked_with_windows_down();
+        computer.put(20, Session::Locked, up(WIN));
+        computer.set_session(30, Session::Unlocked);
+        assert_eq!(computer.here(), [up(WIN)]);
+        // Once more before the key that ends the rest, never after it.
+        computer.put(5000, Session::Unlocked, down(A));
+        assert_eq!(computer.here(), [up(WIN), down(A)]);
+        computer.set_session(6000, Session::Unlocked);
+        computer.set_session(7000, Session::Locked);
+        let helper = computer.helper();
+        computer.set_session(8000, Session::Unlocked);
+        assert_eq!(got(&helper), []);
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn only_what_the_desktop_has_seen_is_owed_to_it() {
+        for has_helper in [true, false] {
+            let mut computer = Computer::new();
+            computer.set_session(0, Session::Locked);
+            let _first = has_helper.then(|| computer.helper());
+            computer.put(0, Session::Locked, down(FIVE));
+            computer.put(10, Session::Locked, up(FIVE));
+            computer.put(20, Session::Locked, down(ONE));
+            computer.set_session(30, Session::Unlocked);
+            computer.put(40, Session::Unlocked, up(ONE));
+            computer.put(50, Session::Unlocked, down(A));
+            computer.put(60, Session::Unlocked, up(A));
+            let next = computer.helper();
+            computer.set_session(70, Session::Unlocked);
+            assert_eq!(got(&next), []);
+            assert_eq!(computer.here(), []);
+        }
     }
 
     /// The helper would take it for one that was pressed there, and not let go of it.
