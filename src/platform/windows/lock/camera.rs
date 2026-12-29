@@ -292,7 +292,7 @@ impl System for Windows {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         super::{
             super::screen::{
@@ -316,9 +316,9 @@ mod tests {
     };
     use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
-    const FIELD: Sight = sight(Desk::SignIn, Some(Program::LogonUi));
+    pub(in super::super) const FIELD: Sight = sight(Desk::SignIn, Some(Program::LogonUi));
     /// On the same desktop.
-    const PROMPT: Sight = sight(Desk::SignIn, None);
+    pub(in super::super) const PROMPT: Sight = sight(Desk::SignIn, None);
     /// The end, and only one thing is different each time.
     const GONE: [(Sight, Session); 4] = [
         (FIELD, Session::Unlocked),
@@ -336,10 +336,10 @@ mod tests {
 
     /// A lock screen that is not real. The test changes what is there while the helper looks.
     #[derive(Clone)]
-    struct Pretended(Arc<Mutex<Screen>>);
+    pub(in super::super) struct Pretended(Arc<Mutex<Screen>>);
 
-    struct Screen {
-        now: (Sight, Session),
+    pub(in super::super) struct Screen {
+        pub(in super::super) now: (Sight, Session),
         /// What it is as soon as the next picture has been captured.
         after_picture: Option<(Sight, Session)>,
         /// The field with this picture is back once the helper has looked at something else.
@@ -351,7 +351,7 @@ mod tests {
         drawn_next: Option<usize>,
         looked: Option<Instant>,
         pictures: Vec<ID3D11Texture2D>,
-        pointer: Option<PointerImage>,
+        pub(in super::super) pointer: Option<PointerImage>,
         pointer_visible: bool,
         works: bool,
         /// Each start gives only this, and then it does not work.
@@ -363,7 +363,7 @@ mod tests {
     }
 
     impl Pretended {
-        fn new() -> Self {
+        pub(in super::super) fn new() -> Self {
             Self(Arc::new(Mutex::new(Screen {
                 now: (FIELD, Session::Locked),
                 after_picture: None,
@@ -382,11 +382,11 @@ mod tests {
             })))
         }
 
-        fn screen(&self) -> MutexGuard<'_, Screen> {
+        pub(in super::super) fn screen(&self) -> MutexGuard<'_, Screen> {
             self.0.lock().unwrap()
         }
 
-        fn show(&self, sight: Sight, picture: usize) {
+        pub(in super::super) fn show(&self, sight: Sight, picture: usize) {
             self.screen().show(sight, picture);
         }
     }
@@ -519,6 +519,11 @@ mod tests {
 
     static NEVER: AtomicBool = AtomicBool::new(false);
 
+    /// All of what a helper does with this lock screen, for the tests of the other end.
+    pub(in super::super) fn help(screen: Pretended, connection: File) {
+        let _ = serve(Ok(screen), connection, &NEVER);
+    }
+
     impl Viewer {
         fn read(&mut self, len: usize) -> Vec<u8> {
             soon(|| waiting(&self.pipe).unwrap() > 0);
@@ -553,7 +558,7 @@ mod tests {
         }
     }
 
-    fn number_of(gpu: &Gpu, texture: &ID3D11Texture2D) -> Option<usize> {
+    pub(in super::super) fn number_of(gpu: &Gpu, texture: &ID3D11Texture2D) -> Option<usize> {
         let seen = read(gpu, texture);
         (0..3).find(|number| pattern(*number) == seen)
     }

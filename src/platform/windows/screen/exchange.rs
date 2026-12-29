@@ -49,7 +49,6 @@ impl Exchange {
         Ok((Self::with(texture)?, handle))
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the other end uses it"))]
     pub fn open(gpu: &Gpu, handle: &OwnedHandle) -> Result<Self> {
         let device: ID3D11Device1 = gpu.device.cast()?;
         Self::with(unsafe { device.OpenSharedResource1(HANDLE(handle.as_raw_handle())) }?)
@@ -61,6 +60,7 @@ impl Exchange {
     }
 
     /// False if it is still the turn of the other one after this time. An error if that one is gone.
+    /// While this waits, no other thread can use the device of the `Gpu`.
     pub fn take(&self, turn: Turn, wait: Duration) -> Result<bool> {
         // `AcquireSync` of the bindings says that all is well in both of these cases.
         let result = unsafe {

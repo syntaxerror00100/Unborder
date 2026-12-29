@@ -298,7 +298,7 @@ impl<S: System> Server<S> {
 }
 
 /// Gives the session of the client. `None` if that is not known, or if it is gone already.
-fn wait_for_client(pipe: &File) -> io::Result<Option<u32>> {
+pub(super) fn wait_for_client(pipe: &File) -> io::Result<Option<u32>> {
     let (pipe, mut session) = (pipe.as_raw_handle(), 0);
     if let Err(e) = check(unsafe { ConnectNamedPipe(pipe, null_mut()) }) {
         match e.raw_os_error().map(|code| code as u32) {

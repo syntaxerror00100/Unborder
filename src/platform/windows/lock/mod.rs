@@ -3,11 +3,12 @@
 //! system rights in the session of the user. What may be pressed is decided in `crate::lock`.
 //!
 //! Only the system can capture the field for the PIN, too. For that, there are a second pipe and a
-//! second helper, in `camera`.
+//! second helper, in `camera`. `picture` is the other end.
 
 mod camera;
 mod client;
 mod helper;
+pub(super) mod picture;
 mod service;
 
 pub use client::{locked, unlocked};
@@ -113,6 +114,12 @@ pub fn run_lock_program() -> Result<()> {
         [what, session] if what == camera::ARGUMENT => camera::run(session),
         _ => bail!("only the service starts this"),
     }
+}
+
+/// Whether the field for the PIN can be shown: this program has administrator rights, and the
+/// service runs.
+pub fn can_show() -> bool {
+    matches!(client::usable_service(), Ok(Some(_)))
 }
 
 /// Whether this session is locked. `Unknown` unless it is the one at the screen.

@@ -3,16 +3,26 @@
 //! A program can only capture a monitor once at a time, but several other devices can show it. So
 //! they share what has been captured, and the graphics card that it is on.
 
-use super::{gpu::Gpu, pointer, viewer};
-use crate::screen::{Item, PointerImage, Size};
+use super::{
+    super::lock::{
+        self,
+        picture::{News, Picture},
+    },
+    gpu::Gpu,
+    pointer, viewer,
+};
+use crate::{
+    lock::Session,
+    screen::{Item, PointerImage, Size},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::E_INVALIDARG,
+        Foundation::{E_ACCESSDENIED, E_INVALIDARG},
         Graphics::{
             Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11DeviceContext, ID3D11Texture2D},
             Dxgi::{Common::*, *},
@@ -37,7 +47,7 @@ unsafe impl Sync for Camera {}
 
 struct State {
     /// Nothing if it does not work any more. There can be no other one while this exists.
-    duplication: Option<IDXGIOutputDuplication>,
+    way: Option<Way>,
     /// Somebody waits for the system to report a change, and the others wait for them.
     is_watched: bool,
     /// How many pictures there have been.
@@ -46,6 +56,14 @@ struct State {
     pointer: Option<PointerImage>,
     pointers: u64,
     pointer_visible: Option<bool>,
+}
+
+/// Where the pictures come from.
+#[derive(Clone)]
+enum Way {
+    Windows(IDXGIOutputDuplication),
+    /// Only for the field for the PIN.
+    Helper(Arc<Picture>),
 }
 
 /// What the system has reported.
@@ -73,15 +91,43 @@ pub struct Capture {
     pointer_visible: Option<bool>,
 }
 
+/// What decides where the pictures come from. The one in the tests is not real.
+trait System {
+    fn duplicate(&self, gpu: &Gpu) -> Result<IDXGIOutputDuplication>;
+    fn session(&self) -> Session;
+    /// The field for the PIN, from the helper with the rights of the system.
+    fn open(&self, gpu: &Gpu, size: Size) -> Result<Picture>;
+}
+
+struct Windows;
+
+impl System for Windows {
+    fn duplicate(&self, gpu: &Gpu) -> Result<IDXGIOutputDuplication> {
+        duplicate(gpu)
+    }
+
+    fn session(&self) -> Session {
+        lock::own_session()
+    }
+
+    fn open(&self, gpu: &Gpu, size: Size) -> Result<Picture> {
+        Picture::open(gpu, size)
+    }
+}
+
 impl Capture {
     /// `size` is how large the monitor is.
     pub fn start(gpu: &Arc<Gpu>, size: Size) -> Result<Self> {
+        Self::start_with(&Windows, gpu, size)
+    }
+
+    fn start_with(system: &impl System, gpu: &Arc<Gpu>, size: Size) -> Result<Self> {
         let mut current = gpu.camera.lock().unwrap();
-        let works = |camera: &&Arc<Camera>| camera.state.lock().unwrap().duplication.is_some();
+        let works = |camera: &&Arc<Camera>| camera.state.lock().unwrap().way.is_some();
         let camera = match current.as_ref().filter(works) {
             Some(camera) => camera.clone(),
             None => {
-                let camera = Arc::new(Camera::start(gpu, size)?);
+                let camera = Arc::new(Camera::start(system, gpu, size)?);
                 *current = Some(camera.clone());
                 camera
             }
@@ -126,7 +172,7 @@ impl Capture {
                 self.pictures = state.pictures;
                 return Ok(true);
             }
-            let Some(duplication) = state.duplication.clone() else {
+            let Some(way) = state.way.clone() else {
                 return Err(lost());
             };
             let left = until.saturating_duration_since(Instant::now());
@@ -140,15 +186,11 @@ impl Capture {
 
             state.is_watched = true;
             drop(state);
-            let frame = wait_for_frame(&duplication, left);
-            state = camera.state.lock().unwrap();
+            let (after, seen) = camera.watch(&way, left);
+            state = after;
             state.is_watched = false;
-            let seen = frame.and_then(|frame| match frame {
-                Some(frame) => camera.take(&mut state, &duplication, frame).map(|()| true),
-                None => Ok(false),
-            });
             if seen.is_err() {
-                state.duplication = None;
+                state.way = None;
             }
             camera.changed.notify_all();
             if !seen? {
@@ -168,17 +210,17 @@ impl Drop for Capture {
         if is_current && Arc::strong_count(&self.camera) == 2 {
             *current = None;
             // Gone before anybody can start another one.
-            self.camera.state.lock().unwrap().duplication = None;
+            self.camera.state.lock().unwrap().way = None;
         }
     }
 }
 
 impl Camera {
-    fn start(gpu: &Gpu, size: Size) -> Result<Self> {
+    fn start(system: &impl System, gpu: &Gpu, size: Size) -> Result<Self> {
         let privacy = viewer::OutOfPicture::new()?;
         Ok(Self {
             state: Mutex::new(State {
-                duplication: Some(duplicate(gpu)?),
+                way: Some(Way::find(system, gpu, size)?),
                 is_watched: false,
                 pictures: 0,
                 pointer: None,
@@ -191,6 +233,28 @@ impl Camera {
             picture: gpu.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM)?,
             _privacy: privacy,
         })
+    }
+
+    /// Waits for something new, and keeps it for everybody. False if there is nothing in time.
+    fn watch(&self, way: &Way, wait: Duration) -> (MutexGuard<'_, State>, Result<bool>) {
+        match way {
+            Way::Windows(duplication) => {
+                let frame = wait_for_frame(duplication, wait);
+                let mut state = self.state.lock().unwrap();
+                let seen = frame.and_then(|frame| match frame {
+                    Some(frame) => self.take(&mut state, duplication, frame).map(|()| true),
+                    None => Ok(false),
+                });
+                (state, seen)
+            }
+            Way::Helper(picture) => {
+                let news = picture.next(wait, &self.picture);
+                let mut state = self.state.lock().unwrap();
+                // Most of the time, the field is just gone, and Windows allows it again.
+                let seen = news.map(|news| state.keep(news)).map_err(|_| lost());
+                (state, seen)
+            }
+        }
     }
 
     /// Keeps what is new for everybody.
@@ -212,6 +276,41 @@ impl Camera {
         }
         unsafe { duplication.ReleaseFrame()? };
         Ok(())
+    }
+}
+
+impl State {
+    /// The same for what the helper says. False if that is nothing.
+    fn keep(&mut self, news: News) -> bool {
+        match news {
+            News::Nothing => return false,
+            News::Changed => self.pictures += 1,
+            News::Pointer(image) => {
+                self.pointer = Some(image);
+                self.pointers += 1;
+            }
+            News::PointerVisible(is_visible) => self.pointer_visible = Some(is_visible),
+        }
+        true
+    }
+}
+
+impl Way {
+    fn find(system: &impl System, gpu: &Gpu, size: Size) -> Result<Self> {
+        let error = match system.duplicate(gpu) {
+            Ok(duplication) => return Ok(Self::Windows(duplication)),
+            Err(error) => error,
+        };
+        let code = error.downcast_ref::<Error>().map(Error::code);
+        if code == Some(E_ACCESSDENIED)
+            && system.session() == Session::Locked
+            && let Ok(picture) = system.open(gpu, size)
+        {
+            return Ok(Self::Helper(Arc::new(picture)));
+        }
+        // The log has said by now what is wrong with the helper. For everybody else, it is as if
+        // there was none.
+        Err(error)
     }
 }
 
@@ -297,4 +396,168 @@ fn pointer_image(duplication: &IDXGIOutputDuplication, size: u32) -> Option<Poin
     let hot = (shape.HotSpot.x, shape.HotSpot.y);
     let size = (shape.Width, shape.Height);
     pointer::image(kind, size, shape.Pitch, hot, &data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{
+            super::lock::picture::tests::{LockScreen, pointer},
+            exchange::tests::gpu,
+            tests::{SIZE, pattern, read},
+        },
+        *,
+    };
+    use std::{cell::Cell, thread};
+    use windows::core::HRESULT;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// Windows refuses to capture the screen, for this reason.
+    struct Refused {
+        code: HRESULT,
+        session: Session,
+        /// Without one, there is no service.
+        screen: Option<LockScreen>,
+        /// How often it was asked for the duplication, and for the helper.
+        asked: Cell<(u32, u32)>,
+    }
+
+    impl System for Refused {
+        fn duplicate(&self, _: &Gpu) -> Result<IDXGIOutputDuplication> {
+            let (windows, helper) = self.asked.get();
+            self.asked.set((windows + 1, helper));
+            Err(Error::from(self.code)).context("the screen cannot be captured")
+        }
+
+        fn session(&self) -> Session {
+            self.session
+        }
+
+        fn open(&self, gpu: &Gpu, size: Size) -> Result<Picture> {
+            let (windows, helper) = self.asked.get();
+            assert!(windows > helper, "Windows has to be asked first");
+            self.asked.set((windows, helper + 1));
+            let screen = self.screen.as_ref().context("there is no service")?;
+            screen.open(gpu, size)
+        }
+    }
+
+    fn refused(code: HRESULT, session: Session, screen: Option<&LockScreen>) -> Refused {
+        Refused {
+            code,
+            session,
+            screen: screen.cloned(),
+            asked: Cell::default(),
+        }
+    }
+
+    fn code_of<T>(result: Result<T>) -> Option<HRESULT> {
+        Some(result.err()?.downcast_ref::<Error>()?.code())
+    }
+
+    /// The next picture, and what was told until then.
+    fn next(capture: &mut Capture) -> (Vec<u8>, Vec<Item>) {
+        let mut items = Vec::new();
+        let is_new = capture.next(3 * SECOND, |item| items.push(item)).unwrap();
+        assert!(is_new, "there is no picture");
+        (read(&capture.gpu, capture.picture()), items)
+    }
+
+    #[test]
+    fn two_who_look_share_one_helper() {
+        let Some(gpu) = gpu().map(Arc::new) else {
+            return;
+        };
+        let (screen, image) = (LockScreen::new(), pointer((64, 64)));
+        screen.set_pointer(&image);
+        let system = refused(E_ACCESSDENIED, Session::Locked, Some(&screen));
+        let start = || Capture::start_with(&system, &gpu, SIZE).unwrap();
+        let (mut first, mut second) = (start(), start());
+        assert!(next(&mut first).0 == pattern(0));
+        assert!(next(&mut second).0 == pattern(0));
+        // The pointer comes after the picture, and whoever waits for it gets it for both.
+        let mut told = [&mut first, &mut second].map(|capture| {
+            let mut items = Vec::new();
+            let is_new = capture.next(SECOND / 5, |item| items.push(item));
+            assert!(!is_new.unwrap());
+            items
+        });
+        assert!(told[0] == told[1]);
+        assert_eq!(told[0].pop(), Some(Item::PointerVisible(true)));
+        assert!(told[0] == [Item::Pointer(image)]);
+
+        // Both wait at the same time.
+        thread::scope(|scope| {
+            let waiting = [&mut first, &mut second]
+                .map(|capture| scope.spawn(|| next(capture).0 == pattern(1)));
+            thread::sleep(SECOND / 5);
+            screen.show(1);
+            for each in waiting {
+                assert!(each.join().unwrap());
+            }
+        });
+        assert_eq!((screen.starts(), screen.ends()), (1, 0));
+        assert_eq!(system.asked.get(), (1, 1));
+
+        // Whoever stays still gets pictures.
+        drop(first);
+        screen.show(2);
+        assert!(next(&mut second).0 == pattern(2));
+        assert_eq!(screen.ends(), 0);
+        drop(second);
+        let since = Instant::now();
+        while screen.ends() == 0 {
+            assert!(since.elapsed() < SECOND / 2, "it goes on");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(screen.starts(), 1);
+    }
+
+    /// The system decides anew where the pictures come from.
+    #[test]
+    fn everything_is_made_again_when_the_helper_has_ended() {
+        let Some(gpu) = gpu().map(Arc::new) else {
+            return;
+        };
+        let screen = LockScreen::new();
+        let system = refused(E_ACCESSDENIED, Session::Locked, Some(&screen));
+        let start = || Capture::start_with(&system, &gpu, SIZE).unwrap();
+        let (mut first, mut second) = (start(), start());
+        next(&mut first);
+        next(&mut second);
+        screen.unlock();
+        for capture in [&mut first, &mut second] {
+            let ended = capture.next(3 * SECOND, |_| {});
+            assert_eq!(code_of(ended), Some(DXGI_ERROR_ACCESS_LOST));
+        }
+        // They still have the old one when they start again.
+        let _third = Capture::start_with(&system, &gpu, SIZE);
+        assert_eq!(system.asked.get(), (2, 2));
+    }
+
+    #[test]
+    fn without_the_helper_it_is_as_before() {
+        let Some(gpu) = gpu().map(Arc::new) else {
+            return;
+        };
+        let screen = LockScreen::new();
+        let lost = DXGI_ERROR_ACCESS_LOST;
+        for (code, session, screen, helpers) in [
+            // A permission prompt, or it is not certain.
+            (E_ACCESSDENIED, Session::Unlocked, Some(&screen), 0),
+            (E_ACCESSDENIED, Session::Unknown, Some(&screen), 0),
+            // This only takes a moment.
+            (lost, Session::Locked, Some(&screen), 0),
+            (E_ACCESSDENIED, Session::Locked, None, 1),
+        ] {
+            let system = refused(code, session, screen);
+            let result = Capture::start_with(&system, &gpu, SIZE);
+            let error = result.err().unwrap();
+            assert_eq!(format!("{error}"), "the screen cannot be captured");
+            assert_eq!(code_of::<()>(Err(error)), Some(code));
+            assert_eq!(system.asked.get(), (1, helpers));
+        }
+        assert_eq!(screen.starts(), 0);
+    }
 }

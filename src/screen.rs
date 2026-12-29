@@ -62,6 +62,19 @@ pub struct PointerImage {
     pub hot: (i32, i32),
 }
 
+impl PointerImage {
+    /// It can come from somewhere else, and then it may be anything.
+    pub fn is_valid(&self) -> bool {
+        let Self { data, size, hot } = self;
+        let range = 1..=MAX_POINTER;
+        range.contains(&size.0)
+            && range.contains(&size.1)
+            && data.len() == (size.0 * size.1 * 4) as usize
+            && hot.0.unsigned_abs() <= MAX_POINTER
+            && hot.1.unsigned_abs() <= MAX_POINTER
+    }
+}
+
 /// What the device whose screen is shown sends.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -158,16 +171,9 @@ impl Assembler {
             }
             Video::Pointer { size, hot } => {
                 let data = std::mem::take(&mut self.data);
-                let range = 1..=MAX_POINTER;
-                ensure!(
-                    range.contains(&size.0)
-                        && range.contains(&size.1)
-                        && data.len() == (size.0 * size.1 * 4) as usize
-                        && hot.0.unsigned_abs() <= MAX_POINTER
-                        && hot.1.unsigned_abs() <= MAX_POINTER,
-                    "invalid pointer"
-                );
-                Item::Pointer(PointerImage { data, size, hot })
+                let image = PointerImage { data, size, hot };
+                ensure!(image.is_valid(), "invalid pointer");
+                Item::Pointer(image)
             }
             Video::PointerVisible(visible) => Item::PointerVisible(visible),
             Video::Interrupted => Item::Interrupted,

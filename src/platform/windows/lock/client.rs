@@ -59,6 +59,21 @@ pub fn unlocked() {
     CLIENT.unlocked();
 }
 
+/// The number of the latest lock. The next one has another number.
+pub(super) fn lock_number() -> u64 {
+    CLIENT.lock.lock().unwrap().number
+}
+
+/// The process of the service. `None` if there is none that this program could use, because only
+/// administrators can.
+pub(super) fn usable_service() -> Result<Option<u32>> {
+    if is_elevated() {
+        process_of(super::SERVICE)
+    } else {
+        Ok(None)
+    }
+}
+
 /// What this needs from the computer. The one in the tests is not real, so that nothing is pressed
 /// there and no real service is asked.
 trait System: Sync + 'static {
@@ -360,18 +375,8 @@ impl<S: System> Watch<S> {
         if !self.goes_on() {
             return Ok(None);
         }
-        let pipe = Pipe::open(system.pipe(), 2 * S::SECOND)
-            .map_err(explain)
-            .context("opening the pipe")?;
-        // The service may have ended before that, and another program may have made a pipe with this
-        // name. It can even have got the same number for its process. But as long as its pipe is
-        // open, the service cannot make one, and does not run.
-        let server = pipe.server().map_err(explain)?;
-        ensure!(
-            server == service && system.service()? == Some(service),
-            "the pipe belongs to another program"
-        );
-        Ok(Some(pipe))
+        let (name, patience) = (system.pipe(), 2 * S::SECOND);
+        Pipe::of_service(name, patience, service, || system.service()).map(Some)
     }
 
     /// Whether this lock lasts. `HANDS` believes the system each time that it says something else,
@@ -426,13 +431,35 @@ impl<S: System> Watch<S> {
 }
 
 /// Neither reading nor writing ever waits for long, whatever is at the other end.
-struct Pipe {
-    file: File,
+pub(super) struct Pipe {
+    pub(super) file: File,
     /// How long it may be full.
     patience: Duration,
 }
 
 impl Pipe {
+    /// One of the pipes of the service, which was this process a moment ago. `now` says which one it
+    /// is now. Nothing may be read or written before this is certain.
+    pub(super) fn of_service(
+        name: &str,
+        patience: Duration,
+        service: u32,
+        now: impl FnOnce() -> Result<Option<u32>>,
+    ) -> Result<Self> {
+        let pipe = Self::open(name, patience)
+            .map_err(explain)
+            .context("opening the pipe")?;
+        // The service may have ended before that, and another program may have made a pipe with this
+        // name. It can even have got the same number for its process. But as long as its pipe is
+        // open, the service cannot make one, and does not run.
+        let server = pipe.server().map_err(explain)?;
+        ensure!(
+            server == service && now()? == Some(service),
+            "the pipe belongs to another program"
+        );
+        Ok(pipe)
+    }
+
     fn open(name: &str, patience: Duration) -> io::Result<Self> {
         // The other end can find out who this is, but not act in our name.
         let file = File::options()
@@ -474,7 +501,7 @@ impl Write for Pipe {
 }
 
 /// Adds what an error of the pipe usually means. Windows only says what has happened to the pipe.
-fn explain(error: io::Error) -> Error {
+pub(super) fn explain(error: io::Error) -> Error {
     let meaning = match error.raw_os_error().map(|code| code as u32) {
         Some(ERROR_PIPE_NOT_CONNECTED) => "refused by the service",
         Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA) => "the helper has ended, or could not be started",
