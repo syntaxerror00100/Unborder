@@ -22,7 +22,8 @@ installer also allows Unborder through the firewall.
 
 When you open the window, Unborder asks GitHub whether there is a newer version. If there is, the
 top of the window says so, and **Download** opens its page. Run the installer from there on each
-computer, over the old version. Your connected computers and settings are kept.
+computer, over the old version. Your settings are kept. Your connected computers are, too, but after
+an update from 0.3.0 or earlier you may have to [connect them again once](#connect-two-computers).
 
 Nothing is downloaded or installed by itself, and Unborder does not use the internet for anything
 else. GitHub sees your IP address, like any website you visit, and the name of the program. To turn
@@ -44,8 +45,10 @@ The second question is there because other computers can also control programs t
 administrator, and programs without such rights cannot click in it. It does not come if you have
 turned that off in the installer.
 
-If you update from a version before 0.3.1, connect your computers again once, unless you have turned
-that off. Any program could have added one to the old list, so Unborder does not trust it.
+After an update from 0.3.0 or earlier, connect your computers again once, unless you have turned
+that off. Nothing is broken: Unborder removes them and says so in its window, because any program
+could have added one to the old list. The same goes for computers connected while the administrator
+option was off, if you turn it on later.
 
 If a computer does not show up, use **Connect by IP address**. Some guest and company
 networks do not let computers find each other.

@@ -375,7 +375,8 @@ pre-releases do not count.
 ## Supporting another operating system
 
 1. Add a folder next to `src/platform/windows` with the same public functions: `input`, `power`,
-   `clipboard`, `drag`, `screen`, `web`, `lock`, and the small ones from `mod.rs` and `shell.rs`.
+   `clipboard`, `drag`, `screen`, `web`, `lock`, and the small ones from `mod.rs`, `shell.rs`,
+   `rights.rs` and `guard.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`
