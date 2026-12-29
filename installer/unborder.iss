@@ -77,10 +77,6 @@ const
   WM_CLOSE = $0010;
   LockService = 'UnborderLock';
 
-var
-  { What a click in the list of tasks did before. }
-  ClickedBefore: TNotifyEvent;
-
 { Asks a running copy to quit, which also tells the other devices, and then makes sure. }
 procedure StopRunningCopies;
 var
@@ -201,14 +197,11 @@ end;
 
 procedure TaskClicked(Sender: TObject);
 begin
-  if ClickedBefore <> nil then
-    ClickedBefore(Sender);
   TieLockScreen;
 end;
 
 procedure InitializeWizard;
 begin
-  ClickedBefore := WizardForm.TasksList.OnClickCheck;
   WizardForm.TasksList.OnClickCheck := @TaskClicked;
 end;
 
