@@ -111,11 +111,11 @@ It is still pinned after a restart. If you have not chosen a monitor in the sett
 one at the edge that leads to the laptop. Your own windows on that monitor stay behind the
 laptop's screen until you unpin it.
 
-While the laptop is off or out of reach, the monitor is yours as usual. The same goes while it asks
-for a PIN or password, unless you have turned on its [lock screen](#use-the-lock-screen). If the
-laptop's screen disappears while the pointer is on it, what you type is left out until you use the
-mouse or pause for 30 seconds. That is so that the rest of a password does not end up in one of your
-own programs.
+While the laptop is off or out of reach, the monitor is yours as usual. The same goes while it is
+locked and asks for your PIN or password, unless you
+[let your other computers use its lock screen](#use-the-lock-screen). If a pinned screen disappears
+while the pointer is on it, what you type is left out until you use the mouse or pause for 30 seconds.
+That is so that the rest of a password does not end up in one of your own programs.
 
 As long as the monitors of your computer are on and the laptop is not locked, its screen does not
 turn itself off, and it does not lock itself. That ends soon after you lock your computer, or an hour
@@ -205,17 +205,18 @@ Also good to know:
   have no administrator rights there, or the option was not set up: run the installer again with both
   options on, and look out for a message. Restarting the computer and signing in can help, too.
 - **You see the lock screen of a computer, but not the field for the PIN.** The field is only shown if
-  the [lock screen](#use-the-lock-screen) is turned on there. If it is, open the field from here, wait
-  ten seconds, unlock that computer and look at its log. If it says
+  you [let other computers use the lock screen](#use-the-lock-screen) there. If you do, open the field
+  from here, wait ten seconds, unlock that computer at its own keyboard and look at its log. If it says
   `the lock screen can be shown on other devices`, that computer could capture the field. After
-  `the lock screen cannot be shown on other devices:` comes the reason why it could not.
+  `the lock screen cannot be shown on other devices:` comes the reason why it could not. If it says
+  neither, the option may not have been set up. The point above tells what to do then.
 - **Unborder could not start, and the message says “reading the settings”.** Another program may be
   using the file with the settings. Open Unborder again a little later. It does not start without its
   settings, because it would forget your connected computers.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
-  to it, in `config.json`. Set `save_to` there to receive files in another folder. If a mistake in
-  that file makes it unusable, Unborder keeps it as `config.damaged.json` and starts over, without
-  your connected computers.
+  to it, in `config.json`. Set `save_to` there to receive files in another folder. Quit Unborder before
+  you change that file, or the change may be lost. If a mistake makes the file unusable, Unborder
+  keeps it as `config.damaged.json` and starts over, without your connected computers.
 
 ## Build
 

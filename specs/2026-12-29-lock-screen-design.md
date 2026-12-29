@@ -159,8 +159,8 @@ What decides this is plain logic without the system, in `src/lock.rs`, so that t
 
 *Changed on 2026-12-29, after 0.4.0 had run on two computers.* The clock is on the desktop of the user, and the
 background process can capture it without any help. It does so already. Only the field for the PIN needs the
-rights of the system. So the helper for the picture never captures anything else, and never gets to see the
-desktop of the user.
+rights of the system. So the helper for the picture hands over nothing else, and never goes to the desktop of
+the user.
 
 1. While another computer looks at the screen, the background process captures it as always. When Windows
    refuses because the field is there, and the computer is locked for certain, it connects to a second pipe of

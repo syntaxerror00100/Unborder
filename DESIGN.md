@@ -19,10 +19,11 @@ could not control them, and the pointer could not leave this device while one is
 sign-in task that the installer creates starts it this way. The window always runs with
 normal rights, so that files can be dropped on it.
 
-This is only safe in `C:\Program Files`, where nobody but administrators can change the program.
-With `/DIR=`, the installer puts it into any other folder. There, every program could replace it, and
-would have administrator rights at the next sign-in. So Unborder starts with normal rights then, there
-is no service for the lock screen, and the installer says so.
+Running as administrator is only safe in `C:\Program Files`, where nobody but administrators can
+change the program. With `/DIR=`, the installer can put it into another folder, where other programs
+may be able to replace it. What they put there would have administrator rights at the next sign-in. So
+outside of `C:\Program Files`, Unborder starts with normal rights, there is no service for the lock
+screen, and the installer says so.
 
 Files are always read and written with the user's normal rights. Otherwise any program could
 have the background process fetch files for it that only administrators may see. This includes its
@@ -43,7 +44,7 @@ whatever is registered for it, and every program can change that, too.
 | `config.rs` | The settings, the paired devices and the key of this device. |
 | `guard.rs` | Which devices may control this one while it runs as administrator. |
 | `pins.rs` | Screens that stay on a monitor, and how the pointer gets on and off them. |
-| `lock.rs` | Where input from others goes while this device is locked, and what may be pressed there. Pure logic, no system calls. |
+| `lock.rs` | Where input from others goes while this device is locked, what may be pressed there, and whether the field for the PIN may be shown. Pure logic, no system calls. |
 | `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
@@ -214,9 +215,9 @@ PINs pass through. The pictures get to the background process in a texture that 
 the image of the pointer comes through the pipe. The encoding is done in the background process, so
 that the media libraries never have the rights of the system.
 
-The second helper never captures anything but the field. The background process does not need it for
-the clock, and on the desktop of the user, it could see all the windows there. It also reads nothing
-from its connection, so nobody can tell it what to do. If something comes, it ends.
+The second helper hands over nothing but the field, and never goes to the desktop of the user. The
+background process does not need it for the clock, and there it could see all the windows. It also reads
+nothing from its connection, so nobody can tell it what to do. If something comes, it ends.
 
 Each time it has captured something, it asks three things before the background process gets it: does
 the system say for certain that the computer is locked, does the desktop of the field get the input,
@@ -224,10 +225,10 @@ and is `LogonUI.exe` from the Windows folder in front? A permission prompt is on
 only the last question keeps it out of the picture. Windows draws a moment later than it changes the
 window in front, so after a prompt the helper waits a little and starts capturing again.
 
-It ends when nobody looks any more, when another desktop gets the input, or when it is not certain
-that the computer is locked. Then the background process captures by itself again. For each lock, the
-log says once that the field can be shown, when the first picture of it is there, and once for each
-reason why it cannot.
+It ends when nobody looks any more, when another desktop gets the input, when it is not certain that
+the computer is locked, or when capturing has not worked for two seconds. Then the background process
+tries by itself again. For each lock, the log says once that the field can be shown, when the first
+picture of it is there, and once for each reason why it cannot.
 
 ## Showing screens
 
@@ -317,7 +318,8 @@ disappear, the pointer would come back, and the PIN could end up in a program he
 device can show the field, it says nothing for about two seconds, and the last picture stays. The
 locked one has to do this, because this one may have an older version. It also keeps its encoder,
 because making a new one takes time, too. If there is still no picture after that, it says so, and the
-monitor belongs to this device again. That can also be because a permission prompt is in front.
+monitor belongs to this device again. That also goes for a helper that runs but gives nothing, for
+example because a permission prompt is in front.
 
 The settings remember one pin for each monitor, and the last one that the user has pinned wins. A
 pinned screen stays on its monitor when the arrangement changes. Every device can change that one,
@@ -342,13 +344,14 @@ that anyway, by moving its pointer. The setting that allows others to see the sc
 A device that is locked and can show the field for the PIN does not stay on for a repeated `Play`. A
 lock screen that is always on is of no use to anybody. Windows does not say anything when the display
 turns off. There are just no more pictures, and the last one could be seen for hours. So the locked
-device sends a black one then, and the monitor stays pinned. It does not if it has said before that
-there is no picture, because the monitor belongs to this device then.
+device sends a black one then, and the monitor stays pinned. It sends none if it has said before that
+there is no picture, because by then the monitor belongs to the watching device again.
 
-The display is on again when the pointer moves there, or with the first `Play` of a visit, which moves
-it by one pixel and back. While the field is there, only the helper for keys can do that. The latest
-picture is sent again then, but only if it was captured while the device was locked. Otherwise it stays
-black until there is a new one, so that nobody sees again what was on the desktop before.
+The display is on again when the pointer moves there, or with the first `Play` of a visit, for which
+the locked device moves the pointer by one pixel and back. While the field is there, only the helper
+for keys can move it. The latest picture is sent again then, but only if it was captured while the
+device was locked. Otherwise the picture stays black until there is a new one, so that nobody sees
+again what was on the desktop before.
 
 While the field is there and cannot be shown, the locked device cannot be captured. It keeps the
 encoder and, after a while, only looks every few seconds whether it can again.
