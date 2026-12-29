@@ -73,8 +73,8 @@ enum Place {
     Nowhere,
 }
 
-/// What another device is holding down. It is also kept if it went nowhere, so that letting go of
-/// it never gets to the desktop.
+/// What another device is holding down. It is also kept if it went nowhere, so that neither a
+/// repeat nor letting go of it ever gets to the desktop.
 struct Press {
     what: Held,
     /// It is down on the desktop.
@@ -193,11 +193,18 @@ impl Hands {
 
     fn press(&mut self, what: Held, input: Input, now: Instant, here: impl Fn(Input)) {
         let at = self.pressed.iter().position(|press| press.what == what);
-        // A repeat of what is held since before the lock. The helper would take it for one that was
-        // pressed on the lock screen, and not let go of it.
-        let is_from_before =
-            self.state == State::Locked && at.is_some_and(|i| self.pressed[i].here);
-        let place = if is_from_before {
+        let is_left_out = at.is_some_and(|i| match self.state {
+            // A repeat of what is held since before the lock. The helper would take it for one
+            // that was pressed on the lock screen, and not let go of it.
+            State::Locked => self.pressed[i].here,
+            // A repeat of what the desktop has not seen going down, maybe a digit of a PIN.
+            _ => !self.pressed[i].here,
+        });
+        let place = if is_left_out {
+            // Somebody who holds a key down has not rested.
+            if let (State::Resting { last_key, .. }, Input::Key { .. }) = (&mut self.state, input) {
+                *last_key = now;
+            }
             Place::Nowhere
         } else {
             self.forward(input, now, here)
@@ -330,7 +337,7 @@ impl Fingers {
     ) -> Act {
         match held(input) {
             Some((what, true)) => self.press(what, input, sight, is_locked),
-            Some((what, false)) => self.let_go_of(what, input, is_locked),
+            Some((what, false)) => self.let_go_of(what, input),
             None => {
                 // Moving the pointer does nothing by itself.
                 let is_allowed = matches!(input, Input::Move { .. }) || sight().takes_mouse();
@@ -393,14 +400,14 @@ impl Fingers {
         act
     }
 
-    fn let_go_of(&mut self, what: Held, input: Input, is_locked: impl FnOnce() -> bool) -> Act {
+    /// Letting go presses nothing, so this does not ask whether it is locked.
+    fn let_go_of(&mut self, what: Held, input: Input) -> Act {
         let at = self.pressed.iter().position(|(other, _)| *other == what);
         match at.map(|i| self.pressed.swap_remove(i).1) {
-            Some(Finger::Down) => Act::Do(input),
             Some(Finger::Done | Finger::Opened) => Act::Skip,
-            // Pressed before the computer was locked. It could stay down otherwise.
-            None if is_locked() => Act::Do(input),
-            None => Act::Skip,
+            // It holds it down, or it was pressed before the computer was locked and could stay
+            // down otherwise.
+            Some(Finger::Down) | None => Act::Do(input),
         }
     }
 }
@@ -753,6 +760,49 @@ mod tests {
     }
 
     #[test]
+    fn what_did_not_get_to_the_desktop_does_not_repeat_there() {
+        // Given to the helper, left out without one, and left out right after unlocking.
+        for (has_helper, pressed_at) in [(true, 0), (false, 0), (false, 10_100)] {
+            let mut computer = Computer::new();
+            computer.set_session(0, Session::Locked);
+            let helper = has_helper.then(|| computer.helper());
+            if pressed_at == 0 {
+                // While it is locked, a repeat goes where the first one went.
+                computer.put(0, Session::Locked, down(FIVE));
+                computer.put(500, Session::Locked, down(FIVE));
+            }
+            computer.set_session(10_000, Session::Unlocked);
+            if pressed_at > 0 {
+                computer.put(pressed_at, Session::Unlocked, down(FIVE));
+            }
+            computer.put(11_100, Session::Unlocked, CLICK);
+            assert_eq!(computer.here(), [CLICK]);
+            computer.put_unasked(11_200, down(FIVE));
+            computer.put_unasked(11_300, up(FIVE));
+            assert_eq!(computer.here(), []);
+            let got = helper.map(|h| got(&h));
+            assert_eq!(
+                got,
+                has_helper.then(|| vec![down(FIVE), down(FIVE), up(FIVE)])
+            );
+            computer.put_unasked(11_400, down(FIVE));
+            assert_eq!(computer.here(), [down(FIVE)]);
+        }
+    }
+
+    /// Somebody who holds a key down has not rested.
+    #[test]
+    fn a_repeat_of_what_was_left_out_starts_the_rest_over() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        computer.put(0, Session::Locked, down(FIVE));
+        computer.set_session(10_000, Session::Unlocked);
+        computer.put(13_000, Session::Unlocked, down(FIVE));
+        computer.put(14_900, Session::Unlocked, down(A));
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
     fn a_new_helper_knows_nothing_of_the_old_one() {
         let mut computer = Computer::new();
         computer.set_session(0, Session::Locked);
@@ -927,9 +977,11 @@ mod tests {
             act(&mut fingers, sight, input);
             assert!(act(&mut fingers, FIELD, release) == Act::Skip, "{sight:?}");
         }
-        // Never seen here, so pressed before the computer was locked.
+        // Never seen here, so pressed before the computer was locked. Nothing is pressed by
+        // letting go, so the system is not asked.
         for release in [up(WIN), up(L), UNCLICK] {
-            assert!(act(&mut fingers, ELSE, release) == Act::Do(release));
+            let act = fingers.act(release, || ELSE, || panic!("asked"));
+            assert!(act == Act::Do(release));
         }
     }
 
@@ -937,9 +989,11 @@ mod tests {
     fn nothing_is_pressed_unless_it_is_locked() {
         let unlocked = |fingers: &mut Fingers, input| fingers.act(input, || FIELD, || false);
         let mut fingers = Fingers::default();
-        for input in [down(ONE), down(SHIFT), CLICK, WHEEL, MOVE, up(WIN)] {
+        for input in [down(ONE), down(SHIFT), CLICK, WHEEL, MOVE] {
             assert!(unlocked(&mut fingers, input) == Act::Skip);
         }
+        // Otherwise the Windows key could stay down.
+        assert!(unlocked(&mut fingers, up(WIN)) == Act::Do(up(WIN)));
         let mut fingers = Fingers::default();
         let clock = fingers.act(down(ONE), || CLOCK, || false);
         assert!(clock == Act::Skip);
