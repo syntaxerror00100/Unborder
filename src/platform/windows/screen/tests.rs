@@ -225,9 +225,11 @@ fn nobody_waits_forever_for_a_decoder() {
     }
 }
 
-/// With the last `Media` of a program, the system would unload the decoder, see `keep_libraries`. If
-/// that is still in use then, the program crashes. So this needs a program of its own, where no other
-/// test has a `Media`.
+/// With the last `Media` of a program, the system would unload the decoder. If that is still in use
+/// then, the program crashes. So this needs a program of its own, where no other test has a `Media`.
+///
+/// `Decoder` has a `Media` of its own, and there is `keep_libraries`. Each of them is enough, so this
+/// only fails if both are gone.
 #[test]
 fn a_decoder_is_not_unloaded_while_it_is_in_use() {
     passes_alone("tests::many_screens_are_no_longer_shown");

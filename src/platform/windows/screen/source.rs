@@ -106,7 +106,8 @@ struct State {
     playing: bool,
     /// See `Video::Play`.
     visit: u64,
-    /// Nobody has looked for a moment.
+    /// The other device has stopped looking since the last task, even if it looks again by now. What
+    /// it was not told until then does not count for the next visit.
     has_left: bool,
     /// The screen may be another one, or have another size, than when everything was set up.
     outdated: bool,

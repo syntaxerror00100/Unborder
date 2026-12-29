@@ -773,17 +773,25 @@ mod tests {
     #[test]
     #[ignore = "only runs in a process that the test above has started"]
     fn encoders_go_with_something_left_to_do() {
+        /// The tests after this one get all processors again.
+        struct Back(usize);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                unsafe { SetProcessAffinityMask(GetCurrentProcess(), self.0) };
+            }
+        }
         let Some(gpu) = gpu_alone() else { return };
         // The thread that sends a screen has this priority, too. On a single processor, the encoder
         // is always the one that is too late then, and not only once in a hundred times.
         input::raise_thread_priority();
         let (mut processors, mut all) = (0, 0);
-        unsafe {
+        let _back = unsafe {
             let me = GetCurrentProcess();
             assert_ne!(GetProcessAffinityMask(me, &mut processors, &mut all), 0);
             let one = processors & processors.wrapping_neg();
             assert_ne!(SetProcessAffinityMask(me, one), 0);
-        }
+            Back(processors)
+        };
         let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
         for _ in 0..10 {
             // What a studio has, and lets go of in this order.

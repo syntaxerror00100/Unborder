@@ -452,8 +452,8 @@ pub(super) struct Pipe {
 }
 
 impl Pipe {
-    /// One of the pipes of the service, which was this process a moment ago. `now` says which one it
-    /// is now. Nothing may be read or written before this is certain.
+    /// One of the pipes of the service. A moment ago, the process of the service was `service`, and
+    /// `now` says which one it is now. Nothing may be read or written before this is certain.
     pub(super) fn of_service(
         name: &str,
         patience: Duration,

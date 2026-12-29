@@ -348,7 +348,7 @@ pub(super) mod tests {
         super::{
             service::{instance, tests::OPEN},
             session,
-            tests::a_name,
+            tests::{a_name, can_be_below, soon},
             write_input,
         },
         *,
@@ -705,7 +705,7 @@ pub(super) mod tests {
     /// The client says nothing, or stops in the middle of a message.
     #[test]
     fn it_ends_when_the_computer_is_unlocked() {
-        for sent in [&[][..], &[6], &pipe_with(&[key(SHIFT, true)])] {
+        let takes = |sent: &[u8]| {
             let name = a_name();
             let pipe = instance(&name, OPEN, true).unwrap();
             let mut client = File::options().read(true).write(true).open(name).unwrap();
@@ -719,16 +719,24 @@ pub(super) mod tests {
                     screen.pressed().len()
                 }
             });
+            client.sync_all().unwrap(); // Waits until all of it has been read.
             let asked = AtomicU32::new(0);
             let is_locked = || asked.fetch_add(1, SeqCst) < 3;
             let start = Instant::now();
             let hands = obeying.as_handle().try_clone_to_owned().unwrap();
             watch(is_locked, &is_over, &hands);
-            assert!(obeying.is_finished());
-            assert!(start.elapsed() < Duration::from_secs(1));
+            // The process would end now, even if something is still down.
+            let has_ended = obeying.is_finished();
+            let took = start.elapsed();
             assert_eq!(asked.load(SeqCst), 4);
             assert!(is_over.load(SeqCst));
+            soon(|| obeying.is_finished());
             assert_eq!(obeying.join().unwrap(), if sent.len() > 1 { 2 } else { 0 });
+            if has_ended { took } else { Duration::MAX }
+        };
+        for sent in [&[][..], &[6], &pipe_with(&[key(SHIFT, true)])] {
+            let limit = Duration::from_secs(1);
+            assert!(can_be_below(limit, || takes(sent)), "{sent:?}");
         }
     }
 

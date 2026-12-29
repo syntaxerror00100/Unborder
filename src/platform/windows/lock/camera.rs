@@ -1,6 +1,7 @@
 //! The helper for the picture. It has the rights of the system on the desktop of the field for the
-//! PIN, and hands pictures of that field to the background process. It captures nothing else.
-//! Nobody can tell it anything, because it reads nothing from its connection.
+//! PIN, and hands pictures of that field to the background process. It captures first and then
+//! checks what is there, and hands over nothing else. Nobody can tell it anything, because it reads
+//! nothing from its connection.
 
 use super::{
     super::{
@@ -134,7 +135,7 @@ trait System {
     fn stop(&mut self);
 }
 
-/// Captures the field, and nothing else.
+/// Captures the screen, and hands over only the field.
 struct Camera<S> {
     system: S,
     gpu: Gpu,
