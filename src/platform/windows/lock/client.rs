@@ -2,7 +2,7 @@
 //! up the connection to the helper, and `HANDS` gives it the input.
 
 use super::{
-    super::{input, wide},
+    super::{input, power, wide},
     READY, check, waiting, write_input,
 };
 use crate::{
@@ -65,6 +65,8 @@ trait System: Sync + 'static {
     /// The process that the system runs for the service. `None` if there is no such service, and an
     /// error if it does not run.
     fn service(&self) -> Result<Option<u32>>;
+    /// Keeps the computer awake for others, see `power::stay_reachable`.
+    fn stay_reachable(&self, is_wanted: impl Fn() -> bool + Send + 'static);
     fn log(&self, line: &str);
 }
 
@@ -104,6 +106,10 @@ impl System for Windows {
         process_of(super::SERVICE)
     }
 
+    fn stay_reachable(&self, is_wanted: impl Fn() -> bool + Send + 'static) {
+        power::stay_reachable(is_wanted);
+    }
+
     fn log(&self, line: &str) {
         crate::log!("{line}");
     }
@@ -123,6 +129,13 @@ struct Lock {
     /// It still has that thread: as far as is known, the computer has not been unlocked since then,
     /// and there is a service.
     lasts: bool,
+}
+
+impl Lock {
+    /// Whether this is still the lock with this number.
+    fn is_still(&self, number: u64) -> bool {
+        self.lasts && self.number == number
+    }
 }
 
 impl<S: System> Client<S> {
@@ -257,6 +270,10 @@ impl<S: System> Watch<S> {
             let line = "the lock screen can be used from other devices";
             self.client.system.log(line);
             self.has_worked = Some(true);
+            // Nobody can use it any more once this computer has gone to sleep.
+            let (client, number) = (self.client, self.number);
+            let is_wanted = move || client.lock.lock().unwrap().is_still(number);
+            client.system.stay_reachable(is_wanted);
         }
         let start = Instant::now();
         loop {
@@ -349,7 +366,7 @@ impl<S: System> Watch<S> {
     }
 
     fn is_about(&self, lock: &Lock) -> bool {
-        lock.lasts && lock.number == self.number
+        lock.is_still(self.number)
     }
 }
 
@@ -519,6 +536,8 @@ mod tests {
         /// Says what it knows about the service. Gets how often it was asked.
         service: Box<dyn Fn(u32) -> Answer + Send + Sync>,
         asked: AtomicU32,
+        /// What each call of `stay_reachable` was given.
+        wishes: Mutex<Vec<Box<dyn Fn() -> bool + Send>>>,
         lines: Mutex<Vec<String>>,
         has_threads: AtomicBool,
     }
@@ -556,6 +575,19 @@ mod tests {
             (self.service)(self.asked.fetch_add(1, SeqCst) + 1)
         }
 
+        fn stay_reachable(&self, is_wanted: impl Fn() -> bool + Send + 'static) {
+            // The real one asks right away, so the lock of the client must not be held here. It is
+            // asked on another thread, so that this fails and does not wait for itself.
+            let (sender, receiver) = channel();
+            thread::spawn(move || {
+                is_wanted();
+                let _ = sender.send(is_wanted);
+            });
+            let answered = receiver.recv_timeout(Duration::from_secs(5));
+            let is_wanted = answered.expect("it would wait for itself");
+            self.wishes.lock().unwrap().push(Box::new(is_wanted));
+        }
+
         fn log(&self, line: &str) {
             self.lines.lock().unwrap().push(line.into());
         }
@@ -571,6 +603,7 @@ mod tests {
             session: Mutex::new(Session::Locked),
             service: Box::new(service),
             asked: AtomicU32::new(0),
+            wishes: Mutex::default(),
             lines: Mutex::default(),
             has_threads: AtomicBool::new(true),
         })))
@@ -625,6 +658,16 @@ mod tests {
 
         fn lines(&self) -> Vec<String> {
             self.system.lines.lock().unwrap().clone()
+        }
+
+        /// How often it was asked to stay reachable.
+        fn wishes(&self) -> usize {
+            self.system.wishes.lock().unwrap().len()
+        }
+
+        /// What the call with this number, from zero on, says now.
+        fn is_wanted(&self, call: usize) -> bool {
+            (self.system.wishes.lock().unwrap()[call])()
         }
     }
 
@@ -714,6 +757,7 @@ mod tests {
             assert!(self.is_left());
             assert!(!computer.has_helper());
             assert_eq!(computer.here(), []);
+            assert_eq!(computer.wishes(), 0, "there was no helper");
         }
     }
 
@@ -771,6 +815,33 @@ mod tests {
         computer.unlocked();
         soon(|| server.is_left());
         assert!(!computer.has_helper());
+    }
+
+    #[test]
+    fn it_stays_reachable_once_for_each_lock_from_its_first_helper_on() {
+        let computer = computer_with_service();
+        let mut server = Server::new(computer);
+        computer.locked();
+        soon(|| server.was_used());
+        thread::sleep(SECOND);
+        assert_eq!(computer.wishes(), 0, "there is no helper yet");
+        server.say(READY);
+        soon(|| computer.wishes() == 1);
+        assert!(computer.is_wanted(0));
+
+        // Another helper for the same lock. Once it has got something, it would have asked again.
+        drop(server);
+        let _server = Server::ready(computer);
+        assert_eq!(computer.wishes(), 1);
+        computer.unlocked();
+        assert!(!computer.is_wanted(0));
+
+        let _server = Server::ready(computer);
+        assert_eq!(computer.wishes(), 2);
+        assert!(computer.is_wanted(1));
+        assert!(!computer.is_wanted(0), "that lock is over");
+        computer.unlocked();
+        assert!(!computer.is_wanted(1));
     }
 
     /// Nobody could, because it gets nothing, but it would be the way to administrator rights.
@@ -835,6 +906,7 @@ mod tests {
         soon(|| computer.asked() >= 3);
         assert!(!server.was_used());
         assert_eq!(computer.lines(), [NOT_RUNNING]);
+        assert_eq!(computer.wishes(), 0);
         // It may only be updated just now. So nothing gets to the desktop.
         computer.type_five();
         assert!(computer.is_locked());
@@ -894,6 +966,7 @@ mod tests {
         assert_all_arrive();
         assert!(!server.was_used());
         assert!(computer.lines().is_empty());
+        assert_eq!(computer.wishes(), 0);
 
         // The next lock starts over, and there is a service now.
         drop(server);
