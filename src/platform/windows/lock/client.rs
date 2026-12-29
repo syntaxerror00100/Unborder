@@ -211,7 +211,8 @@ struct Watch<S: System> {
     tries: u32,
     /// When the system was asked the last time whether the computer is locked.
     asked: Option<Instant>,
-    /// What the log says about this lock.
+    /// What the log says about this lock. Once it says that it works, staying awake has been asked
+    /// for, too.
     has_worked: Option<bool>,
 }
 

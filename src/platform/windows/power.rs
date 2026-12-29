@@ -80,22 +80,20 @@ struct Wish {
     is_wanted: Box<dyn Fn() -> bool + Send>,
 }
 
-/// For the thread of `stay_reachable`. `None` if there is none, and `Some(None)` if there is nothing
-/// new for it.
-type Inbox = Mutex<Option<Option<Wish>>>;
-
 /// Keeps the computer awake, so that others can reach it, but lets the screen turn off. It does so
 /// while it is plugged in, `is_wanted` says so and four hours have not passed. A later call takes
-/// the place of this one, and the four hours start again.
+/// the place of this one, and the four hours start again. It calls `is_wanted` right away, so the
+/// caller must not hold anything that `is_wanted` takes.
 pub(super) fn stay_reachable(is_wanted: impl Fn() -> bool + Send + 'static) {
-    static INBOX: Inbox = Mutex::new(None);
+    /// The latest wish, for the thread. `None` if there is no thread.
+    static LATEST: Mutex<Option<Wish>> = Mutex::new(None);
     let wish = Wish {
         since: Instant::now(),
         is_wanted: Box::new(is_wanted),
     };
-    hand_over(&INBOX, wish, |mut wish| {
-        let hold = move || {
-            while let Some(state) = look(&INBOX, &mut wish, Instant::now(), is_plugged_in()) {
+    hand_over(&LATEST, wish, || {
+        let hold = || {
+            while let Some(state) = look(&LATEST, Instant::now(), is_plugged_in()) {
                 // This belongs to the thread that asks for it.
                 unsafe { SetThreadExecutionState(state) };
                 thread::sleep(LOOK);
@@ -107,49 +105,43 @@ pub(super) fn stay_reachable(is_wanted: impl Fn() -> bool + Send + 'static) {
     });
 }
 
-/// Gives the wish to the thread that is there, or has one started with it.
-fn hand_over(inbox: &Inbox, wish: Wish, start: impl FnOnce(Wish) -> io::Result<()>) {
-    let mut inbox = inbox.lock().unwrap();
+/// Puts the wish where the thread finds it, and has one started if there is none.
+fn hand_over(latest: &Mutex<Option<Wish>>, wish: Wish, start: impl FnOnce() -> io::Result<()>) {
+    let mut latest = latest.lock().unwrap();
     // The thread of a lock can be held up, and call this after the one of the next lock has. Asking
     // takes the lock of the client, which is never held during a call to `stay_reachable`.
     if !(wish.is_wanted)() {
         return;
     }
-    if let Some(new) = inbox.as_mut() {
-        *new = Some(wish);
-        return;
+    if latest.replace(wish).is_some() {
+        return; // The thread is still there.
     }
-    match start(wish) {
-        Ok(()) => *inbox = Some(None),
-        Err(e) => log!("starting a thread: {e}"),
+    if let Err(e) = start() {
+        log!("starting a thread: {e}");
+        *latest = None;
     }
 }
 
 /// What the thread asks the system for until it looks again, or `None` if it has to end.
 fn look(
-    inbox: &Inbox,
-    wish: &mut Wish,
+    latest: &Mutex<Option<Wish>>,
     now: Instant,
     is_plugged_in: bool,
 ) -> Option<EXECUTION_STATE> {
-    loop {
-        if let Some(new) = inbox.lock().unwrap().as_mut().and_then(Option::take) {
-            *wish = new;
-        }
-        let locked_for = now.saturating_duration_since(wish.since);
-        let is_wanted = (wish.is_wanted)();
-        if is_reachable(locked_for, is_wanted, is_plugged_in) {
-            return Some(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-        }
-        // Only the power is missing.
-        if is_reachable(locked_for, is_wanted, true) {
-            return Some(ES_CONTINUOUS);
-        }
-        // Unless another wish has come in the meantime, this is the end.
-        if inbox.lock().unwrap().take_if(|new| new.is_none()).is_some() {
-            return None;
-        }
+    // Held to the end, so that no wish can come between finding that it is over and ending.
+    let mut latest = latest.lock().unwrap();
+    let wish = latest.as_ref()?;
+    let locked_for = now.saturating_duration_since(wish.since);
+    let is_wanted = (wish.is_wanted)();
+    if is_reachable(locked_for, is_wanted, is_plugged_in) {
+        return Some(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
     }
+    // Only the power is missing.
+    if is_reachable(locked_for, is_wanted, true) {
+        return Some(ES_CONTINUOUS);
+    }
+    *latest = None;
+    None
 }
 
 fn is_reachable(locked_for: Duration, is_wanted: bool, is_plugged_in: bool) -> bool {
@@ -282,85 +274,69 @@ mod tests {
         Wish { since, is_wanted }
     }
 
-    /// What the thread that has to be started for this gets.
+    /// Hands this over while there is no thread, so that one has to be started.
     #[track_caller]
-    fn with_thread(inbox: &Inbox, first: Wish) -> Wish {
-        let mut got = None;
-        hand_over(inbox, first, |wish| {
-            got = Some(wish);
+    fn with_thread(latest: &Mutex<Option<Wish>>, first: Wish) {
+        let mut is_started = false;
+        hand_over(latest, first, || {
+            is_started = true;
             Ok(())
         });
-        got.expect("no thread was started")
+        assert!(is_started, "no thread was started");
     }
 
     #[test]
     fn the_thread_waits_for_power_and_ends_when_it_is_over() {
         static IS_LOCKED: AtomicBool = AtomicBool::new(true);
-        let (inbox, start) = (Inbox::default(), Instant::now());
+        let (latest, start) = (Mutex::default(), Instant::now());
         let is_locked = || IS_LOCKED.load(Relaxed);
-        let mut current = with_thread(&inbox, wish(start, is_locked));
-        let mut after =
-            |hours, is_plugged_in| look(&inbox, &mut current, start + hours * HOUR, is_plugged_in);
+        with_thread(&latest, wish(start, is_locked));
+        let after = |hours, is_plugged_in| look(&latest, start + hours * HOUR, is_plugged_in);
         assert_eq!(after(0, true), AWAKE);
         assert_eq!(after(1, false), WAITS);
         assert_eq!(after(2, true), AWAKE);
         assert_eq!(after(4, false), None, "there is nothing left to wait for");
 
         // Being unlocked ends it, too, also while it waits.
-        let mut current = with_thread(&inbox, wish(start, is_locked));
-        assert_eq!(look(&inbox, &mut current, start, false), WAITS);
+        with_thread(&latest, wish(start, is_locked));
+        assert_eq!(look(&latest, start, false), WAITS);
         IS_LOCKED.store(false, Relaxed);
-        assert_eq!(look(&inbox, &mut current, start, false), None);
+        assert_eq!(look(&latest, start, false), None);
     }
 
     #[test]
     fn the_next_lock_takes_over_the_thread_and_its_time_starts_again() {
         static IS_FIRST_LOCKED: AtomicBool = AtomicBool::new(true);
-        let (inbox, start) = (Inbox::default(), Instant::now());
-        let first = wish(start, || IS_FIRST_LOCKED.load(Relaxed));
-        let mut current = with_thread(&inbox, first);
+        let (latest, start) = (Mutex::default(), Instant::now());
+        with_thread(&latest, wish(start, || IS_FIRST_LOCKED.load(Relaxed)));
         IS_FIRST_LOCKED.store(false, Relaxed);
         let second = wish(start + 3 * HOUR, || true);
-        hand_over(&inbox, second, |_| panic!("a second thread"));
-        assert_eq!(look(&inbox, &mut current, start + 6 * HOUR, true), AWAKE);
-        assert_eq!(look(&inbox, &mut current, start + 7 * HOUR, true), None);
+        hand_over(&latest, second, || panic!("a second thread"));
+        assert_eq!(look(&latest, start + 6 * HOUR, true), AWAKE);
+        assert_eq!(look(&latest, start + 7 * HOUR, true), None);
         // Now there is none, so the lock after that needs a new one.
-        with_thread(&inbox, wish(start + 8 * HOUR, || true));
-    }
-
-    /// The next lock comes while the thread asks about the one before.
-    #[test]
-    fn a_wish_that_comes_just_before_the_end_is_not_lost() {
-        static INBOX: Inbox = Mutex::new(None);
-        let start = Instant::now();
-        with_thread(&INBOX, wish(start, || true));
-        let mut current = wish(start, move || {
-            assert!(INBOX.try_lock().is_ok(), "it would wait for itself");
-            hand_over(&INBOX, wish(start, || true), |_| panic!("a second thread"));
-            false
-        });
-        assert_eq!(look(&INBOX, &mut current, start, true), AWAKE);
+        with_thread(&latest, wish(start + 8 * HOUR, || true));
     }
 
     /// The thread of a lock can be held up for so long that the next one has asked first.
     #[test]
     fn a_wish_that_comes_too_late_changes_nothing() {
-        let (inbox, start) = (Inbox::default(), Instant::now());
-        hand_over(&inbox, wish(start, || false), |_| panic!("nobody wants it"));
-        let mut current = with_thread(&inbox, wish(start, || true));
+        let (latest, start) = (Mutex::default(), Instant::now());
+        hand_over(&latest, wish(start, || false), || panic!("nobody wants it"));
+        with_thread(&latest, wish(start, || true));
         let next = wish(start + HOUR, || true);
-        hand_over(&inbox, next, |_| panic!("a second thread"));
+        hand_over(&latest, next, || panic!("a second thread"));
         let late = wish(start, || false);
-        hand_over(&inbox, late, |_| panic!("a second thread"));
-        assert_eq!(look(&inbox, &mut current, start + 4 * HOUR, true), AWAKE);
+        hand_over(&latest, late, || panic!("a second thread"));
+        assert_eq!(look(&latest, start + 4 * HOUR, true), AWAKE);
     }
 
     #[test]
     fn a_thread_that_did_not_start_can_start_at_the_next_lock() {
-        let (inbox, start) = (Inbox::default(), Instant::now());
-        let no_thread = |_| Err(ErrorKind::OutOfMemory.into());
-        hand_over(&inbox, wish(start, || true), no_thread);
-        with_thread(&inbox, wish(start, || true));
+        let (latest, start) = (Mutex::default(), Instant::now());
+        let no_thread = || Err(ErrorKind::OutOfMemory.into());
+        hand_over(&latest, wish(start, || true), no_thread);
+        with_thread(&latest, wish(start, || true));
     }
 
     #[test]
