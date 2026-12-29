@@ -157,21 +157,45 @@ What decides this is plain logic without the system, in `src/lock.rs`, so that t
 
 ### The picture
 
-A second helper captures the main monitor the way `camera.rs` does, on whichever desktop gets the input, and
-starts again when that changes. It copies each picture into a texture that the background process can open,
-too. So nothing leaves the graphics card, and `source.rs` goes on converting, encoding and sending. It only
-gets its pictures from somewhere else while the computer is locked. The image of the pointer comes through
-the pipe.
+*Changed on 2026-12-29, after 0.4.0 had run on two computers.* The clock is on the desktop of the user, and the
+background process can capture it without any help. It does so already. Only the field for the PIN needs the
+rights of the system. So the helper for the picture never captures anything else, and never gets to see the
+desktop of the user.
 
-It only captures while somebody is looking. If it does not work, everything is as today: the other
-computer is told that the screen is not available, and the monitor belongs to it again.
+1. While another computer looks at the screen, the background process captures it as always. When Windows
+   refuses because the field is there, and the computer is locked for certain, it connects to a second pipe of
+   the service. It checks who is at the other end in the same way as for keys.
+2. The service starts a second helper, on the desktop of the field. It reads nothing from its connection, so
+   nobody can tell it anything.
+3. The helper makes a texture on the graphics card, and gives the background process access to it. Both use it in
+   turn. So nothing leaves the graphics card, and `source.rs` goes on converting, encoding and sending. The image
+   of the pointer comes through the pipe.
+4. The helper ends when nobody looks any more, when another desktop gets the input, or when it is not certain
+   that the computer is locked. Then the background process captures by itself again.
+
+Right before each picture is handed over, the helper makes sure that the session is locked, that `Winlogon` gets
+the input, and that `LogonUI.exe` from the Windows folder is in front. A permission prompt is on the same desktop,
+so there is no picture of it.
+
+Changing from one to the other takes a moment. Today the other computer hears at once that the screen is not
+available. Then a pinned screen disappears, the pointer comes home, and a PIN could end up in a program there. So
+if there is a service, the locked computer says nothing for up to two seconds, and the last picture stays that
+long. This has to happen on the locked computer, because the other one may have an older version.
+
+If it does not work, everything is as today: the other computer is told that the screen is not available, and the
+monitor belongs to it again. The pointer then comes back although nobody wanted that. Up to now, what is typed
+after it does nothing until the mouse is used or nothing is typed for two seconds. That is too short for a PIN.
+For a pinned screen, it is 30 seconds from now on *(my call)*, counted from when it has disappeared.
 
 While it is locked, a pinned screen does not keep the display of the laptop on. It goes dark after a while on
-both, and comes back when the pointer gets there *(my call)*. Today `Video::Play` keeps it on. Turning it on
-with a small movement (`power::show_to_other`) has to go through the helper then.
+both, and comes back when the pointer gets there *(my call)*. Windows does not say anything when the display is
+off, and there are just no more pictures. So the locked computer sends a black one then. The monitor stays pinned.
+Turning the display on with a small movement (`power::show_to_other`) goes through the helper for keys.
 
 Who may see the lock screen? Those who may see the screen, with the setting that exists. The lock screen can
 show the user's name and notifications.
+
+The log says once for each lock that the lock screen can be shown, and once each different reason why it cannot.
 
 ### Staying awake
 
@@ -212,7 +236,7 @@ It is done, too, and everything works: see the same file.
 
 1. Keyboard and mouse: the switch in `inject`, the service and the helper, staying awake, the installer,
    README and DESIGN. This is version 0.4.0.
-2. The picture. This is version 0.5.0.
+2. The picture. This is version 0.5.0. Both are released together (`specs/2026-12-29-lock-screen-picture-plan.md`).
 
 ## Testing
 

@@ -37,3 +37,17 @@ To remember for the second part:
 - On `Default`, only hand over pictures while `LockApp.exe` is in front. It is also the desktop of the user.
 - `AcquireSync` in the `windows` crate says that all is well when the time is over or the other process is gone.
 - Not tested: other graphics cards, more than one monitor, HDR.
+
+## Version 0.4.0 on two computers
+
+The user's own test, 2026-12-29. The laptop had 0.4.0 with both options on, the desktop PC still had 0.3.0. The
+laptop's screen was shown on the desktop PC, and not pinned.
+
+| Question | Answer |
+| --- | --- |
+| Does a key from the other computer open the field? | Yes, Space and Enter do |
+| Does the PIN arrive? | Yes. The first digit showed as a dot on the laptop, and the PIN unlocked it |
+| What is shown on the other computer? | The clock. The picture ends when the field opens, because only the system can capture that |
+
+Not tested yet: a wrong PIN, clicking, Windows + L from the other computer, a pinned screen, sleep, permission
+prompts, turning the option off, and uninstalling.
