@@ -6,6 +6,7 @@ rust-version = "1.89"
 description = "One mouse, one keyboard and one clipboard across all your computers."
 license = "MIT"
 repository = "https://github.com/syntaxerror00100/Unborder"
+default-run = "unborder"
 
 [dependencies]
 anyhow = "1"
@@ -62,6 +63,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -71,6 +75,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -79,15 +84,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(windows)'.dev-dependencies]
-# For a clipboard that is not the one of the user, for programs that must not show messages, and
-# for the other end of a pipe.
-windows-sys = { version = "0.61", features = [
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_IO",
-    "Win32_System_StationsAndDesktops",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

@@ -3,24 +3,35 @@
 //! system rights in the session of the user. What may be pressed is decided in `crate::lock`.
 
 mod client;
+mod helper;
+mod service;
 
 pub use client::{locked, unlocked};
 
 use super::rights::check;
 use crate::{lock::Session, proto::Input};
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use std::{
+    env,
     fs::File,
     io::{self, Read, Write},
-    os::windows::io::AsRawHandle,
+    os::windows::io::{AsRawHandle, OwnedHandle},
+    panic, process,
     ptr::null_mut,
 };
-use windows_sys::Win32::System::{
-    Pipes::PeekNamedPipe,
-    RemoteDesktop::{
-        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
-        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
-        WTSSessionInfoEx,
+use windows_sys::Win32::{
+    Foundation::WAIT_OBJECT_0,
+    System::{
+        Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
+        IO::CancelSynchronousIo,
+        LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
+        Pipes::PeekNamedPipe,
+        RemoteDesktop::{
+            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+            WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
+            WTSSessionInfoEx,
+        },
+        Threading::WaitForSingleObject,
     },
 };
 
@@ -31,6 +42,28 @@ pub const SERVICE: &str = "UnborderLock";
 pub const READY: u8 = 1;
 /// How long an input can be on the pipe, without the byte for its length.
 const MAX_INPUT: usize = 64;
+
+/// Comes first in `unborder-lock.exe`. If it crashes, Windows must not write what is in its memory
+/// into a report, and must not show a message. A panic just ends it.
+///
+/// The manifest says where the libraries come from that it starts with. This is for those that are
+/// loaded later.
+pub fn prepare() -> Result<()> {
+    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS) };
+    panic::set_hook(Box::new(|_| process::exit(1)));
+    check(unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) })?;
+    Ok(())
+}
+
+/// What `unborder-lock.exe` does. Without arguments it is the service.
+pub fn run_lock_program() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match &args[..] {
+        [] => service::run(),
+        [what, session] if what == helper::ARGUMENT => helper::run(session),
+        _ => bail!("only the service starts this"),
+    }
+}
 
 /// Whether this session is locked. `Unknown` unless it is the one at the screen.
 pub fn session(id: u32) -> Session {
@@ -96,10 +129,47 @@ fn waiting(pipe: &File) -> io::Result<u32> {
     Ok(count)
 }
 
+/// Ends the waiting of a thread for input, so that it can come to its end. Waits for that, but not
+/// for much longer than a second.
+fn interrupt(thread: &OwnedHandle) {
+    let thread = thread.as_raw_handle();
+    for _ in 0..100 {
+        // It may just be doing something else, so once is not enough.
+        unsafe { CancelSynchronousIo(thread) };
+        if unsafe { WaitForSingleObject(thread, 10) } == WAIT_OBJECT_0 {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{Button, Key};
+    use crate::{
+        id::random_u64,
+        proto::{Button, Key},
+    };
+    use std::{
+        os::windows::io::AsHandle,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[track_caller]
+    pub(super) fn soon(what: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !what() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "it takes too long"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(super) fn a_name() -> String {
+        format!(r"\\.\pipe\unborder-test-{:x}", random_u64())
+    }
 
     #[test]
     fn inputs_survive_the_way() {
@@ -166,6 +236,21 @@ mod tests {
             assert!(read_input(&mut rest).is_err());
             assert_eq!(rest.len(), 3, "{len}");
         }
+    }
+
+    /// It only waits for input a moment later, and nothing ever comes.
+    #[test]
+    fn a_thread_that_is_busy_can_be_interrupted() {
+        let name = a_name();
+        let mut pipe = service::instance(&name, service::tests::OPEN, true).unwrap();
+        let _client = File::options().read(true).write(true).open(name).unwrap();
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            read_input(&mut pipe).is_err()
+        });
+        interrupt(&thread.as_handle().try_clone_to_owned().unwrap());
+        assert!(thread.is_finished());
+        assert!(thread.join().unwrap());
     }
 
     /// Only asks. The computer may be locked while this runs.

@@ -363,22 +363,26 @@ pub(super) static HANDS: Mutex<Hands> = Mutex::new(Hands::new());
 /// Does what another device says. While the computer is locked, only the helper can.
 pub fn inject(input: Input) {
     let mut hands = HANDS.lock().unwrap();
-    hands.put(input, lock::own_session, Instant::now(), press);
+    let here = |input| {
+        press(input);
+    };
+    hands.put(input, lock::own_session, Instant::now(), here);
 }
 
-/// The same, but always here.
-pub(super) fn press(input: Input) {
-    send(&[record(input)]);
+/// The same, but always here. False if it has not arrived, for example because this thread is not
+/// on the desktop that gets the input.
+pub(super) fn press(input: Input) -> bool {
+    send(&[record(input)])
 }
 
 /// Presses a key and lets go of it in one step, so that nothing can come in between.
-pub fn tap(key: Key) {
-    send(&[true, false].map(|down| record(Input::Key { key, down })));
+pub(super) fn tap(key: Key) -> bool {
+    send(&[true, false].map(|down| record(Input::Key { key, down })))
 }
 
-fn send(records: &[INPUT]) {
+fn send(records: &[INPUT]) -> bool {
     let (count, size) = (records.len() as u32, size_of::<INPUT>() as i32);
-    unsafe { SendInput(count, records.as_ptr(), size) };
+    unsafe { SendInput(count, records.as_ptr(), size) == count }
 }
 
 fn record(input: Input) -> INPUT {

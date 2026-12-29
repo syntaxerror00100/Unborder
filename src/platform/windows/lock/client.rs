@@ -444,18 +444,29 @@ impl Drop for Handle {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::read_input, *};
+    use super::{
+        super::{
+            helper, read_input,
+            service::{self, Helper},
+            tests::{a_name, soon},
+        },
+        *,
+    };
     use crate::{
         id::random_u64,
+        lock::{Act, Desk, Program, Sight},
         proto::{Button, Key},
     };
     use anyhow::bail;
     use std::{
         cell::Cell,
-        os::windows::io::FromRawHandle,
+        os::windows::io::{AsHandle, FromRawHandle},
         process,
         ptr::null_mut,
-        sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        },
     };
     use windows_sys::Win32::{
         Foundation::{
@@ -481,6 +492,7 @@ mod tests {
         "the lock screen cannot be used from other devices: the service is not running";
     const WORKS: &str = "the lock screen can be used from other devices";
 
+    const SHIFT: u16 = 0x10;
     const WIN: u16 = 0x5B;
     const FIVE: u16 = 0x35;
     const MOVE: Input = Input::Move { x: 3, y: 4 };
@@ -553,7 +565,7 @@ mod tests {
 
     fn computer(service: impl Fn(u32) -> Answer + Send + Sync + 'static) -> Computer {
         Box::leak(Box::new(Client::new(Pretended {
-            pipe: format!(r"\\.\pipe\unborder-test-{:x}", random_u64()),
+            pipe: a_name(),
             hands: Mutex::new(Hands::new()),
             desktop: Mutex::default(),
             session: Mutex::new(Session::Locked),
@@ -622,18 +634,6 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(3600);
         hands.put(WHEEL, || Session::Unknown, later, |_| is_here.set(true));
         !is_here.get()
-    }
-
-    #[track_caller]
-    fn soon(what: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !what() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "it takes too long"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
     }
 
     /// The service and its helper. It never waits for the other end, so that no test hangs.
@@ -1110,5 +1110,150 @@ mod tests {
         for state in [SERVICE_START_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED] {
             assert_eq!(answer(state), None, "{state}");
         }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // With the real service and the real helper
+
+    /// Both work on a lock screen that is not real. Threads play the processes.
+    #[derive(Clone)]
+    struct LockScreen {
+        computer: Computer,
+        /// Which helper this is, from one on.
+        number: u32,
+        /// What each of them has pressed, without moving.
+        pressed: Arc<Mutex<Vec<(u32, Input)>>>,
+        starts: Arc<AtomicU32>,
+    }
+
+    impl LockScreen {
+        fn is_locked(&self) -> bool {
+            self.computer.system.session() == Session::Locked
+        }
+
+        fn pressed_by(&self, number: u32) -> Vec<Input> {
+            let pressed = self.pressed.lock().unwrap();
+            let by_it = pressed.iter().filter(|(by, _)| *by == number);
+            by_it.map(|(_, input)| *input).collect()
+        }
+    }
+
+    impl service::System for LockScreen {
+        fn pipe(&self) -> (&str, &str) {
+            (&self.computer.system.pipe, service::tests::OPEN)
+        }
+
+        fn may_serve(&self, _: u32) -> bool {
+            self.is_locked()
+        }
+
+        fn start(&self, _: u32, mut connection: File) -> io::Result<Helper> {
+            let mut screen = self.clone();
+            screen.number = self.starts.fetch_add(1, SeqCst) + 1;
+            let is_over = Arc::new(AtomicBool::new(false));
+            let hands = thread::spawn({
+                let (mut screen, is_over) = (screen.clone(), is_over.clone());
+                move || {
+                    connection.write_all(&[READY]).unwrap();
+                    helper::obey(&mut screen, connection, &is_over);
+                }
+            });
+            let handle = hands.as_handle().try_clone_to_owned()?;
+            thread::spawn(move || helper::watch(|| screen.is_locked(), &is_over, &handle));
+            Ok(Helper::of(hands))
+        }
+    }
+
+    impl helper::System for LockScreen {
+        fn follow(&mut self) -> Option<Desk> {
+            Some(Desk::SignIn)
+        }
+
+        fn sight(&self, desk: Desk) -> Sight {
+            let program = Some(Program::LogonUi);
+            Sight {
+                desk,
+                front: program,
+                below: program,
+            }
+        }
+
+        fn is_locked(&self) -> bool {
+            LockScreen::is_locked(self)
+        }
+
+        fn press(&self, act: Act) -> bool {
+            helper::tests::press_each(act, |input| {
+                if input != MOVE {
+                    self.pressed.lock().unwrap().push((self.number, input));
+                }
+            });
+            true
+        }
+    }
+
+    #[test]
+    fn both_ends_work_together() {
+        let computer = computer_with_service();
+        let set_session = |to| *computer.system.session.lock().unwrap() = to;
+        let screen = LockScreen {
+            computer,
+            number: 0,
+            pressed: Arc::default(),
+            starts: Arc::default(),
+        };
+        let service: &service::Server<_> =
+            Box::leak(Box::new(service::Server::new(screen.clone())));
+        let mut free = service.instance(true).unwrap();
+        thread::spawn(move || service.serve(&mut free));
+        let starts = || screen.starts.load(SeqCst);
+
+        computer.locked();
+        soon(|| computer.has_helper());
+        let digits = (0x30..0x3A).flat_map(|vk| [key(vk, true), key(vk, false)]);
+        let mut sent: Vec<_> = [key(SHIFT, true), WHEEL]
+            .into_iter()
+            .chain(digits)
+            .collect();
+        for &input in &sent {
+            computer.put(input, Session::Locked);
+        }
+        soon(|| screen.pressed_by(1).len() == sent.len());
+        assert_eq!(screen.pressed_by(1), sent);
+
+        // Unlocking ends it, and it lets go of what is still down.
+        set_session(Session::Unlocked);
+        sent.push(key(SHIFT, false));
+        soon(|| screen.pressed_by(1).len() == sent.len());
+        assert_eq!(screen.pressed_by(1), sent);
+        computer.unlocked();
+        assert!(!computer.has_helper());
+
+        // The next lock gets a new one.
+        set_session(Session::Locked);
+        computer.locked();
+        soon(|| computer.has_helper());
+        computer.type_five();
+        let five = [key(FIVE, true), key(FIVE, false)];
+        soon(|| screen.pressed_by(2).len() == 2);
+        assert_eq!(screen.pressed_by(2), five);
+        assert_eq!(starts(), 2);
+
+        // Somebody else connects, and that ends it. Then it is the other way round.
+        let name = &computer.system.pipe;
+        let open = || File::options().read(true).write(true).open(name);
+        let mut other = open().unwrap();
+        soon(|| starts() == 3);
+        write_input(&mut other, key(SHIFT, true)).unwrap();
+        soon(|| screen.pressed_by(3) == [key(SHIFT, true)]);
+        soon(|| starts() == 4);
+        assert_eq!(screen.pressed_by(3), [key(SHIFT, true), key(SHIFT, false)]);
+        soon(|| computer.has_helper());
+        computer.type_five();
+        soon(|| screen.pressed_by(4).len() == 2);
+        assert_eq!(screen.pressed_by(4), five);
+        assert_eq!(screen.pressed_by(2), five);
+        assert_eq!(computer.here(), []);
+        computer.unlocked();
     }
 }

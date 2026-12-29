@@ -10,6 +10,7 @@ mod shell;
 pub mod web;
 
 pub use guard::guard;
+pub use lock::run_lock_program;
 pub use rights::*;
 pub use shell::*;
 
