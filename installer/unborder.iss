@@ -254,6 +254,10 @@ begin
   RemoveLockService;
   { Remove the rules of an earlier version, so that they do not pile up. }
   Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name=Unborder', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  { The task of an earlier version may still have administrator rights in a folder that every user can
+    change. A new one without them only comes at the end, and that may never be reached. }
+  if not IsBelowProgramFolder(ExpandConstant('{app}\unborder.exe')) then
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /f /tn Unborder', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Result := '';
 end;
 
