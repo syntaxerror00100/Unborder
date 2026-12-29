@@ -178,6 +178,13 @@ impl Hands {
         }
     }
 
+    /// Nobody can use the lock screen from another device. So until the next lock, everything is as
+    /// if this one had never been, and the user does not have to rest after it.
+    pub fn forget_lock(&mut self, here: impl Fn(Input)) {
+        let before = std::mem::take(self);
+        before.owed.into_iter().for_each(here);
+    }
+
     /// `None` if the helper is gone.
     pub fn set_helper(&mut self, helper: Option<Sender<Input>>) {
         self.helper = helper;
@@ -543,6 +550,11 @@ mod tests {
             let now = self.at(ms);
             let here = |input| self.desktop.borrow_mut().push(input);
             self.hands.set_session(session, now, here);
+        }
+
+        fn forget_lock(&mut self) {
+            let here = |input| self.desktop.borrow_mut().push(input);
+            self.hands.forget_lock(here);
         }
 
         fn helper(&mut self) -> Receiver<Input> {
@@ -1106,6 +1118,46 @@ mod tests {
         // Locked again before the user has rested: resting starts over afterwards.
         computer.set_session(5000, Session::Unlocked);
         computer.put(6000, Session::Unlocked, down(A));
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn a_forgotten_lock_changes_nothing() {
+        let mut computer = locked_with_windows_down();
+        computer.put(20, Session::Locked, up(WIN));
+        computer.put(20, Session::Locked, down(FIVE));
+        assert_eq!(computer.here(), []);
+        computer.forget_lock();
+        assert_eq!(computer.here(), [up(WIN)]);
+        // Also what was held down since before that, repeats, and what went nowhere until then.
+        let sent = [up(L), down(FIVE), up(FIVE), CLICK, UNCLICK, WHEEL, MOVE];
+        for input in sent {
+            computer.put_unasked(30, input);
+        }
+        assert_eq!(computer.here(), sent);
+        // The user does not have to rest after unlocking.
+        computer.set_session(40, Session::Unlocked);
+        for input in EVERYTHING {
+            computer.put_unasked(50, input);
+        }
+        assert_eq!(computer.here(), EVERYTHING);
+    }
+
+    #[test]
+    fn the_lock_after_a_forgotten_one_starts_over() {
+        let mut computer = locked_with_windows_down();
+        let first = computer.helper();
+        computer.put(20, Session::Locked, up(WIN));
+        computer.forget_lock();
+        computer.here();
+        got(&first);
+        computer.set_session(30, Session::Locked);
+        computer.put(40, Session::Locked, down(A));
+        assert_eq!(got(&first), [], "that one is gone");
+        let next = computer.helper();
+        assert_eq!(got(&next), [], "nothing is owed any more");
+        computer.put(50, Session::Locked, down(FIVE));
+        assert_eq!(got(&next), [down(FIVE)]);
         assert_eq!(computer.here(), []);
     }
 

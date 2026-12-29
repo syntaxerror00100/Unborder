@@ -6,6 +6,7 @@ mod client;
 
 pub use client::{locked, unlocked};
 
+use super::rights::check;
 use crate::{lock::Session, proto::Input};
 use anyhow::{Result, ensure};
 use std::{
@@ -14,16 +15,13 @@ use std::{
     os::windows::io::AsRawHandle,
     ptr::null_mut,
 };
-use windows_sys::{
-    Win32::System::{
-        Pipes::PeekNamedPipe,
-        RemoteDesktop::{
-            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
-            WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
-            WTSSessionInfoEx,
-        },
+use windows_sys::Win32::System::{
+    Pipes::PeekNamedPipe,
+    RemoteDesktop::{
+        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
+        WTSSessionInfoEx,
     },
-    core::BOOL,
 };
 
 /// Only the service may have a pipe with this name.
@@ -96,13 +94,6 @@ fn waiting(pipe: &File) -> io::Result<u32> {
     let (pipe, none, mut count) = (pipe.as_raw_handle(), null_mut(), 0);
     check(unsafe { PeekNamedPipe(pipe, null_mut(), 0, none, &mut count, none) })?;
     Ok(count)
-}
-
-fn check(done: BOOL) -> io::Result<()> {
-    if done == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

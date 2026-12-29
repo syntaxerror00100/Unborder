@@ -177,7 +177,7 @@ pub(super) fn user_of_program() -> io::Result<Box<[u64; 16]>> {
     user_of(token.as_raw_handle())
 }
 
-fn check(done: BOOL) -> io::Result<()> {
+pub(super) fn check(done: BOOL) -> io::Result<()> {
     if done == 0 {
         return Err(io::Error::last_os_error());
     }
