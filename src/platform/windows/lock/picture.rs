@@ -541,6 +541,18 @@ pub(in super::super) mod tests {
             self.screen.show(FIELD, picture);
         }
 
+        /// The same, and waits until the helper has it.
+        pub(in super::super::super) fn show_now(&self, picture: usize) {
+            self.show(picture);
+            soon(|| self.screen.screen().is_taken());
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        /// Something else is in front of the field, until it shows something again.
+        pub(in super::super::super) fn prompt(&self) {
+            self.screen.screen().now.0 = PROMPT;
+        }
+
         pub(in super::super::super) fn set_pointer(&self, image: &PointerImage) {
             self.screen.screen().pointer = Some(image.clone());
         }

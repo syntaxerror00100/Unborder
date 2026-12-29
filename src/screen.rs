@@ -199,12 +199,16 @@ impl Assembler {
 /// again.
 #[derive(Default)]
 pub struct Outage {
-    /// When it has failed for the first time.
+    /// When it was still known to work, or when somebody has begun to look.
     since: Option<Instant>,
     /// What the other device was told last.
     told: Option<Item>,
     /// Whether it knows that it will take longer.
     told_locked: bool,
+    /// It does not show the picture from before any more.
+    is_hidden: bool,
+    /// The last picture was a black one.
+    is_black: bool,
 }
 
 pub struct Failure {
@@ -220,6 +224,43 @@ impl Outage {
     /// There is a picture again.
     pub fn end(&mut self) {
         *self = Self::default();
+    }
+
+    /// The same, but it is black. That can stay for as long as it takes.
+    pub fn end_with_black(&mut self) {
+        self.end();
+        self.is_black = true;
+    }
+
+    /// Nobody looks any more, so what they were not told does not count for the next visit.
+    pub fn leave(&mut self) {
+        if self.told.is_none() {
+            self.end();
+        }
+    }
+
+    /// Whether the other device was told this last.
+    pub fn is_told(&self, item: &Item) -> bool {
+        self.told.as_ref() == Some(item)
+    }
+
+    /// Whether the other device has hidden the screen. Somebody may be working on that monitor by
+    /// now. If it was told only once, a pinned screen stays there for a moment.
+    pub fn is_given_up(&self, now: Instant) -> bool {
+        let is_long = |since| now.duration_since(since) >= CHANGE;
+        self.is_hidden || self.told.is_some() && self.since.is_some_and(is_long)
+    }
+
+    /// Capturing has started at that time, and nothing has come yet. Whether an old picture has
+    /// stayed for too long by now, together with the time that it has failed before.
+    pub fn is_overdue(&self, start: Instant, now: Instant) -> bool {
+        let since = self.since.unwrap_or(start);
+        self.told.is_none() && !self.is_black && now.duration_since(since) >= CHANGE
+    }
+
+    /// It has not worked since then, although nobody knew that until now.
+    pub fn count_from(&mut self, start: Instant) {
+        self.since.get_or_insert(start);
     }
 
     /// What to send now, in this order, and how long to wait before the next try.
@@ -238,15 +279,16 @@ impl Outage {
             return (vec![], RETRY_SOON);
         }
         let mut items = vec![];
-        if self.told.as_ref() != Some(&item) {
+        if !self.is_told(&item) {
             items.push(item.clone());
+            self.is_hidden |= item != Item::Interrupted;
             self.told = Some(item);
         }
         // The second time means that it is not worth waiting. Nothing of what was there before may
         // be seen for longer than necessary.
         if self.told == Some(Item::Interrupted) && is_locked && !self.told_locked {
             items.push(Item::Interrupted);
-            self.told_locked = true;
+            (self.told_locked, self.is_hidden) = (true, true);
         }
         (items, if since < MOMENT { RETRY } else { RETRY_LATER })
     }
@@ -694,6 +736,82 @@ mod tests {
             assert_eq!(sent, Vec::from_iter(told), "from {from}");
             outage.end();
         }
+    }
+
+    /// Capturing has started, but nothing comes. That is no error.
+    #[test]
+    fn an_old_picture_may_stay_for_two_seconds_in_all() {
+        let start = Instant::now();
+        let at = |time| start + Duration::from_millis(time);
+        let first_overdue = |outage: &Outage, from: Time| {
+            (from..from + 10_000).find(|now| outage.is_overdue(at(from), at(*now)))
+        };
+        let mut outage = Outage::default();
+        assert_eq!(first_overdue(&outage, 500), Some(2500));
+        // Part of the time has passed with trying.
+        fail(&mut outage, start, (0, 300), |_| {
+            failure(INTERRUPTED, true, true)
+        });
+        assert_eq!(first_overdue(&outage, 300), Some(2000));
+        // It counts as if it had failed since then, so nobody waits for two more seconds.
+        for (from, now) in [(300, 2000), (0, 2000)] {
+            let mut outage = Outage::default();
+            if from > 0 {
+                fail(&mut outage, start, (0, from), |_| {
+                    failure(INTERRUPTED, true, true)
+                });
+            }
+            outage.count_from(at(from));
+            let (sent, _) = outage.failed(failure(INTERRUPTED, true, true), at(now));
+            assert_eq!(sent, [INTERRUPTED; 2]);
+            // Now it is gone there.
+            assert_eq!(first_overdue(&outage, 3000), None);
+        }
+        // Black is nothing old. The next picture is.
+        outage.end_with_black();
+        assert_eq!(first_overdue(&outage, 5000), None);
+        outage.end();
+        assert_eq!(first_overdue(&outage, 5000), Some(7000));
+        // Somebody stops looking, and comes back much later.
+        fail(&mut outage, start, (8000, 8100), |_| {
+            failure(INTERRUPTED, true, true)
+        });
+        outage.leave();
+        assert_eq!(first_overdue(&outage, 60_000), Some(62_000));
+    }
+
+    #[test]
+    fn it_is_known_when_the_other_device_gives_the_monitor_back() {
+        let start = Instant::now();
+        let at = |time| start + Duration::from_millis(time);
+        let first_given_up = |outage: &Outage| (0..10_000).find(|now| outage.is_given_up(at(*now)));
+        let broken = || Item::Failed("it is broken".into());
+        for (item, is_locked, can_return, until, given_up) in [
+            // It hides a pinned screen by itself after two seconds, and at once if it hears more.
+            (INTERRUPTED, false, false, 100, Some(2000)),
+            (INTERRUPTED, true, false, 100, Some(0)),
+            (broken(), false, false, 100, Some(0)),
+            // It was not told.
+            (INTERRUPTED, true, true, 2000, None),
+            (INTERRUPTED, true, true, 2100, Some(0)),
+        ] {
+            let mut outage = Outage::default();
+            assert_eq!(first_given_up(&outage), None);
+            let how = |_| failure(item.clone(), is_locked, can_return);
+            fail(&mut outage, start, (0, until), how);
+            let case = format!("{item:?}, {is_locked}, {can_return}, {until}");
+            assert_eq!(first_given_up(&outage), given_up, "{case}");
+            // It is still gone if nobody has looked for a while.
+            outage.leave();
+            assert_eq!(first_given_up(&outage), given_up, "{case}");
+            outage.end();
+            assert_eq!(first_given_up(&outage), None);
+        }
+        // What comes later does not bring it back.
+        let mut outage = Outage::default();
+        outage.failed(failure(broken(), false, false), at(0));
+        outage.failed(failure(INTERRUPTED, false, false), at(500));
+        assert_eq!(first_given_up(&outage), Some(0));
     }
 
     /// Nobody has looked any more, so it was not tried again.

@@ -398,6 +398,11 @@ pub(super) mod tests {
             (self.drawn_next, self.looked) = (Some(picture), None);
         }
 
+        /// The helper has taken everything. It is handed over right after that.
+        pub(in super::super) fn is_taken(&self) -> bool {
+            self.drawn_next.is_none() && self.captured.is_empty()
+        }
+
         fn draw(&mut self) {
             if self.looked.is_some_and(|at| at.elapsed() > LOOK / 2)
                 && let Some(picture) = self.drawn_next.take()

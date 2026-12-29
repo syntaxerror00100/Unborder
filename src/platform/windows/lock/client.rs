@@ -59,6 +59,12 @@ pub fn unlocked() {
     CLIENT.unlocked();
 }
 
+/// Since when the computer is locked, as far as there was a message about it. Nothing if it is not,
+/// or if there is no service for this user.
+pub fn locked_since() -> Option<Instant> {
+    CLIENT.locked_since()
+}
+
 /// The number of the latest lock. The next one has another number.
 pub(super) fn lock_number() -> u64 {
     CLIENT.lock.lock().unwrap().number
@@ -159,6 +165,8 @@ struct Lock {
     /// It still has that thread: as far as is known, the computer has not been unlocked since then,
     /// and there is a service for this user.
     lasts: bool,
+    /// When the latest message about it has come.
+    since: Option<Instant>,
 }
 
 impl Lock {
@@ -175,6 +183,7 @@ impl<S: System> Client<S> {
             lock: Mutex::new(Lock {
                 number: 0,
                 lasts: false,
+                since: None,
             }),
             changed: Condvar::new(),
         }
@@ -183,13 +192,13 @@ impl<S: System> Client<S> {
     fn locked(&'static self) {
         let mut lock = self.lock.lock().unwrap();
         confirm_lock(&mut self.system.hands().lock().unwrap());
+        // Also if it still lasts, because the message about unlocking may have got lost.
+        lock.since = Some(Instant::now());
         if lock.lasts {
             return;
         }
-        *lock = Lock {
-            number: lock.number + 1,
-            lasts: true,
-        };
+        lock.number += 1;
+        lock.lasts = true;
         let watch = Watch {
             client: self,
             number: lock.number,
@@ -202,6 +211,11 @@ impl<S: System> Client<S> {
             lock.lasts = false;
             self.system.log(&format!("starting a thread: {e}"));
         }
+    }
+
+    fn locked_since(&self) -> Option<Instant> {
+        let lock = self.lock.lock().unwrap();
+        lock.since.filter(|_| lock.lasts)
     }
 
     fn unlocked(&self) {
@@ -1228,6 +1242,25 @@ mod tests {
         assert_eq!(second.next(), key(FIVE, true));
         assert_eq!(second.next(), key(FIVE, false));
         computer.unlocked();
+    }
+
+    #[test]
+    fn it_knows_since_when_it_is_locked() {
+        let computer = computer_with_service();
+        assert_eq!(computer.locked_since(), None);
+        let start = Instant::now();
+        let _server = Server::ready(computer);
+        let first = computer.locked_since().unwrap();
+        assert!(first >= start);
+        // The message about unlocking may have got lost in between.
+        let later = Instant::now();
+        computer.locked();
+        assert!(computer.locked_since().unwrap() >= later);
+        computer.unlocked();
+        assert_eq!(computer.locked_since(), None);
+        let without_service = super::tests::computer(|_| Ok(None));
+        without_service.locked();
+        soon(|| without_service.locked_since().is_none() && without_service.asked() > 0);
     }
 
     #[test]

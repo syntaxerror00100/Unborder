@@ -17,6 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    mem,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -52,6 +53,10 @@ struct State {
     is_watched: bool,
     /// How many pictures there have been.
     pictures: u64,
+    /// When the latest wait for something new has begun, or when capturing has started.
+    looked: Instant,
+    /// The latest picture is from after this, but it is not known how much.
+    newer_than: Option<Instant>,
     /// The latest image of the pointer, and how many there have been.
     pointer: Option<PointerImage>,
     pointers: u64,
@@ -150,6 +155,13 @@ impl Capture {
         &self.camera.picture
     }
 
+    /// Whether the latest picture is from after this time. False if that is not certain, or if there
+    /// is no picture. The first one is what was on the screen when capturing has started.
+    pub fn is_newer_than(&self, time: Option<Instant>) -> bool {
+        let newer_than = self.camera.state.lock().unwrap().newer_than;
+        time.is_some_and(|time| newer_than >= Some(time))
+    }
+
     /// Waits for something to change. True if it was the screen, and not just the pointer, which
     /// `tell` hears about. Its position is not told: the other device is the one that moves it.
     pub fn next(&mut self, wait: Duration, mut tell: impl FnMut(Item)) -> Result<bool> {
@@ -185,10 +197,16 @@ impl Capture {
             }
 
             state.is_watched = true;
+            // What was there when the last wait began was taken by that one.
+            let looked = mem::replace(&mut state.looked, Instant::now());
+            let pictures = state.pictures;
             drop(state);
             let (after, seen) = camera.watch(&way, left);
             state = after;
             state.is_watched = false;
+            if state.pictures != pictures {
+                state.newer_than = Some(looked);
+            }
             if seen.is_err() {
                 state.way = None;
             }
@@ -218,11 +236,14 @@ impl Drop for Capture {
 impl Camera {
     fn start(system: &impl System, gpu: &Gpu, size: Size) -> Result<Self> {
         let privacy = viewer::OutOfPicture::new()?;
+        let looked = Instant::now();
         Ok(Self {
             state: Mutex::new(State {
                 way: Some(Way::find(system, gpu, size)?),
                 is_watched: false,
                 pictures: 0,
+                looked,
+                newer_than: None,
                 pointer: None,
                 pointers: 0,
                 pointer_visible: None,
@@ -522,6 +543,38 @@ pub(super) mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(screen.starts(), 1);
+    }
+
+    #[test]
+    fn a_picture_can_be_as_old_as_the_last_time_that_somebody_looked() {
+        let Some(gpu) = gpu().map(Arc::new) else {
+            return;
+        };
+        let (screen, before) = (LockScreen::new(), Instant::now());
+        let start = || look_at(&screen, &gpu, SIZE).unwrap();
+        let mut capture = start();
+        assert!(!capture.is_newer_than(Some(before)), "there is none");
+        next(&mut capture);
+        while capture.next(SECOND / 5, |_| {}).unwrap() {}
+        let quiet = Instant::now();
+        assert!(capture.is_newer_than(Some(before)));
+        assert!(!capture.is_newer_than(Some(quiet)));
+        assert!(!capture.is_newer_than(None));
+
+        // Nobody has looked after `quiet`, so it can be from before that.
+        screen.show(1);
+        assert!(next(&mut capture).0 == pattern(1));
+        assert!(!capture.is_newer_than(Some(quiet)));
+        screen.show(2);
+        assert!(next(&mut capture).0 == pattern(2));
+        assert!(capture.is_newer_than(Some(quiet)));
+
+        // It gets the same picture, which is not newer because of that.
+        let late = Instant::now();
+        let mut second = start();
+        assert!(next(&mut second).0 == pattern(2));
+        assert!(second.is_newer_than(Some(quiet)));
+        assert!(!second.is_newer_than(Some(late)));
     }
 
     /// The system decides anew where the pictures come from.

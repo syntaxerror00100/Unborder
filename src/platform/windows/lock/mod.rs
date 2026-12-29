@@ -11,7 +11,7 @@ mod helper;
 pub(super) mod picture;
 mod service;
 
-pub use client::{locked, unlocked};
+pub use client::{locked, locked_since, unlocked};
 
 use super::rights::check;
 use crate::{lock::Session, proto::Input, screen::Size};
