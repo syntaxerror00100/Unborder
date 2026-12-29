@@ -82,6 +82,12 @@ its own next to `unborder.exe`: `unborder-lock.exe`. It has no network, no windo
 The helper runs in a job that ends it together with the service. As long as the computer is locked, the
 background process tries again if the connection ends. The picture will have a pipe and a process of its own.
 
+Nobody can look at the lock screen and at a log at the same time, so the log of the background process has to
+say afterwards what was wrong. The helper sends exactly one number at its start: that it can press keys, or
+which of its checks has failed. For each lock, the log says once that the lock screen can be used, once each
+different reason why it cannot, and once if a connection breaks while the computer is certainly still locked.
+Unlocking is not an error.
+
 ### Rules for the helper
 
 The clock and the field for the PIN are on two different desktops: the clock is `LockApp.exe` on the one of

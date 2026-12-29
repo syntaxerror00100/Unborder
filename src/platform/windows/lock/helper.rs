@@ -3,13 +3,14 @@
 
 use super::{
     super::{input, rights::user_of_program},
-    READY, check, interrupt, read_input, session,
+    NO_DESKTOP, NO_FOLDER, NO_THREAD, NOT_LOCKED, NOT_SYSTEM, OTHER_SESSION, READY, check,
+    interrupt, read_input, reason, session,
 };
 use crate::{
     lock::{Act, Desk, Fingers, Program, Session, Sight},
     proto::Input,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -48,29 +49,57 @@ pub const ARGUMENT: &str = "--helper";
 /// So often it looks whether the computer is still locked.
 const LOOK: Duration = Duration::from_millis(50);
 
-/// Only the service starts this. The connection is the standard input.
+/// Only the service starts this. The connection is the standard input. If that is not even one,
+/// nobody can be told, and it just ends.
 pub fn run(session: &str) -> Result<()> {
-    let session = session.parse()?;
-    ensure!(is_system()?, "only the system can use the lock screen");
-    ensure!(own_session_id()? == session, "this is another session");
     let handle = io::stdin().as_raw_handle();
     let is_pipe = unsafe { GetFileType(handle) } == FILE_TYPE_PIPE;
     ensure!(is_pipe, "there is no connection");
-    let mut connection = unsafe { File::from_raw_handle(handle) };
+    serve(unsafe { File::from_raw_handle(handle) }, session)
+}
 
-    let mut windows = Windows::new(session)?;
-    let can_press = windows.is_locked() && windows.follow().is_some();
-    ensure!(can_press, "the lock screen cannot be used");
+/// Says first whether it can press anything, or which check has failed.
+fn serve(mut connection: File, session: &str) -> Result<()> {
     static IS_OVER: AtomicBool = AtomicBool::new(false);
-    let hands = own_thread()?;
-    thread::Builder::new().spawn(move || {
-        watch(|| is_locked(session), &IS_OVER, &hands);
-        process::exit(1); // It hangs. Otherwise the process would have ended by now.
-    })?;
-    input::raise_thread_priority();
-    connection.write_all(&[READY])?;
+    let windows = prepare(session, &IS_OVER);
+    let answer = windows.as_ref().map_or_else(|failed| *failed, |_| READY);
+    connection.write_all(&[answer])?;
+    let Ok(mut windows) = windows else {
+        bail!("{}", reason(answer));
+    };
     obey(&mut windows, connection, &IS_OVER);
     Ok(())
+}
+
+/// An error is the number of the check that has failed.
+fn prepare(session: &str, is_over: &'static AtomicBool) -> Result<Windows, u8> {
+    if !is_system().unwrap_or(false) {
+        return Err(NOT_SYSTEM);
+    }
+    let windows = look(session)?;
+    let hands = own_thread().map_err(|_| NO_THREAD)?;
+    let session = windows.session;
+    let watching = thread::Builder::new().spawn(move || {
+        watch(|| is_locked(session), is_over, &hands);
+        process::exit(1); // It hangs. Otherwise the process would have ended by now.
+    });
+    watching.map_err(|_| NO_THREAD)?;
+    input::raise_thread_priority();
+    Ok(windows)
+}
+
+/// The checks that need no rights.
+fn look(session: &str) -> Result<Windows, u8> {
+    let own = own_session_id().map_err(|_| OTHER_SESSION)?;
+    if session.parse() != Ok(own) {
+        return Err(OTHER_SESSION);
+    }
+    let mut windows = Windows::new(own).map_err(|_| NO_FOLDER)?;
+    if !windows.is_locked() {
+        return Err(NOT_LOCKED);
+    }
+    windows.follow().ok_or(NO_DESKTOP)?;
+    Ok(windows)
 }
 
 /// What the helper needs from Windows. The one in the tests is not real, and presses nothing.
@@ -680,15 +709,32 @@ pub(super) mod tests {
         }
     }
 
+    /// It says so, and nothing else.
     #[test]
     fn it_only_runs_with_the_rights_of_the_system() {
-        let own = own_session_id().unwrap();
-        for session in ["", "x", "-1"] {
-            assert!(run(session).is_err(), "{session}");
+        let own = own_session_id().unwrap().to_string();
+        for session in [&own, "", "x"] {
+            let name = a_name();
+            let pipe = instance(&name, OPEN, true).unwrap();
+            let mut client = File::options().read(true).write(true).open(name).unwrap();
+            // Nobody may press this.
+            write_input(&mut client, key(FIVE, true)).unwrap();
+            assert!(serve(pipe, session).is_err());
+            let mut said = Vec::new();
+            let _ = client.read_to_end(&mut said); // The end of a pipe can count as an error.
+            assert_eq!(said, [NOT_SYSTEM], "{session}");
         }
-        for session in [own, own + 1] {
-            let refused = run(&session.to_string()).unwrap_err().to_string();
-            assert_eq!(refused, "only the system can use the lock screen");
+    }
+
+    /// Only looks. The computer may be locked while this runs.
+    #[test]
+    fn it_tells_which_check_has_failed() {
+        let own = own_session_id().unwrap();
+        for other in ["", "x", "-1", &(own + 1).to_string()] {
+            assert_eq!(look(other).err(), Some(OTHER_SESSION), "{other}");
+        }
+        if session(own) == Session::Unlocked {
+            assert_eq!(look(&own.to_string()).err(), Some(NOT_LOCKED));
         }
     }
 

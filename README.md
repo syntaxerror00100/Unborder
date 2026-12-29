@@ -190,9 +190,9 @@ Also good to know:
   mouse and keyboard work there in any case.
 - **The lock screen of a computer does not react.** Lock that computer, wait ten seconds, unlock it
   at its own keyboard and look at its log (see below). It should say that the lock screen can be
-  used from other devices, or why it cannot. If it says nothing about the lock screen, the option
-  was not set up: run the installer again with both options on, and look out for a message.
-  Restarting the computer and signing in can help, too.
+  used from other devices, or why not. If it says nothing about that, you have no administrator
+  rights there, or the option was not set up: run the installer again with both options on, and look
+  out for a message. Restarting the computer and signing in can help, too.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
   to it, in `config.json`. Set `save_to` there to receive files in another folder.
 

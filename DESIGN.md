@@ -147,7 +147,9 @@ That is not a setting, because any program of the user can change those.
 A service runs in a session of its own and cannot reach the screen of the user from there. So it
 starts a helper in that session, and gives it the connection from the background process. What is
 typed goes straight to the helper, and the service reads none of it. The helper ends when the
-computer is unlocked. PINs pass through here, so nothing writes down a key.
+computer is unlocked. PINs pass through here, so nothing writes down a key. All that comes back is one
+number at the start: that the helper can press keys, or which of its checks has failed. The log of the
+background process has it.
 
 Each end makes sure who is at the other one. Only the system and administrators may open the pipe.
 So programs with normal rights cannot use it, and the background process only while it runs as

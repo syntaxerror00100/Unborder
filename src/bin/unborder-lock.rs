@@ -8,7 +8,7 @@ use unborder::platform;
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE, // There is nobody to tell why.
+        Err(_) => ExitCode::FAILURE, // The helper has already told the background process why.
     }
 }
 

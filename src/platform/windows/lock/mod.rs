@@ -38,10 +38,30 @@ use windows_sys::Win32::{
 /// Only the service may have a pipe with this name.
 pub const PIPE: &str = r"\\.\pipe\Unborder lock input";
 pub const SERVICE: &str = "UnborderLock";
-/// The helper sends this one byte when it can press keys. Nothing else ever comes back.
+/// The helper sends exactly one byte: this one when it can press keys, or which of its checks has
+/// failed. Nothing else ever comes back.
 pub const READY: u8 = 1;
+pub const NOT_SYSTEM: u8 = 2;
+pub const OTHER_SESSION: u8 = 3;
+pub const NO_FOLDER: u8 = 4;
+pub const NOT_LOCKED: u8 = 5;
+pub const NO_DESKTOP: u8 = 6;
+pub const NO_THREAD: u8 = 7;
 /// How long an input can be on the pipe, without the byte for its length.
 const MAX_INPUT: usize = 64;
+
+/// What the byte of a helper that is not ready means, for the log.
+fn reason(answer: u8) -> &'static str {
+    match answer {
+        NOT_SYSTEM => "it does not have the rights of the system",
+        OTHER_SESSION => "it is in another session",
+        NO_FOLDER => "it does not find the folder of Windows",
+        NOT_LOCKED => "it is not certain that the computer is locked",
+        NO_DESKTOP => "it does not get to the desktop of the lock screen",
+        NO_THREAD => "it cannot start another thread",
+        _ => "nobody knows this number",
+    }
+}
 
 /// Comes first in `unborder-lock.exe`. If it crashes, Windows must not write what is in its memory
 /// into a report, and must not show a message. A panic just ends it.
