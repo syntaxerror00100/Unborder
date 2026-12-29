@@ -14,12 +14,15 @@ use crate::{
     lock::Session,
     screen::{PointerImage, Size},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use std::{
-    io::Read,
+    io::{self, Read},
     mem,
     os::windows::io::{FromRawHandle, OwnedHandle},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +35,11 @@ use windows::Win32::Graphics::{
 const PATIENCE: Duration = Duration::from_secs(2);
 /// So often it looks for something new.
 const LOOK: Duration = Duration::from_millis(2);
+/// How long a field may take to show something. One that is gone sooner was just closed. The helper
+/// itself gives up after two seconds.
+const AT_FIRST: Duration = Duration::from_secs(1);
+/// How long the pipe of a helper that ends may outlast its texture.
+const MOMENT: Duration = Duration::from_millis(500);
 /// How long a message can be. An image of the pointer has one megabyte at most.
 const MAX_TOLD: usize = 2 << 20;
 
@@ -46,7 +54,7 @@ struct Logged {
 }
 
 /// What this needs from the computer. The one in the tests is not real.
-trait System {
+trait System: Send + Sync {
     fn pipe(&self) -> &str;
     /// See `client::usable_service`.
     fn service(&self) -> Result<Option<u32>>;
@@ -91,9 +99,13 @@ impl System for Windows {
 
 /// The field for the PIN. The helper captures it as long as this exists.
 pub struct Picture {
+    system: Arc<dyn System>,
     exchange: Exchange,
     context: ID3D11DeviceContext,
     inbox: Mutex<Inbox>,
+    opened: Instant,
+    /// Whether there was a picture.
+    has_worked: AtomicBool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,25 +119,20 @@ pub enum News {
 impl Picture {
     /// `size` is how large the monitor is. Takes two seconds at most.
     pub fn open(gpu: &Gpu, size: Size) -> Result<Self> {
-        Self::open_with(&Windows, gpu, size)
+        Self::open_with(Arc::new(Windows), gpu, size)
     }
 
-    fn open_with(system: &impl System, gpu: &Gpu, size: Size) -> Result<Self> {
-        let result = Self::connect(system, gpu, size);
-        match &result {
-            Ok(Some(_)) => log_once(system, WORKS.into()),
-            // The helper and the service see sooner than this that the computer was unlocked.
-            Err(why) if system.session() == Session::Locked => {
-                log_once(system, format!("{UNUSABLE}: {why:#}"));
-            }
-            _ => {}
+    fn open_with(system: Arc<dyn System>, gpu: &Gpu, size: Size) -> Result<Self> {
+        let result = Self::connect(&system, gpu, size);
+        if let Err(why) = &result {
+            complain(&*system, why);
         }
         result?.context("there is nothing to show")
     }
 
     /// `None` if that is nothing to complain about: there is no service for this user, or the field
     /// is gone already.
-    fn connect(system: &impl System, gpu: &Gpu, size: Size) -> Result<Option<Self>> {
+    fn connect(system: &Arc<dyn System>, gpu: &Gpu, size: Size) -> Result<Option<Self>> {
         let until = Instant::now() + PATIENCE;
         let Some(service) = system.service()? else {
             return Ok(None);
@@ -147,6 +154,8 @@ impl Picture {
         let Message::Texture(handle) = wait_for(until, || inbox.next())? else {
             bail!("the helper says something else");
         };
+        // The helper has put it into this process, for this only. So it is closed in any case.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle as usize as _) };
         let exchange = Exchange::open(gpu, &handle).context("opening the picture")?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { exchange.texture.GetDesc(&mut desc) };
@@ -156,28 +165,51 @@ impl Picture {
             "the picture is of another kind"
         );
         Ok(Some(Self {
+            system: system.clone(),
             exchange,
             context: gpu.context.clone(),
             inbox: Mutex::new(inbox),
+            opened: Instant::now(),
+            has_worked: AtomicBool::new(false),
         }))
     }
 
     /// Waits for something new. A picture has been copied to `into` by then. After an error, this
     /// does not work any more.
     pub fn next(&self, wait: Duration, into: &ID3D11Texture2D) -> Result<News> {
+        let news = self.wait_for_news(wait, into);
+        match &news {
+            Ok(News::Changed) if !self.has_worked.swap(true, SeqCst) => {
+                log_once(&*self.system, WORKS.into());
+            }
+            Err(why) if !self.was_closed(why) => complain(&*self.system, why),
+            _ => {}
+        }
+        news
+    }
+
+    /// Whether this only means that the field is gone. Then there is nothing to complain about.
+    fn was_closed(&self, why: &Error) -> bool {
+        // Nothing but the pipe has errors of this kind.
+        let has_ended = why.is::<io::Error>();
+        has_ended && (self.has_worked.load(SeqCst) || self.opened.elapsed() <= AT_FIRST)
+    }
+
+    fn wait_for_news(&self, wait: Duration, into: &ID3D11Texture2D) -> Result<News> {
         let start = Instant::now();
         let mut inbox = self.inbox.lock().unwrap();
         loop {
-            // This must not wait. The encoders use the same device, and would come to a stop.
-            if self.exchange.take(Turn::Viewer, Duration::ZERO)? {
-                unsafe { self.context.CopyResource(into, &self.exchange.texture) };
-                self.exchange.give(Turn::Helper)?;
-                return Ok(News::Changed);
+            match self.copy_to(into) {
+                Ok(true) => return Ok(News::Changed),
+                Ok(false) => {}
+                Err(why) => return Err(inbox.end().unwrap_or(why)),
             }
             // There is no other picture until this has been read. It also tells when the helper has
             // ended.
             match inbox.next()? {
                 Some(Message::News(news)) => return Ok(news),
+                // It only comes once. So this is any number, and may be a handle of something else in
+                // this process.
                 Some(Message::Texture(_)) => bail!("the helper says something else"),
                 None => {}
             }
@@ -188,10 +220,29 @@ impl Picture {
             thread::sleep(LOOK.min(left));
         }
     }
+
+    /// False if there is no new picture.
+    fn copy_to(&self, into: &ID3D11Texture2D) -> Result<bool> {
+        // This must not wait. The encoders use the same device, and would come to a stop.
+        if !self.exchange.take(Turn::Viewer, Duration::ZERO)? {
+            return Ok(false);
+        }
+        unsafe { self.context.CopyResource(into, &self.exchange.texture) };
+        self.exchange.give(Turn::Helper)?;
+        Ok(true)
+    }
+}
+
+/// Nothing if the computer is not locked any more. The helper and the service see that sooner than
+/// this.
+fn complain(system: &dyn System, why: &Error) {
+    if system.session() == Session::Locked {
+        log_once(system, format!("{UNUSABLE}: {why:#}"));
+    }
 }
 
 /// Each line is there once for each lock, because this is tried again and again.
-fn log_once(system: &impl System, line: String) {
+fn log_once(system: &dyn System, line: String) {
     let mut logged = system.logged().lock().unwrap();
     let lock = system.lock();
     if logged.lock != lock {
@@ -219,8 +270,8 @@ fn wait_for<T>(until: Instant, mut look: impl FnMut() -> Result<Option<T>>) -> R
 
 /// What the helper has told, without anything that makes no sense.
 enum Message {
-    /// The handle is closed together with this, whatever happens to it.
-    Texture(OwnedHandle),
+    /// The number of its handle. Only the first one is for whoever reads this.
+    Texture(u64),
     News(News),
 }
 
@@ -251,6 +302,20 @@ impl Inbox {
         understand(&mem::take(&mut self.message)[4..]).map(Some)
     }
 
+    /// What is wrong with the pipe. When the texture does not work any more, the helper is usually
+    /// about to end, and the pipe tells that a moment later.
+    fn end(&mut self) -> Option<Error> {
+        let until = Instant::now() + MOMENT;
+        while Instant::now() < until {
+            match self.next() {
+                Err(why) => return Some(why),
+                Ok(Some(_)) => {}
+                Ok(None) => thread::sleep(LOOK),
+            }
+        }
+        None
+    }
+
     /// Whether so much of the message is there. An error if the helper has ended.
     fn read_up_to(&mut self, len: usize) -> Result<bool> {
         while self.message.len() < len {
@@ -271,11 +336,8 @@ fn understand(message: &[u8]) -> Result<Message> {
     let (told, rest) = postcard::take_from_bytes(message)?;
     ensure!(rest.is_empty(), "more than one message");
     Ok(match told {
-        // The helper has put it into this process, for this only. How large the texture is does not
-        // have to be believed.
-        Told::Texture { handle, .. } => {
-            Message::Texture(unsafe { OwnedHandle::from_raw_handle(handle as usize as _) })
-        }
+        // How large it is does not have to be believed.
+        Told::Texture { handle, .. } => Message::Texture(handle),
         Told::Pointer { data, size, hot } => {
             let image = PointerImage { data, size, hot };
             ensure!(image.is_valid(), "invalid pointer");
@@ -301,11 +363,11 @@ pub(in super::super) mod tests {
     use std::{
         fs::File,
         io::{self, Write},
-        os::windows::io::IntoRawHandle,
+        os::windows::io::{AsRawHandle, IntoRawHandle},
         process,
         sync::{
-            Arc,
-            atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
+            atomic::{AtomicU32, AtomicU64},
+            mpsc,
         },
         thread::JoinHandle,
     };
@@ -316,11 +378,13 @@ pub(in super::super) mod tests {
         },
         core::{Interface, PCWSTR},
     };
+    use windows_sys::Win32::Foundation::{CompareObjectHandles, ERROR_BROKEN_PIPE};
 
     const SECOND: Duration = Duration::from_secs(1);
     const SOON: Duration = Duration::from_millis(200);
-    /// More than two megabytes.
-    const TOO_LONG: u32 = (2 << 20) + 1;
+    /// The length of a message with more than two megabytes, and of one with nothing.
+    const TOO_LONG: &[u8] = &((2_u32 << 20) + 1).to_le_bytes();
+    const NO_LENGTH: &[u8] = &[0; 4];
 
     /// What `System::service` says. Gets how often it was asked.
     type Answer = fn(u32) -> Result<Option<u32>>;
@@ -363,12 +427,12 @@ pub(in super::super) mod tests {
     }
 
     impl Computer {
-        fn new() -> Self {
+        fn new() -> Arc<Self> {
             Self::with(|_| Ok(Some(process::id())))
         }
 
-        fn with(service: Answer) -> Self {
-            Self {
+        fn with(service: Answer) -> Arc<Self> {
+            Arc::new(Self {
                 pipe: a_name(),
                 service,
                 asked: 0.into(),
@@ -379,11 +443,11 @@ pub(in super::super) mod tests {
                     lines: Vec::new(),
                 }),
                 lines: Mutex::default(),
-            }
+            })
         }
 
-        fn open(&self, gpu: &Gpu) -> Result<Picture> {
-            Picture::open_with(self, gpu, SIZE)
+        fn open(self: &Arc<Self>, gpu: &Gpu) -> Result<Picture> {
+            Picture::open_with(self.clone(), gpu, SIZE)
         }
 
         /// What the log says since the last time.
@@ -391,12 +455,18 @@ pub(in super::super) mod tests {
             std::mem::take(&mut *self.lines.lock().unwrap())
         }
 
-        /// Plays the service and its helper for whoever connects next. The pipe stays until that one
-        /// has left.
-        fn helper(&self, say: impl FnOnce(&mut File) + Send + 'static) -> JoinHandle<()> {
-            let mut pipe = instance(&self.pipe, OPEN, false).unwrap();
+        /// Plays the service and its helper for whoever connects next.
+        fn other_end(&self, say: impl FnOnce(File) + Send + 'static) -> JoinHandle<()> {
+            let pipe = instance(&self.pipe, OPEN, false).unwrap();
             thread::spawn(move || {
                 wait_for_client(&pipe).unwrap();
+                say(pipe);
+            })
+        }
+
+        /// The same, but the pipe stays until that one has left.
+        fn helper(&self, say: impl FnOnce(&mut File) + Send + 'static) -> JoinHandle<()> {
+            self.other_end(|mut pipe| {
                 say(&mut pipe);
                 soon(|| waiting(&pipe).is_err());
             })
@@ -406,11 +476,7 @@ pub(in super::super) mod tests {
         fn good_helper(&self, gpu: &Arc<Gpu>, says: Vec<Vec<u8>>) -> JoinHandle<()> {
             let gpu = gpu.clone();
             self.helper(move |pipe| {
-                let (_exchange, handle) = Exchange::new(&gpu, SIZE).unwrap();
-                let handle = handle.into_raw_handle() as u64;
-                pipe.write_all(&[READY]).unwrap();
-                pipe.write_all(&message(&Told::Texture { handle, size: SIZE }))
-                    .unwrap();
+                let _exchange = begin(pipe, &gpu);
                 for piece in says {
                     let _ = pipe.write_all(&piece); // It may have been refused already.
                     thread::sleep(Duration::from_millis(2));
@@ -454,7 +520,7 @@ pub(in super::super) mod tests {
         /// It shows the field, with the first picture.
         pub(in super::super::super) fn new() -> Self {
             let this = Self {
-                computer: Arc::new(Computer::new()),
+                computer: Computer::new(),
                 screen: Pretended::new(),
                 starts: Arc::default(),
                 ends: Arc::default(),
@@ -467,7 +533,7 @@ pub(in super::super) mod tests {
         }
 
         pub(in super::super::super) fn open(&self, gpu: &Gpu, size: Size) -> Result<Picture> {
-            Picture::open_with(&*self.computer, gpu, size)
+            Picture::open_with(self.computer.clone(), gpu, size)
         }
 
         /// See `pattern`.
@@ -497,6 +563,22 @@ pub(in super::super) mod tests {
     fn end(helper: JoinHandle<()>) {
         soon(|| helper.is_finished());
         helper.join().unwrap();
+    }
+
+    /// What a helper says that can capture the field. It has no picture yet.
+    fn begin(pipe: &mut File, gpu: &Gpu) -> Exchange {
+        let (exchange, handle) = Exchange::new(gpu, SIZE).unwrap();
+        let handle = handle.into_raw_handle() as u64;
+        pipe.write_all(&[READY]).unwrap();
+        let texture = Told::Texture { handle, size: SIZE };
+        pipe.write_all(&message(&texture)).unwrap();
+        exchange
+    }
+
+    /// Any picture.
+    fn hand_over(exchange: &Exchange) {
+        assert!(exchange.take(Turn::Helper, Duration::ZERO).unwrap());
+        exchange.give(Turn::Viewer).unwrap();
     }
 
     fn message(told: &Told) -> Vec<u8> {
@@ -537,20 +619,37 @@ pub(in super::super) mod tests {
         while picture.next(SOON, into).unwrap() != News::Nothing {}
     }
 
-    /// A handle that this process has got, and what tells whether it is still open: the other end.
-    fn a_handle() -> (u64, File) {
-        let name = a_name();
-        let pipe = instance(&name, OPEN, true).unwrap();
-        let other = File::options().read(true).write(true).open(name).unwrap();
-        (pipe.into_raw_handle() as u64, other)
+    /// A handle that somebody else has to close.
+    struct Given {
+        handle: u64,
+        copy: OwnedHandle,
     }
 
-    fn shared(gpu: &Gpu, size: Size, format: DXGI_FORMAT) -> u64 {
+    impl Given {
+        fn new(handle: OwnedHandle) -> Self {
+            let copy = handle.try_clone().unwrap();
+            let handle = handle.into_raw_handle() as u64;
+            Self { handle, copy }
+        }
+
+        /// The number may belong to something else by now. That does not count.
+        fn is_open(&self) -> bool {
+            unsafe {
+                CompareObjectHandles(self.handle as usize as _, self.copy.as_raw_handle()) != 0
+            }
+        }
+    }
+
+    fn no_texture() -> Given {
+        Given::new(instance(&a_name(), OPEN, true).unwrap().into())
+    }
+
+    fn shared(gpu: &Gpu, size: Size, format: DXGI_FORMAT) -> Given {
         let texture = gpu.shareable(size, format).unwrap();
         let resource: IDXGIResource1 = texture.cast().unwrap();
         let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
         let handle = unsafe { resource.CreateSharedHandle(None, access, PCWSTR::null()) };
-        handle.unwrap().0 as u64
+        Given::new(unsafe { OwnedHandle::from_raw_handle(handle.unwrap().0) })
     }
 
     #[test]
@@ -564,6 +663,36 @@ pub(in super::super) mod tests {
             assert_eq!(next_picture(&picture, &gpu, &into), Some(number));
         }
         assert_eq!(screen.starts(), 1);
+    }
+
+    #[test]
+    fn it_only_counts_as_shown_once_there_is_a_picture() {
+        let (Some(here), Some(there)) = (gpu(), gpu()) else {
+            return;
+        };
+        let (computer, into) = (Computer::new(), texture(&here));
+        let (go, may_go) = mpsc::channel();
+        let helper = computer.helper(move |pipe| {
+            let exchange = begin(pipe, &there);
+            let pointer = message(&Told::PointerVisible(true));
+            pipe.write_all(&pointer).unwrap();
+            // Until nobody looks any more.
+            while may_go.recv().is_ok() {
+                hand_over(&exchange);
+            }
+        });
+        let picture = computer.open(&here).unwrap();
+        let next = |wait| picture.next(wait, &into).unwrap();
+        assert_eq!(next(SECOND), News::PointerVisible(true));
+        assert_eq!(next(SOON), News::Nothing);
+        assert_eq!(computer.lines(), [""; 0]);
+        for expected in [&[WORKS][..], &[]] {
+            go.send(()).unwrap();
+            assert_eq!(next(SECOND), News::Changed);
+            assert_eq!(computer.lines(), expected);
+        }
+        drop((go, picture));
+        end(helper);
     }
 
     /// Nothing has moved since then.
@@ -643,7 +772,106 @@ pub(in super::super) mod tests {
             assert!(picture.next(5 * SECOND, &into).is_err());
             let took = unlocking.join().unwrap().elapsed();
             assert!(took < SECOND / 2, "{took:?}, {has_turn}");
+            // As far as this end knows, the computer is still locked. So the field was closed.
+            assert_eq!(screen.computer.lines(), [WORKS], "{has_turn}");
         }
+    }
+
+    /// What a helper leaves first when it ends.
+    #[derive(Clone, Copy, Debug)]
+    enum Leaves {
+        ThePipe,
+        /// The usual order. It has the turn then, and the pipe follows a moment later.
+        TheTexture,
+        /// Something is wrong with the graphics card, but the helper is still there.
+        OnlyTheTexture,
+    }
+
+    /// Either the field was closed, or there is something that the user should know.
+    #[test]
+    fn the_end_of_a_helper_is_only_a_reason_if_nothing_was_shown() {
+        use Leaves::*;
+        if gpu().is_none() {
+            return;
+        }
+        let long = SECOND * 3 / 2;
+        let ended = explain(io::Error::from_raw_os_error(ERROR_BROKEN_PIPE as i32));
+        let ended = &*format!("{UNUSABLE}: {ended:#}");
+        let gone = &*format!("{UNUSABLE}: the other process is gone");
+        let (locked, unlocked, unknown) = (Session::Locked, Session::Unlocked, Session::Unknown);
+        thread::scope(|scope| {
+            for (leaves, has_picture, after, session, expected) in [
+                (ThePipe, false, SOON, locked, vec![]),
+                (TheTexture, false, SOON, locked, vec![]),
+                (ThePipe, false, long, locked, vec![ended]),
+                (TheTexture, false, long, locked, vec![ended]),
+                (ThePipe, false, long, unlocked, vec![]),
+                (TheTexture, false, long, unknown, vec![]),
+                (ThePipe, true, long, locked, vec![WORKS]),
+                (TheTexture, true, long, locked, vec![WORKS]),
+                (OnlyTheTexture, false, SOON, locked, vec![gone]),
+                (OnlyTheTexture, true, SOON, locked, vec![WORKS, gone]),
+                (OnlyTheTexture, true, SOON, unlocked, vec![WORKS]),
+            ] {
+                scope.spawn(move || {
+                    let what = format!("{leaves:?}, {has_picture}, {after:?}, {session:?}");
+                    let lines = lines_of_a_helper(leaves, has_picture, after, session);
+                    assert_eq!(lines, expected, "{what}");
+                });
+            }
+        });
+    }
+
+    fn lines_of_a_helper(
+        leaves: Leaves,
+        has_picture: bool,
+        after: Duration,
+        session: Session,
+    ) -> Vec<String> {
+        let (here, there) = (gpu().unwrap(), gpu().unwrap());
+        let (computer, into) = (Computer::new(), texture(&here));
+        *computer.session.lock().unwrap() = session;
+        let helper = computer.other_end(move |mut pipe| {
+            let exchange = begin(&mut pipe, &there);
+            if has_picture {
+                hand_over(&exchange);
+            }
+            thread::sleep(after);
+            if let Leaves::ThePipe = leaves {
+                drop(pipe);
+                thread::sleep(SOON);
+                return;
+            }
+            assert!(exchange.take(Turn::Helper, Duration::ZERO).unwrap());
+            drop((exchange, there));
+            if let Leaves::TheTexture = leaves {
+                // It says something else before that.
+                let last = message(&Told::PointerVisible(true));
+                pipe.write_all(&last).unwrap();
+                thread::sleep(SOON / 2);
+            } else {
+                soon(|| waiting(&pipe).is_err());
+            }
+        });
+        let picture = computer.open(&here).unwrap();
+        while picture.next(3 * SECOND, &into).is_ok() {}
+        drop(picture);
+        end(helper);
+        computer.lines()
+    }
+
+    /// The real one ends after two seconds then.
+    #[test]
+    fn a_helper_that_never_gets_a_picture_is_a_reason() {
+        let Some(gpu) = gpu() else { return };
+        let (screen, into) = (LockScreen::new(), texture(&gpu));
+        screen.screen.screen().only_gives = Some(|| None);
+        let picture = screen.open(&gpu, SIZE).unwrap();
+        assert!(picture.next(5 * SECOND, &into).is_err());
+        let lines = screen.computer.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let start = format!("{UNUSABLE}: the helper has ended");
+        assert!(lines[0].starts_with(&start), "{lines:?}");
     }
 
     #[test]
@@ -708,12 +936,13 @@ pub(in super::super) mod tests {
             change(&mut image);
             message(&told(image))
         };
-        let (handle, other) = a_handle();
+        let given = no_texture();
+        let (handle, size) = (given.handle, SIZE);
         let rubbish = [
             // It is refused before the rest comes.
-            TOO_LONG.to_le_bytes().to_vec(),
+            TOO_LONG.to_vec(),
             u32::MAX.to_le_bytes().to_vec(),
-            vec![0; 4],
+            NO_LENGTH.to_vec(),
             with_length(&[9, 9]),
             // Says that four gigabytes follow.
             with_length(&[1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
@@ -725,7 +954,7 @@ pub(in super::super) mod tests {
             changed(|image| (image.size, image.data) = ((0, 0), Vec::new())),
             changed(|image| image.size = (1 << 16, 1 << 16)),
             changed(|image| image.hot.1 = 1000),
-            message(&Told::Texture { handle, size: SIZE }),
+            message(&Told::Texture { handle, size }),
         ];
         assert_eq!(rubbish[6].len(), message(&told(pointer((2, 2)))).len() - 1);
         for bytes in rubbish {
@@ -737,29 +966,39 @@ pub(in super::super) mod tests {
             assert!(start.elapsed() < SECOND / 2, "it waits, {bytes:?}");
             drop(picture);
             end(helper);
+            let lines = computer.lines();
+            assert!(
+                lines.len() == 1 && lines[0].starts_with(UNUSABLE),
+                "{lines:?}"
+            );
         }
-        assert!(waiting(&other).is_err(), "the handle is still open");
+        // There is only one texture. So this is any number, and may belong to something else here.
+        assert!(given.is_open());
+        drop(unsafe { OwnedHandle::from_raw_handle(given.handle as usize as _) });
+        assert!(!given.is_open());
     }
 
     #[test]
     fn a_texture_that_does_not_fit_is_refused() {
         let Some(gpu) = gpu() else { return };
         let larger = (SIZE.0 + 8, SIZE.1);
-        let (no_texture, other) = a_handle();
         let good = DXGI_FORMAT_B8G8R8A8_UNORM;
-        for (handle, size) in [
-            (no_texture, SIZE),
+        for (given, size) in [
+            (no_texture(), SIZE),
             (shared(&gpu, larger, good), larger),
             (shared(&gpu, larger, good), SIZE),
             (shared(&gpu, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM), SIZE),
         ] {
+            let handle = given.handle;
             assert!(!opens(&gpu, &Told::Texture { handle, size }), "{size:?}");
+            assert!(!given.is_open(), "{size:?}");
         }
-        assert!(waiting(&other).is_err(), "the handle is still open");
         // It has to come first.
         assert!(!opens(&gpu, &Told::PointerVisible(true)));
-        let handle = shared(&gpu, SIZE, good);
-        assert!(opens(&gpu, &Told::Texture { handle, size: SIZE }));
+        let given = shared(&gpu, SIZE, good);
+        let (handle, size) = (given.handle, SIZE);
+        assert!(opens(&gpu, &Told::Texture { handle, size }));
+        assert!(!given.is_open());
     }
 
     /// Whether it works with a helper that says this first.
@@ -848,16 +1087,30 @@ pub(in super::super) mod tests {
     #[test]
     fn each_reason_is_logged_once_for_each_lock() {
         let Some(here) = gpu() else { return };
-        let there = Arc::new(gpu().unwrap());
+        let (into, there) = (texture(&here), Arc::new(gpu().unwrap()));
         let computer = Computer::new();
         let fails = |answer: u8| {
             let helper = computer.helper(move |pipe| pipe.write_all(&[answer]).unwrap());
             assert!(computer.open(&here).is_err());
             end(helper);
         };
-        let works = || {
-            let helper = computer.good_helper(&there, vec![]);
-            drop(computer.open(&here).unwrap());
+        // It can also go wrong once it has shown something.
+        let breaks = |has_picture: bool, rubbish: &'static [u8]| {
+            let there = there.clone();
+            let helper = computer.helper(move |pipe| {
+                let exchange = begin(pipe, &there);
+                if has_picture {
+                    hand_over(&exchange);
+                }
+                pipe.write_all(rubbish).unwrap();
+                soon(|| waiting(pipe).is_err());
+            });
+            let picture = computer.open(&here).unwrap();
+            if has_picture {
+                assert_eq!(picture.next(SECOND, &into).unwrap(), News::Changed);
+            }
+            assert!(picture.next(SECOND, &into).is_err());
+            drop(picture);
             end(helper);
         };
         let no_picture =
@@ -866,14 +1119,18 @@ pub(in super::super) mod tests {
             "{UNUSABLE}: the helper gives up: it does not have the rights of the system \
              ({NOT_SYSTEM})"
         );
+        let too_long = format!("{UNUSABLE}: too long");
         for lock in 1..4 {
             computer.lock.store(lock, SeqCst);
             fails(NO_PICTURE);
             fails(NOT_SYSTEM);
-            works();
+            breaks(true, TOO_LONG);
             fails(NO_PICTURE);
-            works();
-            assert_eq!(computer.lines(), [&no_picture, &no_rights, WORKS]);
+            breaks(true, TOO_LONG);
+            breaks(false, NO_LENGTH);
+            let lines = computer.lines();
+            assert_eq!(lines[..4], [&no_picture, &no_rights, WORKS, &too_long]);
+            assert_eq!(lines.len(), 5, "{lines:?}");
         }
 
         // The field is gone, or the computer was unlocked meanwhile.
@@ -882,6 +1139,7 @@ pub(in super::super) mod tests {
         for session in [Session::Unlocked, Session::Unknown] {
             *computer.session.lock().unwrap() = session;
             fails(NO_PICTURE);
+            breaks(false, TOO_LONG);
         }
         assert_eq!(computer.lines(), [""; 0]);
     }

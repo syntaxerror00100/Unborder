@@ -355,7 +355,7 @@ pub(super) mod tests {
         pointer_visible: bool,
         works: bool,
         /// Each start gives only this, and then it does not work.
-        only_gives: Option<fn() -> Option<Seen>>,
+        pub(in super::super) only_gives: Option<fn() -> Option<Seen>>,
         starts: u32,
         is_capturing: bool,
         /// What waits for the helper. The first one is what was drawn when capturing has started.
