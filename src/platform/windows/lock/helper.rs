@@ -92,14 +92,16 @@ pub(super) fn obey(system: &mut impl System, mut connection: impl Read, is_over:
     while !is_over.load(SeqCst)
         && let Ok(input) = read_input(&mut connection)
     {
-        let desk = system.follow().unwrap_or(Desk::Other);
-        let act = fingers.act(input, || system.sight(desk), || system.is_locked());
-        let is_up = matches!(
-            input,
-            Input::Key { down: false, .. } | Input::Button { down: false, .. }
-        );
-        if !system.press(act) && is_up {
-            let_go_of(system, input);
+        for input in fingers.with_left_out(input) {
+            let desk = system.follow().unwrap_or(Desk::Other);
+            let act = fingers.act(input, || system.sight(desk), || system.is_locked());
+            let is_up = matches!(
+                input,
+                Input::Key { down: false, .. } | Input::Button { down: false, .. }
+            );
+            if !system.press(act) && is_up {
+                let_go_of(system, input);
+            }
         }
     }
     for input in fingers.let_go() {
@@ -538,6 +540,29 @@ pub(super) mod tests {
             Did::Ask,
             Did::Press(Desk::SignIn, key(FIVE, true)),
             Did::Press(Desk::SignIn, key(FIVE, false)),
+        ];
+        assert_eq!(*screen.did.borrow(), expected);
+    }
+
+    /// The same goes for Shift that was held on the clock, and is pressed before the next key.
+    #[test]
+    fn it_looks_before_what_was_left_out_too() {
+        let mut screen = Pretended::new([Some(CLOCK), Some(FIELD)]);
+        screen.obey(&[key(SHIFT, true), key(FIVE, true)]);
+        let expected = [
+            Did::Follow,
+            Did::Look, // It does nothing on the clock, so nothing more is asked.
+            Did::Follow,
+            Did::Look,
+            Did::Ask,
+            Did::Press(Desk::SignIn, key(SHIFT, true)),
+            Did::Follow,
+            Did::Look,
+            Did::Ask,
+            Did::Press(Desk::SignIn, key(FIVE, true)),
+            Did::Press(Desk::SignIn, key(FIVE, false)),
+            Did::Follow,
+            Did::Press(Desk::SignIn, key(SHIFT, false)),
         ];
         assert_eq!(*screen.did.borrow(), expected);
     }

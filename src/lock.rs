@@ -385,6 +385,26 @@ pub struct Fingers {
 }
 
 impl Fingers {
+    /// This input, and before a key also Shift, Ctrl and Alt if they are held but were left out, as
+    /// on the clock. Otherwise the key would arrive without them. Each of them is like a repeat, so
+    /// it needs an `act` of its own, and may be left out again.
+    pub fn with_left_out(&self, input: Input) -> Vec<Input> {
+        let mut inputs = Vec::new();
+        if let Input::Key { key, down: true } = input
+            && !is_modifier(key)
+            && !self.pressed.contains(&(Held::Key(key), Finger::Opened))
+        {
+            inputs.extend(self.pressed.iter().filter_map(|&held| match held {
+                (Held::Key(key), Finger::Done) if is_modifier(key) && !is_windows(key) => {
+                    Some(Input::Key { key, down: true })
+                }
+                _ => None,
+            }));
+        }
+        inputs.push(input);
+        inputs
+    }
+
     /// `is_locked` is asked last, right before pressing.
     pub fn act(
         &mut self,
@@ -1267,6 +1287,85 @@ mod tests {
         assert!(act(&mut fingers, FIELD, down(ONE)) == Act::Skip);
         assert!(act(&mut fingers, FIELD, up(ONE)) == Act::Skip);
         assert!(act(&mut fingers, FIELD, down(ONE)) == Act::Tap(a_key(ONE)));
+    }
+
+    /// All that is pressed or let go of because of this, on a locked computer.
+    fn acts(fingers: &mut Fingers, sight: Sight, input: Input) -> Vec<Act> {
+        let inputs = fingers.with_left_out(input).into_iter();
+        let acts = inputs.map(|input| act(fingers, sight, input));
+        acts.filter(|act| *act != Act::Skip).collect()
+    }
+
+    /// Otherwise the next letter would be a small one, and nobody would see why the password is
+    /// wrong.
+    #[test]
+    fn what_was_left_out_goes_down_before_the_next_key() {
+        for vk in MODIFIERS
+            .into_iter()
+            .filter(|vk| !matches!(vk, 0x5B | 0x5C))
+        {
+            let mut fingers = Fingers::default();
+            assert!(acts(&mut fingers, CLOCK, down(vk)).is_empty());
+            assert!(acts(&mut fingers, CLOCK, down(ONE)) == [Act::Tap(SPACE)]);
+            // The key that has opened the field does nothing more.
+            assert!(acts(&mut fingers, FIELD, down(ONE)).is_empty());
+            assert!(acts(&mut fingers, FIELD, up(ONE)).is_empty());
+
+            let expected = [Act::Do(down(vk)), Act::Tap(a_key(A))];
+            assert!(acts(&mut fingers, FIELD, down(A)) == expected, "{vk:X}");
+            // It is down from now on.
+            assert!(acts(&mut fingers, FIELD, down(FIVE)) == [Act::Tap(a_key(FIVE))]);
+            assert!(acts(&mut fingers, FIELD, up(vk)) == [Act::Do(up(vk))]);
+            assert!(acts(&mut fingers, FIELD, down(FIVE)) == [Act::Tap(a_key(FIVE))]);
+
+            // Or it comes up at the end.
+            acts(&mut fingers, CLOCK, down(vk));
+            acts(&mut fingers, FIELD, down(A));
+            assert_eq!(fingers.let_go(), [up(vk)]);
+        }
+    }
+
+    #[test]
+    fn what_was_left_out_goes_down_only_in_the_field() {
+        let mut fingers = Fingers::default();
+        for vk in [SHIFT, CTRL] {
+            acts(&mut fingers, CLOCK, down(vk));
+        }
+        assert!(acts(&mut fingers, ELSE, down(ONE)).is_empty());
+        for input in fingers.with_left_out(down(ONE)) {
+            assert!(fingers.act(input, || FIELD, || false) == Act::Skip);
+        }
+        // It only belongs to keys, and not to each other.
+        for input in [CLICK, WHEEL, MOVE] {
+            assert!(acts(&mut fingers, FIELD, input) == [Act::Do(input)]);
+        }
+        const ALT: u16 = 0x12;
+        assert!(acts(&mut fingers, FIELD, down(ALT)) == [Act::Do(down(ALT))]);
+        assert!(acts(&mut fingers, FIELD, up(ALT)) == [Act::Do(up(ALT))]);
+        assert!(acts(&mut fingers, FIELD, up(ONE)).is_empty());
+
+        let both = [SHIFT, CTRL].map(|vk| Act::Do(down(vk)));
+        let expected: Vec<_> = both.into_iter().chain([Act::Tap(a_key(ONE))]).collect();
+        assert!(acts(&mut fingers, FIELD, down(ONE)) == expected);
+    }
+
+    /// Windows and a key would do something else.
+    #[test]
+    fn a_windows_key_that_was_left_out_stays_so() {
+        for vk in [WIN, 0x5C] {
+            let mut fingers = Fingers::default();
+            acts(&mut fingers, CLOCK, down(vk));
+            assert!(acts(&mut fingers, FIELD, down(A)) == [Act::Tap(a_key(A))]);
+            assert!(acts(&mut fingers, FIELD, up(vk)).is_empty());
+        }
+    }
+
+    #[test]
+    fn what_was_let_go_of_on_the_clock_does_not_go_down() {
+        let mut fingers = Fingers::default();
+        acts(&mut fingers, CLOCK, down(SHIFT));
+        acts(&mut fingers, CLOCK, up(SHIFT));
+        assert!(acts(&mut fingers, FIELD, down(A)) == [Act::Tap(a_key(A))]);
     }
 
     #[test]

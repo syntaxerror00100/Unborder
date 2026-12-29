@@ -100,6 +100,8 @@ it is locked. This is checked last. Then it depends on the window in front:
 - Both programs only count if they are in the Windows folder.
 - On `Default`, other programs of the user can see each key. So no key that could be part of a PIN is ever
   pressed there. The first key only opens the field, and does nothing more until it has been let go.
+- Shift, Ctrl and Alt may still be held since the clock when the field is there. Then they go down before the
+  next key. Otherwise a password would be wrong, and nobody would see why.
 - A permission prompt is `consent.exe`, so it gets nothing.
 - Moving the pointer only needs a locked session, because it does nothing by itself.
 - Letting go also tells which key it was, and Windows can unlock between the two. So the helper does both in

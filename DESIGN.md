@@ -166,8 +166,9 @@ the system says for certain that the computer is locked, and asks that last, rig
 Other programs of the user can see each key that is pressed where the clock is. So nothing that
 could be part of a PIN is pressed there: Shift, Ctrl, Alt and Windows do nothing, and any other key
 becomes a tap of Space, which opens the field. In the field, Shift, Ctrl, Alt and Windows stay down
-as long as they are held, for capital letters. Every other key is pressed and let go of in one
-step, because letting go also tells which key it was, and Windows can unlock between the two.
+as long as they are held, for capital letters. Shift, Ctrl and Alt also count there if they are held
+since the clock. Every other key is pressed and let go of in one step, because letting go also tells
+which key it was, and Windows can unlock between the two.
 
 In the background process, letting go goes where the press went. The last digit of a PIN usually
 comes up only after Windows has unlocked, and programs there must not see which one it was. What was
