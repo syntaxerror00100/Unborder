@@ -342,8 +342,7 @@ fn read(
 pub struct Decoder {
     transform: IMFTransform,
     _manager: IMFDXGIDeviceManager,
-    /// Has to be the last one to go. With the last one of the program, the system unloads the
-    /// decoder.
+    /// Has to be the last one to go. With the last one of the program, the media functions end.
     _media: Media,
 }
 
@@ -624,12 +623,19 @@ fn has_unit(data: &[u8], kind: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::tests::{SIZE, gpu, gpu_alone, passes_alone},
+        super::{
+            super::wide,
+            tests::{SIZE, gpu, gpu_alone, passes_alone},
+        },
         *,
     };
     use std::sync::mpsc::sync_channel;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask,
+    use windows_sys::Win32::System::{
+        LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
+        },
+        Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask},
     };
 
     #[test]
@@ -644,6 +650,46 @@ mod tests {
     #[test]
     fn an_encoder_does_not_go_while_it_is_at_work() {
         passes_alone("codec::tests::encoders_go_with_something_left_to_do");
+    }
+
+    /// An encoder that does not respond stays, and needs its library when everything else is gone.
+    #[test]
+    fn no_library_goes_with_the_last_screen() {
+        passes_alone("codec::tests::only_the_libraries_stay");
+    }
+
+    #[test]
+    #[ignore = "only runs in a process that the test above has started"]
+    fn only_the_libraries_stay() {
+        let Some(gpu) = gpu_alone() else { return };
+        let media = Media::start().unwrap();
+        let decoder = Decoder::new(&gpu.device, SIZE).unwrap();
+        let mut encoder = Encoder::new(&gpu, SIZE, 60).unwrap();
+        let libraries = [&decoder.transform, &encoder.transform].map(library_of);
+        // It has nothing to do any more, and only seems not to respond.
+        let (_says, nothing) = channel();
+        if encoder.events.is_some() {
+            (encoder.events, encoder.pending) = (Some(nothing), [0].into());
+        }
+        drop((decoder, encoder));
+        drop(media);
+        let is_gone = |name: &&String| unsafe { GetModuleHandleW(wide(name).as_ptr()) }.is_null();
+        let gone: Vec<_> = libraries.iter().filter(is_gone).collect();
+        println!("these have been in use: {libraries:?}");
+        assert!(gone.is_empty(), "not loaded any more: {gone:?}");
+    }
+
+    /// The path of the library that its functions are in.
+    fn library_of(object: &IMFTransform) -> String {
+        let (mut library, mut path) = (null_mut(), vec![0; 1000]);
+        let how =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let length = unsafe {
+            let functions = *object.as_raw().cast::<*const u16>();
+            assert_ne!(GetModuleHandleExW(how, functions, &mut library), 0);
+            GetModuleFileNameW(library, path.as_mut_ptr(), path.len() as u32)
+        };
+        String::from_utf16(&path[..length as usize]).unwrap()
     }
 
     /// Whoever needs the next one waits for that.
