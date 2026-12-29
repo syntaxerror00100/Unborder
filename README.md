@@ -130,7 +130,7 @@ Turn it on once:
 
 All computers you have connected can then use the laptop's lock screen. They still need your PIN.
 It goes over the same encrypted connection as everything else you type, and Unborder does not write
-it down.
+it down. Programs on the computer whose keyboard you use can see it, like everything you type there.
 
 When the laptop is locked:
 
@@ -153,7 +153,9 @@ Also good to know:
 - Right after unlocking, what you type from the other computer is left out until you pause for two
   seconds, or click a second or more after unlocking. That is so that the rest of a PIN does not
   end up in a program.
-- After a restart, it does not work until somebody has signed in on the laptop.
+- After a restart, it does not work until somebody has signed in on the laptop. If somebody signs in
+  there with Remote Desktop or switches to another user, it does not work until you are the one who
+  is signed in at the laptop's own screen again.
 - It does not work for users without administrator rights on the laptop, or if the laptop asks for
   <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd> to unlock.
 - If somebody types on the laptop at the same time, the keys get mixed, as when it is not locked.

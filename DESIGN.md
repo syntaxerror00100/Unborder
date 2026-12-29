@@ -153,7 +153,7 @@ number at the start: that the helper can press keys, or which of its checks has 
 background process has it.
 
 Each end makes sure who is at the other one. Only the system and administrators may open the pipe.
-So programs with normal rights cannot use it, and the background process only while it runs as
+So programs with normal rights cannot use it. The background process can, but only while it runs as
 administrator. That is why the lock screen needs that option. Other computers are turned away, and
 the service only serves the session that is at the screen and locked. While the service does not
 run, any program can make a pipe with its name, to get the PIN. So before it sends anything, the
@@ -193,7 +193,8 @@ it is locked and plugged in, for up to four hours, but its screen may turn off. 
 sleeps as usual.
 
 None of this protects from a program with administrator rights on the same computer. It can use the
-pipe, too, but it could do all of this without Unborder.
+pipe, too, but it could do all of this without Unborder. Programs on the computer whose keyboard is
+used can see the PIN, like everything that is typed there.
 
 ## Showing screens
 

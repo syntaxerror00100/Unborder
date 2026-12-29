@@ -219,17 +219,22 @@ It is done, too, and everything works: see the same file.
 - `src/lock.rs`: the table of states, and how *just unlocked* ends. Which windows may get what.
 - With a pretended helper: keys go there and nowhere else while locked, and nothing of a PIN comes out after
   unlocking.
-- As administrator: the pipe refuses programs with normal rights, the background process refuses a pipe that
-  is not from the service, and the service hangs up if the session is not locked.
+- That the pipe refuses programs with normal rights, that the background process refuses a pipe that is not
+  from the service, and that the service hangs up if the session is not locked. These need no administrator, so
+  they always run.
+- What the log says: each reason once for each lock, and nothing about unlocking.
 - On a computer where permission prompts are on, before the release: one that is open while locking, and one
   that a program asks for while it is locked.
 - By hand on two real computers: PIN, password, a wrong PIN, fingerprint, the number pad, Windows + L from
-  here, a key held down on the clock, typing right after the field has opened, another user signed in, unlocking by hand while somebody types from here, the
-  screen off, plugged in for longer than the sleep setting, the other computer with 0.3.1.
+  here, a key held down on the clock, Shift held from the clock into the field, typing right after the field has
+  opened, another user signed in, unlocking by hand while somebody types from here, the screen off, plugged in
+  for longer than the sleep setting, the other computer with 0.3.1.
 
 ## Limits to write into the README
 
-- It does not work after a restart until somebody has signed in there.
+- It does not work after a restart until somebody has signed in there. The same goes for Remote Desktop and
+  switching the user, until the user of Unborder is the one at the screen again.
+- Programs on the computer with the keyboard can see the PIN.
 - It does not work for users without administrator rights there, and not on computers that ask for
   Ctrl+Alt+Del.
 - It needs both options in the installer on the computer that is locked.
