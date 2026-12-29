@@ -47,16 +47,22 @@ use windows_sys::Win32::{
 pub const ARGUMENT: &str = "--helper";
 
 /// So often it looks whether the computer is still locked.
-const LOOK: Duration = Duration::from_millis(50);
+pub(super) const LOOK: Duration = Duration::from_millis(50);
 
-/// Only the service starts this. The connection is the standard input. If that is not even one,
-/// nobody can be told, and it just ends.
+/// Only the service starts this.
 pub fn run(session: &str) -> Result<()> {
+    let connection = connection()?;
+    use_real_pixels();
+    serve(connection, session)
+}
+
+/// The connection is the standard input. If that is not even one, nobody can be told, and the
+/// helper just ends.
+pub(super) fn connection() -> Result<File> {
     let handle = io::stdin().as_raw_handle();
     let is_pipe = unsafe { GetFileType(handle) } == FILE_TYPE_PIPE;
     ensure!(is_pipe, "there is no connection");
-    use_real_pixels();
-    serve(unsafe { File::from_raw_handle(handle) }, session)
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Says first whether it can press anything, or which check has failed.
@@ -74,6 +80,14 @@ fn serve(mut connection: File, session: &str) -> Result<()> {
 
 /// An error is the number of the check that has failed.
 fn prepare(session: &str, is_over: &'static AtomicBool) -> Result<Windows, u8> {
+    let mut windows = begin(session, is_over)?;
+    windows.follow().ok_or(NO_DESKTOP)?;
+    Ok(windows)
+}
+
+/// What both helpers do first. From then on, this program ends soon after the computer is
+/// unlocked, even if this thread hangs.
+pub(super) fn begin(session: &str, is_over: &'static AtomicBool) -> Result<Windows, u8> {
     if !is_system().unwrap_or(false) {
         return Err(NOT_SYSTEM);
     }
@@ -95,11 +109,10 @@ fn look(session: &str) -> Result<Windows, u8> {
     if session.parse() != Ok(own) {
         return Err(OTHER_SESSION);
     }
-    let mut windows = Windows::new(own).map_err(|_| NO_FOLDER)?;
+    let windows = Windows::new(own).map_err(|_| NO_FOLDER)?;
     if !windows.is_locked() {
         return Err(NOT_LOCKED);
     }
-    windows.follow().ok_or(NO_DESKTOP)?;
     Ok(windows)
 }
 
@@ -179,7 +192,7 @@ pub(super) fn own_session_id() -> io::Result<u32> {
 }
 
 /// For `interrupt`.
-fn own_thread() -> io::Result<OwnedHandle> {
+pub(super) fn own_thread() -> io::Result<OwnedHandle> {
     unsafe {
         let thread = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, 0, GetCurrentThreadId());
         if thread.is_null() {
@@ -189,8 +202,8 @@ fn own_thread() -> io::Result<OwnedHandle> {
     }
 }
 
-struct Windows {
-    session: u32,
+pub(super) struct Windows {
+    pub(super) session: u32,
     /// Where Windows is.
     folder: String,
     /// The one that this thread is on, and its name.
@@ -198,7 +211,7 @@ struct Windows {
 }
 
 impl Windows {
-    fn new(session: u32) -> io::Result<Self> {
+    pub(super) fn new(session: u32) -> io::Result<Self> {
         let mut folder = [0; 260];
         let len = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
         if len == 0 || len as usize >= folder.len() {
@@ -245,11 +258,7 @@ impl System for Windows {
             check(unsafe { SetThreadDesktop(desktop.0) }).ok()?;
             self.desktop = Some((desktop, name.clone())); // Closes the one from before.
         }
-        Some(match name.to_ascii_lowercase().as_str() {
-            "winlogon" => Desk::SignIn,
-            "default" => Desk::User,
-            _ => Desk::Other,
-        })
+        Some(desk_called(&name))
     }
 
     fn sight(&self, desk: Desk) -> Sight {
@@ -278,6 +287,19 @@ impl System for Windows {
             Act::Tap(key) => input::tap(key),
             Act::Skip => true,
         }
+    }
+}
+
+/// The desktop that gets the input, for a thread that does not follow it.
+pub(super) fn desk_with_input() -> Option<Desk> {
+    Some(desk_called(&Desktop::with_input()?.name()?))
+}
+
+fn desk_called(name: &str) -> Desk {
+    match name.to_ascii_lowercase().as_str() {
+        "winlogon" => Desk::SignIn,
+        "default" => Desk::User,
+        _ => Desk::Other,
     }
 }
 
@@ -748,6 +770,7 @@ pub(super) mod tests {
         let sight = windows.sight(desk.unwrap_or(Desk::Other));
         if session(own) == Session::Unlocked {
             assert_eq!(desk, Some(Desk::User));
+            assert_eq!(desk_with_input(), Some(Desk::User));
             assert_eq!((sight.front, sight.below), (None, None));
             assert!(!windows.is_locked());
             // It is there already.

@@ -137,13 +137,26 @@ impl Gpu {
             D3D11_USAGE_DEFAULT,
             D3D11_BIND_RENDER_TARGET.0,
             0,
+            0,
         )
     }
 
     /// One the processor can read.
     pub fn readable(&self, size: Size, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
         let access = D3D11_CPU_ACCESS_READ.0;
-        self.make_texture(size, format, D3D11_USAGE_STAGING, 0, access)
+        self.make_texture(size, format, D3D11_USAGE_STAGING, 0, access, 0)
+    }
+
+    /// One that another process can open, and that only one of them can use at a time.
+    pub fn shareable(&self, size: Size, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
+        self.make_texture(
+            size,
+            format,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
+            0,
+            D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0,
+        )
     }
 
     fn make_texture(
@@ -153,6 +166,7 @@ impl Gpu {
         usage: D3D11_USAGE,
         bind: i32,
         access: i32,
+        misc: i32,
     ) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
@@ -167,7 +181,7 @@ impl Gpu {
             Usage: usage,
             BindFlags: bind as u32,
             CPUAccessFlags: access as u32,
-            MiscFlags: 0,
+            MiscFlags: misc as u32,
         };
         let mut texture = None;
         unsafe {

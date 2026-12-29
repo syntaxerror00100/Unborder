@@ -3,9 +3,10 @@
 //! `source` captures and encodes, `viewer` decodes and shows. Both keep everything on the
 //! graphics card. They have threads of their own and never make the input thread wait.
 
-mod camera;
+pub(super) mod camera;
 mod codec;
-mod gpu;
+pub(super) mod exchange;
+pub(super) mod gpu;
 mod libraries;
 mod menu;
 mod monitors;
@@ -19,4 +20,4 @@ pub use source::Source;
 pub use viewer::Viewer;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

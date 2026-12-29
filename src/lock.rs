@@ -341,6 +341,12 @@ impl Sight {
     fn takes_mouse(self) -> bool {
         self.target().is_some() && self.below == self.target()
     }
+
+    /// Whether others may see it. That is only the field for the PIN: a permission prompt is on the
+    /// same desktop.
+    pub fn may_show(self) -> bool {
+        self.desk == Desk::SignIn && self.front == Some(Program::LogonUi)
+    }
 }
 
 /// `Tap` is down and up in one step. No `Debug`, because it could tell what is typed.
@@ -1230,6 +1236,23 @@ mod tests {
         computer.put(50, Session::Locked, down(FIVE));
         assert_eq!(got(&next), [down(FIVE)]);
         assert_eq!(computer.here(), []);
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Sight
+
+    #[test]
+    fn only_the_field_may_be_shown() {
+        let programs = [None, Some(Program::LogonUi), Some(Program::LockApp)];
+        for desk in [Desk::User, Desk::SignIn, Desk::Other] {
+            for front in programs {
+                for below in programs {
+                    let sight = Sight { desk, front, below };
+                    let is_field = desk == Desk::SignIn && front == Some(Program::LogonUi);
+                    assert_eq!(sight.may_show(), is_field, "{sight:?}");
+                }
+            }
+        }
     }
 
     // ----------------------------------------------------------------------------------

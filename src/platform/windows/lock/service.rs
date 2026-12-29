@@ -1,8 +1,8 @@
 //! The service. It has the rights of the system, so it only does what needs them: it waits for the
 //! background process of whoever is at the screen, and starts a helper for it. What is typed goes
-//! straight to the helper.
+//! straight to the helper. There is another pipe with a helper of its own for the picture.
 
-use super::{super::wide, SERVICE, check, helper, interrupt, session};
+use super::{super::wide, PICTURE_PIPE, PIPE, SERVICE, camera, check, helper, interrupt, session};
 use crate::lock::Session;
 use anyhow::Result;
 use std::{
@@ -82,7 +82,16 @@ const ROOM: u32 = 4096;
 const PATIENCE: Duration = Duration::from_secs(2);
 const LOCK_SCREEN: &str = r"winsta0\winlogon";
 
-static SERVER: Server<Windows> = Server::new(Windows);
+static SERVERS: [Server<Windows>; 2] = [
+    Server::new(Windows {
+        pipe: PIPE,
+        helper: helper::ARGUMENT,
+    }),
+    Server::new(Windows {
+        pipe: PICTURE_PIPE,
+        helper: camera::ARGUMENT,
+    }),
+];
 static STATUS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 /// Ends the service: it was told to stop, or it cannot go on.
 static END: OnceLock<Sender<io::Result<()>>> = OnceLock::new();
@@ -121,17 +130,33 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 
 fn work(end: Sender<io::Result<()>>, ended: &Receiver<io::Result<()>>) -> io::Result<()> {
     say(SERVICE_START_PENDING, NO_ERROR)?;
-    let mut free = SERVER.first_instance()?;
-    thread::Builder::new().spawn(move || {
-        let _ = end.send(SERVER.serve(&mut free));
-        mem::forget(free); // It still counts as running for a moment.
-    })?;
-    // As long as it runs, the background process relies on nobody else having a pipe with this name.
-    let mut result = say(SERVICE_RUNNING, NO_ERROR);
+    run_all(&SERVERS, end, ended, || say(SERVICE_RUNNING, NO_ERROR))
+}
+
+/// Goes on until it is told to stop, or until one of them cannot go on. Then all helpers end.
+fn run_all<S: System + Send>(
+    servers: &'static [Server<S>],
+    end: Sender<io::Result<()>>,
+    ended: &Receiver<io::Result<()>>,
+    say_so: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let free: io::Result<Vec<_>> = servers.iter().map(Server::first_instance).collect();
+    let mut result = Ok(());
+    for (server, mut free) in servers.iter().zip(free?) {
+        let end = end.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let _ = end.send(server.serve(&mut free));
+            mem::forget(free); // It still counts as running for a moment.
+        });
+        result = result.and(spawned.map(|_| ()));
+    }
+    // As long as it runs, the background process relies on nobody else having pipes with these
+    // names.
+    let mut result = result.and_then(|()| say_so());
     if result.is_ok() {
         result = ended.recv().unwrap_or(Ok(()));
     }
-    SERVER.stop();
+    servers.iter().for_each(Server::stop);
     result
 }
 
@@ -173,11 +198,15 @@ pub(super) trait System: Sync {
     fn start(&self, session: u32, connection: File) -> io::Result<Helper>;
 }
 
-struct Windows;
+struct Windows {
+    pipe: &'static str,
+    /// Tells the program which of the helpers it is.
+    helper: &'static str,
+}
 
 impl System for Windows {
     fn pipe(&self) -> (&str, &str) {
-        (super::PIPE, ACCESS)
+        (self.pipe, ACCESS)
     }
 
     fn may_serve(&self, client: u32) -> bool {
@@ -191,7 +220,8 @@ impl System for Windows {
         let handle = token.as_raw_handle();
         check(unsafe { SetTokenInformation(handle, TokenSessionId, what, size) })?;
         let program = env::current_exe()?;
-        start(&program, LOCK_SCREEN, &token, session, connection)
+        let args = format!("{} {session}", self.helper);
+        start(&program, LOCK_SCREEN, &token, &args, connection)
     }
 }
 
@@ -346,12 +376,12 @@ fn start(
     program: &Path,
     desktop: &str,
     token: &OwnedHandle,
-    session: u32,
+    args: &str,
     connection: File,
 ) -> io::Result<Helper> {
     make_inheritable(&connection)?;
     let job = job()?;
-    let (process, thread) = create_process(program, desktop, token, session, &connection)?;
+    let (process, thread) = create_process(program, desktop, token, args, &connection)?;
     // It has not done anything yet.
     let mut done =
         check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) });
@@ -377,12 +407,12 @@ fn create_process(
     program: &Path,
     desktop: &str,
     token: &OwnedHandle,
-    session: u32,
+    args: &str,
     connection: &File,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let program: Vec<_> = program.as_os_str().encode_wide().chain([0]).collect();
     // The first word is only a name.
-    let mut command = wide(&format!("unborder-lock {} {session}", helper::ARGUMENT));
+    let mut command = wide(&format!("unborder-lock {args}"));
     let mut desktop = wide(desktop);
 
     // It gets this handle and no others.
@@ -484,7 +514,7 @@ pub(super) mod tests {
     use super::{
         super::{
             super::wide,
-            helper::own_session_id,
+            helper::{own_session_id, own_thread},
             read_input,
             tests::{a_name, soon},
             waiting, write_input,
@@ -548,6 +578,8 @@ pub(super) mod tests {
         pipe: String,
         /// What it says to clients.
         may_serve: AtomicBool,
+        /// The thread that has asked that.
+        serving: Mutex<Option<OwnedHandle>>,
         starts: AtomicU32,
         /// What the helper does until it ends.
         helper: fn(File, &Receiver<()>),
@@ -562,6 +594,7 @@ pub(super) mod tests {
 
         fn may_serve(&self, client: u32) -> bool {
             assert_eq!(client, own_session_id().unwrap());
+            *self.serving.lock().unwrap() = own_thread().ok();
             self.may_serve.load(SeqCst)
         }
 
@@ -599,15 +632,33 @@ pub(super) mod tests {
 
     /// A service that runs, and what ends a helper that hangs.
     fn service(helper: fn(File, &Receiver<()>)) -> (Service, Sender<()>) {
+        let (system, go) = pretended(helper);
+        (running(system), go)
+    }
+
+    fn pretended(helper: fn(File, &Receiver<()>)) -> (Pretended, Sender<()>) {
         let (go, wait) = channel();
-        let service = running(Pretended {
+        let system = Pretended {
             pipe: a_name(),
             may_serve: true.into(),
+            serving: Mutex::new(None),
             starts: 0.into(),
             helper,
             wait: Arc::new(Mutex::new(wait)),
-        });
-        (service, go)
+        };
+        (system, go)
+    }
+
+    type Running = JoinHandle<io::Result<()>>;
+
+    /// Both parts of the service, and what tells it to stop.
+    fn both() -> (Service, Service, Sender<io::Result<()>>, Running) {
+        let servers = [0; 2].map(|_| Server::new(pretended(usual).0));
+        let servers: &[_; 2] = Box::leak(Box::new(servers));
+        let (end, ended) = channel();
+        let stop = end.clone();
+        let running = thread::spawn(move || run_all(servers, end, &ended, || Ok(())));
+        (&servers[0], &servers[1], stop, running)
     }
 
     fn running<S: System + Send + 'static>(system: S) -> &'static Server<S> {
@@ -846,6 +897,60 @@ pub(super) mod tests {
         assert_eq!(service.starts(), 1);
     }
 
+    /// One presses keys and the other one captures the field, both for the same user.
+    #[test]
+    fn the_two_helpers_do_not_get_in_each_others_way() {
+        let (keys, picture, stop, running) = both();
+        let first = keys.connect();
+        soon(|| keys.starts() == 1);
+        for number in 1..4 {
+            let client = picture.connect();
+            soon(|| picture.starts() == number);
+            assert!(!is_hung_up(&client));
+        }
+        assert!(!is_hung_up(&first));
+        assert_eq!(keys.starts(), 1);
+
+        let second = picture.connect();
+        soon(|| picture.starts() == 4);
+        assert!(!is_hung_up(&first) && !is_hung_up(&second));
+        stop.send(Ok(())).unwrap();
+        running.join().unwrap().unwrap();
+        assert!(is_hung_up(&first) && is_hung_up(&second));
+    }
+
+    /// Windows only starts the service again if it has ended.
+    #[test]
+    fn it_ends_if_one_of_them_cannot_go_on() {
+        for is_first in [true, false] {
+            let (keys, picture, _stop, running) = both();
+            let clients = [keys, picture].map(|service| {
+                let client = service.connect();
+                soon(|| service.starts() == 1);
+                client
+            });
+            assert!(!running.is_finished());
+            let broken = if is_first { keys } else { picture };
+            interrupt(broken.system.serving.lock().unwrap().as_ref().unwrap());
+            soon(|| running.is_finished());
+            assert!(running.join().unwrap().is_err());
+            assert!(clients.iter().all(is_hung_up));
+        }
+    }
+
+    /// Whoever has the other name could get the PIN, or show something that is not real.
+    #[test]
+    fn it_does_not_run_with_only_one_of_its_pipes() {
+        let (free, taken) = (a_name(), a_name());
+        let _other = instance(&taken, OPEN, true).unwrap();
+        let names = [free.clone(), taken];
+        let servers: &[_; 2] = Box::leak(Box::new(names.map(|name| Server::new(Unusable(name)))));
+        let (end, ended) = channel();
+        let result = run_all(servers, end, &ended, || panic!("it runs"));
+        assert!(result.is_err());
+        assert!(open(&free).is_err());
+    }
+
     #[test]
     fn a_helper_that_does_not_start_leaves_the_service_as_it_was() {
         let service = running(Unusable(a_name()));
@@ -906,7 +1011,7 @@ pub(super) mod tests {
         let started = || {
             let (pipe, client) = connected();
             let token = own_token().unwrap();
-            let helper = start(&program, &desktop, &token, 77, pipe).unwrap();
+            let helper = start(&program, &desktop, &token, "--helper 77", pipe).unwrap();
             assert!(!is_hung_up(&client), "it has it");
             (helper, client)
         };

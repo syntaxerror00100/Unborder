@@ -1,7 +1,11 @@
 //! The way of input to the lock screen of this computer. Only the system can press anything there.
 //! So the background process hands it to a service through a pipe, and that has a helper with
 //! system rights in the session of the user. What may be pressed is decided in `crate::lock`.
+//!
+//! Only the system can capture the field for the PIN, too. For that, there are a second pipe and a
+//! second helper, in `camera`.
 
+mod camera;
 mod client;
 mod helper;
 mod service;
@@ -9,8 +13,9 @@ mod service;
 pub use client::{locked, unlocked};
 
 use super::rights::check;
-use crate::{lock::Session, proto::Input};
+use crate::{lock::Session, proto::Input, screen::Size};
 use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::File,
@@ -35,11 +40,13 @@ use windows_sys::Win32::{
     },
 };
 
-/// Only the service may have a pipe with this name.
+/// Only the service may have pipes with these names. This one is for keys.
 pub const PIPE: &str = r"\\.\pipe\Unborder lock input";
+pub const PICTURE_PIPE: &str = r"\\.\pipe\Unborder lock picture";
 pub const SERVICE: &str = "UnborderLock";
-/// The helper sends exactly one byte: this one when it can press keys, or which of its checks has
-/// failed. Nothing else ever comes back.
+/// Each helper first sends one byte: this one when it can do its work, or which of its checks has
+/// failed. Nothing else ever comes back from the one that presses keys. The other one goes on with
+/// `Told`.
 pub const READY: u8 = 1;
 pub const NOT_SYSTEM: u8 = 2;
 pub const OTHER_SESSION: u8 = 3;
@@ -47,6 +54,8 @@ pub const NO_FOLDER: u8 = 4;
 pub const NOT_LOCKED: u8 = 5;
 pub const NO_DESKTOP: u8 = 6;
 pub const NO_THREAD: u8 = 7;
+pub const NO_FIELD: u8 = 8;
+pub const NO_PICTURE: u8 = 9;
 /// How long an input can be on the pipe, without the byte for its length.
 const MAX_INPUT: usize = 64;
 
@@ -59,8 +68,28 @@ fn reason(answer: u8) -> &'static str {
         NOT_LOCKED => "it is not certain that the computer is locked",
         NO_DESKTOP => "it does not get to the desktop of the lock screen",
         NO_THREAD => "it cannot start another thread",
+        NO_FIELD => "the field for the PIN is not there",
+        NO_PICTURE => "it cannot capture the screen",
         _ => "nobody knows this number",
     }
+}
+
+/// What the helper for the picture says after `READY`. It does nothing else until all of it has been
+/// read, so whoever waits for a picture has to read in between.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Told {
+    /// Comes once, before the first picture. The handle belongs to the background process already.
+    Texture {
+        handle: u64,
+        size: Size,
+    },
+    /// See `PointerImage`.
+    Pointer {
+        data: Vec<u8>,
+        size: Size,
+        hot: (i32, i32),
+    },
+    PointerVisible(bool),
 }
 
 /// Comes first in `unborder-lock.exe`. If it crashes, Windows must not write what is in its memory
@@ -81,6 +110,7 @@ pub fn run_lock_program() -> Result<()> {
     match &args[..] {
         [] => service::run(),
         [what, session] if what == helper::ARGUMENT => helper::run(session),
+        [what, session] if what == camera::ARGUMENT => camera::run(session),
         _ => bail!("only the service starts this"),
     }
 }
@@ -140,6 +170,13 @@ pub fn read_input(from: &mut impl Read) -> Result<Input> {
     let (input, rest) = postcard::take_from_bytes(&message[..len])?;
     ensure!(rest.is_empty(), "more than one input");
     Ok(input)
+}
+
+/// Four bytes for the length, the lowest first, and then what is told.
+fn write_told(to: &mut impl Write, told: &Told) -> Result<()> {
+    let message = postcard::to_stdvec(told)?;
+    to.write_all(&(message.len() as u32).to_le_bytes())?;
+    Ok(to.write_all(&message)?)
 }
 
 /// How many bytes can be read. An error if the other end is gone and there are none left.

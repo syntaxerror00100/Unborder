@@ -28,7 +28,7 @@ use std::{
 };
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
 
-const SIZE: Size = (1280, 720);
+pub(in super::super) const SIZE: Size = (1280, 720);
 
 fn gpu() -> Option<(Gpu, Media)> {
     let media = Media::start().ok()?;
@@ -41,7 +41,7 @@ fn gpu() -> Option<(Gpu, Media)> {
 }
 
 /// Gray lines like those of text, colored areas, and a box that moves.
-fn pattern(step: usize) -> Vec<u8> {
+pub(in super::super) fn pattern(step: usize) -> Vec<u8> {
     let (w, h) = (SIZE.0 as usize, SIZE.1 as usize);
     let mut data = vec![255; w * h * 4];
     for y in 0..h {
@@ -61,9 +61,10 @@ fn pattern(step: usize) -> Vec<u8> {
     data
 }
 
-fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
-    let copy = gpu.readable(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-    let row = SIZE.0 as usize * 4;
+pub(in super::super) fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
+    let size = size_of_texture(texture);
+    let copy = gpu.readable(size, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let row = size.0 as usize * 4;
     let mut data = vec![];
     unsafe {
         gpu.context.CopyResource(&copy, texture);
@@ -72,13 +73,19 @@ fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
         gpu.context
             .Map(&copy, 0, read, 0, Some(&mut mapped))
             .unwrap();
-        for y in 0..SIZE.1 as usize {
+        for y in 0..size.1 as usize {
             let from = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
             data.extend_from_slice(std::slice::from_raw_parts(from, row));
         }
         gpu.context.Unmap(&copy, 0);
     }
     data
+}
+
+pub(in super::super) fn size_of_texture(texture: &ID3D11Texture2D) -> Size {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    (desc.Width, desc.Height)
 }
 
 /// Average difference between two pictures, per color of each pixel.

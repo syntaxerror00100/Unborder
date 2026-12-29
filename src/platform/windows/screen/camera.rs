@@ -49,9 +49,18 @@ struct State {
 }
 
 /// What the system has reported.
-struct Frame {
+pub struct Frame {
     info: DXGI_OUTDUPL_FRAME_INFO,
     resource: Option<IDXGIResource>,
+}
+
+/// What is new on the screen.
+#[derive(Default)]
+pub struct Seen {
+    pub pointer: Option<PointerImage>,
+    pub pointer_visible: Option<bool>,
+    /// It belongs to the system, and is only there until the frame is released.
+    pub picture: Option<ID3D11Texture2D>,
 }
 
 /// The screen as one other device sees it. It is captured as long as there is one of these.
@@ -166,24 +175,10 @@ impl Drop for Capture {
 
 impl Camera {
     fn start(gpu: &Gpu, size: Size) -> Result<Self> {
-        let output = gpu.output.as_ref();
-        let output = output.context("the screen is not connected to a graphics card")?;
         let privacy = viewer::OutOfPicture::new()?;
-        let duplication = match unsafe { output.DuplicateOutput(&gpu.device) } {
-            // There is still an older one here, which is just about to end.
-            Err(e) if e.code() == E_INVALIDARG => Err(lost()),
-            result => result.context("the screen cannot be captured"),
-        }?;
-        // Pictures of rotated screens arrive unrotated.
-        let rotation = unsafe { duplication.GetDesc() }.Rotation;
-        let upright = [DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED];
-        ensure!(
-            upright.contains(&rotation),
-            "rotated screens are not supported yet"
-        );
         Ok(Self {
             state: Mutex::new(State {
-                duplication: Some(duplication),
+                duplication: Some(duplicate(gpu)?),
                 is_watched: false,
                 pictures: 0,
                 pointer: None,
@@ -203,16 +198,33 @@ impl Camera {
         &self,
         state: &mut State,
         duplication: &IDXGIOutputDuplication,
-        Frame { info, resource }: Frame,
+        frame: Frame,
     ) -> Result<()> {
+        let seen = frame.look(duplication, self.size)?;
+        if seen.pointer.is_some() {
+            state.pointer = seen.pointer;
+            state.pointers += 1;
+        }
+        state.pointer_visible = seen.pointer_visible.or(state.pointer_visible);
+        if let Some(picture) = seen.picture {
+            unsafe { self.context.CopyResource(&self.picture, &picture) };
+            state.pictures += 1;
+        }
+        unsafe { duplication.ReleaseFrame()? };
+        Ok(())
+    }
+}
+
+impl Frame {
+    /// `size` is how large the monitor was when everything was made.
+    pub fn look(self, duplication: &IDXGIOutputDuplication, size: Size) -> Result<Seen> {
+        let Self { info, resource } = self;
+        let mut seen = Seen::default();
         if info.LastMouseUpdateTime != 0 {
-            if info.PointerShapeBufferSize > 0
-                && let Some(image) = pointer_image(duplication, info.PointerShapeBufferSize)
-            {
-                state.pointer = Some(image);
-                state.pointers += 1;
+            if info.PointerShapeBufferSize > 0 {
+                seen.pointer = pointer_image(duplication, info.PointerShapeBufferSize);
             }
-            state.pointer_visible = Some(info.PointerPosition.Visible.as_bool());
+            seen.pointer_visible = Some(info.PointerPosition.Visible.as_bool());
         }
         // The very first one often comes without a time, and is black. The real one follows.
         if info.LastPresentTime != 0 {
@@ -221,13 +233,30 @@ impl Camera {
             unsafe { texture.GetDesc(&mut desc) };
             // Copying between different sizes does nothing, without an error. The resolution has
             // just changed, and `screens_changed` is about to be called.
-            ensure!((desc.Width, desc.Height) == self.size, lost());
-            unsafe { self.context.CopyResource(&self.picture, &texture) };
-            state.pictures += 1;
+            ensure!((desc.Width, desc.Height) == size, lost());
+            seen.picture = Some(texture);
         }
-        unsafe { duplication.ReleaseFrame()? };
-        Ok(())
+        Ok(seen)
     }
+}
+
+/// Starts to capture the monitor.
+pub fn duplicate(gpu: &Gpu) -> Result<IDXGIOutputDuplication> {
+    let output = gpu.output.as_ref();
+    let output = output.context("the screen is not connected to a graphics card")?;
+    let duplication = match unsafe { output.DuplicateOutput(&gpu.device) } {
+        // There is still an older one here, which is just about to end.
+        Err(e) if e.code() == E_INVALIDARG => Err(lost()),
+        result => result.context("the screen cannot be captured"),
+    }?;
+    // Pictures of rotated screens arrive unrotated.
+    let rotation = unsafe { duplication.GetDesc() }.Rotation;
+    let upright = [DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED];
+    ensure!(
+        upright.contains(&rotation),
+        "rotated screens are not supported yet"
+    );
+    Ok(duplication)
 }
 
 /// Everything has to be made again.
@@ -236,7 +265,10 @@ fn lost() -> anyhow::Error {
 }
 
 /// Nothing if there is none in time.
-fn wait_for_frame(duplication: &IDXGIOutputDuplication, wait: Duration) -> Result<Option<Frame>> {
+pub fn wait_for_frame(
+    duplication: &IDXGIOutputDuplication,
+    wait: Duration,
+) -> Result<Option<Frame>> {
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource = None;
     let wait = wait.as_millis() as u32;
