@@ -479,8 +479,9 @@ impl Window {
                         ui,
                         &mut s.share_screen,
                         "Let other computers show this screen",
-                        "Your connected devices can see it at any time, also if their pointer is not here. \
-                         While one of them shows it, this computer stays on and does not lock itself.",
+                        "Your connected devices can see it at any time, also the lock screen. Until you \
+                         lock this computer, it stays on and does not lock itself while one of them \
+                         shows it.",
                     );
                     theme::toggle(
                         ui,
