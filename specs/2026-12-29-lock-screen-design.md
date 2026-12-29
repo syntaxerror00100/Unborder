@@ -119,7 +119,11 @@ It never writes down which keys it gets. Its messages have no `Debug` output.
 | Not locked | `SendInput`, as today |
 | Locked, and there is a helper | The helper |
 | Locked, without one | Nowhere |
+| Locked, and the service is not installed | `SendInput`, as today |
 | Just unlocked | Nowhere, until the user rests |
+
+Without the service, nothing is different from before: whoever has not turned this on does not lose any keys
+after unlocking either.
 
 From locking until the user has rested, the system is asked for every key, because its message about unlocking
 comes later than the end of the helper. If it does not say for certain, the state stays what it was. While the
