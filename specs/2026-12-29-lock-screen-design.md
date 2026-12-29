@@ -93,7 +93,7 @@ it is locked. This is checked last. Then it depends on the window in front:
 
 | In front | A key | A button or the wheel |
 | --- | --- | --- |
-| `LogonUI.exe` on `Winlogon` | As it is | If the window below the pointer is also `LogonUI.exe` |
+| `LogonUI.exe` on `Winlogon` | Pressed and let go of at once. Shift, Ctrl, Alt and Windows stay down as long as they are held | If the window below the pointer is also `LogonUI.exe` |
 | `LockApp.exe` on `Default` | One press of Space, whichever key it was. Nothing for Shift, Ctrl, Alt and Windows | If the window below the pointer is also `LockApp.exe` |
 | Anything else, or nothing | Nothing | Nothing |
 
@@ -102,10 +102,11 @@ it is locked. This is checked last. Then it depends on the window in front:
   pressed there. The first key only opens the field, and does nothing more until it has been let go.
 - A permission prompt is `consent.exe`, so it gets nothing.
 - Moving the pointer only needs a locked session, because it does nothing by itself.
-- Letting go is passed on if the key was pressed, also if that was before the computer was locked. Otherwise
-  the Windows key could stay down after Windows + L. If the helper has left out a key, or pressed Space
-  instead, it leaves out letting go of it, too, because that also tells which key it was.
-- When the helper ends, it lets go of everything.
+- Letting go also tells which key it was, and Windows can unlock between the two. So the helper does both in
+  one step, as the first test did. A key that is held down repeats as usual.
+- What was pressed before the computer was locked is let go of when the user does that. Otherwise the Windows
+  key could stay down after Windows + L.
+- When the helper ends, it lets go of what is still down: Shift, Ctrl, Alt, Windows and buttons.
 
 It never writes down which keys it gets. Its messages have no `Debug` output.
 

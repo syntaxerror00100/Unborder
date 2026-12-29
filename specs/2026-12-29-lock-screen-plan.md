@@ -17,7 +17,7 @@
 - What is typed never gets into a log, a file, an error message, a command line or `Debug` output of the new code.
 - Nothing outside `src/platform` calls the operating system. `src/bin/unborder-lock.rs` only calls the library.
 - If the system does not say for certain whether the session is locked, the background process keeps the state it had, and the helper presses nothing.
-- Letting go goes where the press went. If the press was left out or went to the helper, letting go never reaches the desktop.
+- Letting go goes where the press went. If the press was left out or went to the helper, letting go never reaches the desktop. Only Shift, Ctrl, Alt, Windows and buttons that the helper still holds down may be let go of there, when it ends.
 - While the computer is not locked, input takes the same way as today, and the system is asked nothing.
 - Comments and visible text are short, plain sentences like those around them. `docs/` is the public website.
 - Tests must not show anything on the desktop of whoever runs them, press keys, lock the computer or touch services. What needs administrator rights is `#[ignore]`, and only the user runs it.
@@ -68,8 +68,8 @@ pub struct Hands { /* private */ }
 impl Hands {
     pub const fn new() -> Self; // not locked
     /// `session` is asked at most once for each input, and only from locking until the user has rested.
-    pub fn put(&mut self, input: Input, session: impl FnOnce() -> Session, now: Instant, here: impl FnOnce(Input));
-    pub fn set_session(&mut self, session: Session, now: Instant, here: impl FnOnce(Input) + Clone);
+    pub fn put(&mut self, input: Input, session: impl FnOnce() -> Session, now: Instant, here: impl Fn(Input));
+    pub fn set_session(&mut self, session: Session, now: Instant, here: impl Fn(Input));
     /// `None` if the helper is gone.
     pub fn set_helper(&mut self, helper: Option<Sender<Input>>);
 }
@@ -82,15 +82,18 @@ pub enum Desk { User, SignIn, Other } // `Default`, `Winlogon`
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sight { pub desk: Desk, pub front: Option<Program>, pub below: Option<Program> }
 
+/// `Tap` is down and up in one step. No `Debug`, because it could tell what is typed.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Act { Press(Input), Open, Skip } // Open: Space, down and up. No `Debug`.
+pub enum Act { Do(Input), Tap(Key), Skip }
+/// What opens the field for the PIN.
+pub const SPACE: Key = Key { vk: 0x20, scan: 0x39, extended: false };
 
 /// What the helper has pressed.
 #[derive(Default)]
 pub struct Fingers { /* private */ }
 impl Fingers {
     pub fn act(&mut self, input: Input, sight: impl FnOnce() -> Sight, is_locked: impl FnOnce() -> bool) -> Act;
-    /// Everything that is still down, as input that lets go of it.
+    /// The modifiers and buttons that are still down, as input that lets go of them.
     pub fn let_go(&mut self) -> Vec<Input>;
 }
 ```
@@ -117,19 +120,19 @@ fn a_late_answer_does_no_harm()                  // set_session(Locked), session
 For `Fingers`:
 
 ```rust
-fn the_field_gets_every_key()                    // SignIn + front LogonUi: Press(key)
-fn the_clock_only_gets_a_space()                 // User + front LockApp: 0x31 => Open; Shift, Ctrl, Alt and Windows (generic, left, right) => Skip
-fn a_key_that_opened_the_field_does_not_repeat() // Open, then the same key down again with LogonUi in front: Skip; let go; down again: Press
+fn the_field_gets_every_key()                    // SignIn + front LogonUi: 0x31 => Tap(it), again while held => Tap; Shift, Ctrl, Alt and Windows (generic, left, right) => Do
+fn the_clock_only_gets_a_space()                 // User + front LockApp: 0x31 => Tap(SPACE); Shift, Ctrl, Alt and Windows => Skip
+fn a_key_that_opened_the_field_does_not_repeat() // Tap(SPACE), then the same key down again with LogonUi in front: Skip; let go; down again: Tap(it)
 fn nothing_else_gets_anything()                  // SignIn + None, User + None, Other + LogonUi, SignIn + LockApp, User + LogonUi: key, button, wheel => Skip
-fn a_click_needs_the_right_window_below()        // front LogonUi, below None => Skip; both LogonUi => Press; the same with LockApp on User. Wheel, too
-fn letting_go_follows_the_key()                  // pressed => Press; opened the field or skipped => Skip; never seen here, so pressed before the lock => Press
-fn nothing_is_pressed_unless_it_is_locked()      // is_locked false: key, button, wheel, move => Skip; letting go of what was pressed => Press
+fn a_click_needs_the_right_window_below()        // front LogonUi, below None => Skip; both LogonUi => Do; the same with LockApp on User. Wheel, too
+fn letting_go_follows_the_key()                  // Shift or a button that is down => Do; tapped, opened the field or skipped => Skip; never seen here, so pressed before the lock => Do
+fn nothing_is_pressed_unless_it_is_locked()      // is_locked false: key, button, wheel, move => Skip; letting go of a Shift or button that is down => Do
 fn the_lock_is_checked_last()                    // `sight` sets a flag that `is_locked` asserts
-fn it_lets_go_of_everything()                    // A and left button pressed, B pressed and let go: let_go() gives A and the button, then nothing
+fn it_lets_go_of_everything()                    // Shift and left button down, Ctrl down and let go, A tapped: let_go() gives Shift and the button, then nothing
 ```
 
 - [ ] **Step 2: Run them.** `cargo test --lib lock::` Expected: FAIL.
-- [ ] **Step 3: Implement.** `Hands` has three states: unlocked, locked, and resting with the time of unlocking and of the last key. While locked or resting, `session` is asked for everything but moves, before deciding, and can lead from resting back to locked. It remembers which keys and buttons are down on the desktop, which are down at the current helper, and which it still has to let go of.
+- [ ] **Step 3: Implement.** `Hands` has three states: unlocked, locked, and resting with the time of unlocking and of the last key. While locked or resting, `session` is asked for everything but moves, before deciding, and can lead from resting back to locked. It remembers which keys and buttons are down on the desktop, which are down at the current helper, and which it still has to let go of. Letting go of something it has not seen go down does nothing while locked or resting.
 - [ ] **Step 4: Run them, then everything.** Expected: PASS.
 - [ ] **Step 5: Commit** `Decide where input goes while the computer is locked`
 
@@ -174,8 +177,8 @@ fn a_closed_pipe_is_noticed()            // the server closes after READY while 
 ```
 
 - [ ] **Step 2: Run them.** `cargo test --lib lock` Expected: FAIL.
-- [ ] **Step 3: Implement the client.** One thread while the computer is locked: open `PIPE` with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`; compare `GetNamedPipeServerProcessId` with `dwProcessId` from `QueryServiceStatusEx` for `SERVICE`; wait up to 5 seconds for `READY`; then `set_helper(Some(sender))` and write what comes from the channel. Every 100 ms without input, `PeekNamedPipe` tells whether the pipe is still open. A blocking read would hold up writing on the same handle. If anything fails: `set_helper(None)`, and again after 1 second, five times, and then every 30 seconds. Only `unlocked()` ends it: right after locking, the system can still say `Unlocked`. It logs once for each lock that the lock screen can be used, or why not, and nothing about input.
-- [ ] **Step 4: Connect it.** `input.rs` has `static HANDS: Mutex<Hands>`; what `inject` does today becomes `press`, which the helper uses, too. `nudge` stays as it is. In `shell.rs`, `WTS_SESSION_LOCK` calls `lock::locked()` after `handler.locked()`; `WTS_CONSOLE_CONNECT` does so after `rehook()` if `own_session()` is `Locked`; `WTS_SESSION_UNLOCK` calls `lock::unlocked()`. Calling `locked()` twice changes nothing. `run` calls `lock::locked()` at the start if the session is `Locked`.
+- [ ] **Step 3: Implement the client.** One thread while the computer is locked: open `PIPE` with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`; compare `GetNamedPipeServerProcessId` with `dwProcessId` from `QueryServiceStatusEx` for `SERVICE`; wait up to 5 seconds for `READY`; then `set_helper(Some(sender))` and write what comes from the channel. Every 100 ms without input, `PeekNamedPipe` tells whether the pipe is still open. A blocking read would hold up writing on the same handle. If anything fails: `set_helper(None)`, and again after 1 second, five times, and then every 30 seconds. `unlocked()` ends it. If the system says `Unlocked`, that only counts as the same from the sixth try on, because it can come late right after locking. If there is no such service (`ERROR_SERVICE_DOES_NOT_EXIST`), it does not try again and logs nothing. It logs once for each lock that the lock screen can be used, or why not, and nothing about input.
+- [ ] **Step 4: Connect it.** `input.rs` has `static HANDS: Mutex<Hands>`; what `inject` does today becomes `press`, which the helper uses, too. `tap(key: Key)` next to it sends down and up in one `SendInput`. `nudge` stays as it is. In `shell.rs`, `WTS_SESSION_LOCK` calls `lock::locked()` after `handler.locked()`; `WTS_CONSOLE_CONNECT` does so after `rehook()` if `own_session()` is `Locked`; `WTS_SESSION_UNLOCK` calls `lock::unlocked()`. Calling `locked()` twice changes nothing. `run` calls `lock::locked()` at the start if the session is `Locked`.
 - [ ] **Step 5: Run everything.** Expected: PASS.
 - [ ] **Step 6: Commit** `Hand input to the service while the computer is locked`
 
@@ -189,8 +192,8 @@ fn a_closed_pipe_is_noticed()            // the server closes after READY while 
 - Test: in both files, `tests/administrator.rs`
 
 **Interfaces:**
-- Consumes: `Fingers`, `Sight`, `session`, `read_input`, `press`, `PIPE`, `SERVICE`
-- Produces: `pub fn run_lock_program() -> Result<()>` in `platform`. Without arguments it is the service, with `--helper <session>` the helper.
+- Consumes: `Fingers`, `Sight`, `session`, `read_input`, `press`, `tap`, `PIPE`, `SERVICE`
+- Produces: `pub fn run_lock_program() -> Result<()>` in `platform`. Without arguments it is the service, with `--helper <session>` the helper. `src/bin/unborder-lock.rs` has `#![windows_subsystem = "windows"]`, calls `platform::init()` like `main.rs`, and ends with exit code 1 on an error.
 
 - [ ] **Step 1: Write the failing tests:**
 
@@ -198,7 +201,7 @@ fn a_closed_pipe_is_noticed()            // the server closes after READY while 
 // helper.rs
 fn only_the_programs_of_windows_count()  // %SystemRoot%\System32\LogonUI.exe => LogonUi; %SystemRoot%\SystemApps\X\LockApp.exe => LockApp;
                                          // C:\Users\x\LogonUI.exe, %SystemRoot%\Temp\LockApp.exe, consent.exe => None. Upper and lower case are the same
-fn it_ends_when_the_connection_does()    // the loop with a pretended pipe and pretended `press`: what was down is let go at the end
+fn it_ends_when_the_connection_does()    // the loop with a pretended pipe and pretended `press`: Shift down, then the end: Shift is let go of
 // service.rs
 fn only_the_session_at_the_screen_is_served() // pure: may_serve(client: u32, at_screen: u32, state: Session): only if equal and Locked
 // tests/administrator.rs, ignored like the others there
@@ -224,7 +227,7 @@ fn programs_with_normal_rights_cannot_use_the_lock_screen() // the pipe under a 
 
 - [ ] **Step 1: Write the failing test** for `fn is_reachable(locked_for: Duration, is_wanted: bool, is_plugged_in: bool) -> bool`: true at 0 h and 3 h 59 min when wanted and plugged in; false at 4 h, on battery, and when not wanted.
 - [ ] **Step 2: Run it.** `cargo test --lib power::` Expected: FAIL.
-- [ ] **Step 3: Implement.** A thread asks for `ES_CONTINUOUS | ES_SYSTEM_REQUIRED`, without `ES_DISPLAY_REQUIRED`, so that the screen turns off. It looks every 30 seconds, takes the request back on battery and makes it again when plugged in (`GetSystemPowerStatus`), and ends after four hours or when it is not wanted. The client starts it when the first helper of a lock is there; it is wanted while the computer is locked.
+- [ ] **Step 3: Implement.** A thread asks for `ES_CONTINUOUS | ES_SYSTEM_REQUIRED`, without `ES_DISPLAY_REQUIRED`, so that the screen turns off. There is never more than one such thread. It looks every 30 seconds, takes the request back on battery and makes it again when plugged in (`GetSystemPowerStatus`), and ends after four hours or when it is not wanted. The client starts it when the first helper of a lock is there; it is wanted while the computer is locked.
 - [ ] **Step 4: Run everything.** Expected: PASS.
 - [ ] **Step 5: Commit** `Stay awake while locked, so that others can unlock it`
 
