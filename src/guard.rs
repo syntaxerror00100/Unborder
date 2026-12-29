@@ -13,8 +13,8 @@ pub trait Guard: Send + Sync {
     /// The devices that the user has agreed to.
     fn approved(&self) -> Result<BTreeSet<DeviceId>>;
     fn set_approved(&self, devices: &BTreeSet<DeviceId>) -> Result<()>;
-    /// Waits for the answer.
-    fn ask(&self, question: &str) -> bool;
-    /// The answer does not matter any more.
-    fn withdraw(&self);
+    /// Waits for the answer. Another question has another id.
+    fn ask(&self, id: u64, question: &str) -> bool;
+    /// The answer does not matter any more. The question may not be there yet.
+    fn withdraw(&self, id: u64);
 }

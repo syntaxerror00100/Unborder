@@ -178,7 +178,7 @@ impl Engine {
         if let Some(question) = question {
             self.refresh();
             self.spawn("ask", move |e| {
-                let answer = guard.ask(&question);
+                let answer = guard.ask(id, &question);
                 e.answer_pairing(id, answer);
             });
         }
@@ -270,7 +270,7 @@ impl Engine {
         if let Some(guard) = &self.guard
             && ended.as_ref().is_some_and(|p| p.asking && !p.confirmed)
         {
-            guard.withdraw();
+            guard.withdraw(id);
         }
         if let Err(e) = result {
             log!("pairing with {name}: {e:#}");

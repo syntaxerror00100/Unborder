@@ -9,7 +9,6 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -23,7 +22,7 @@ struct Person {
     questions: Mutex<Vec<String>>,
     answers: Mutex<Receiver<bool>>,
     answer: Sender<bool>,
-    was_withdrawn: AtomicBool,
+    withdrawn: Mutex<Vec<u64>>,
 }
 
 impl Person {
@@ -34,12 +33,16 @@ impl Person {
             questions: Mutex::default(),
             answers: Mutex::new(answers),
             answer,
-            was_withdrawn: false.into(),
+            withdrawn: Mutex::default(),
         })
     }
 
     fn questions(&self) -> Vec<String> {
         self.questions.lock().unwrap().clone()
+    }
+
+    fn withdrawn(&self) -> Vec<u64> {
+        self.withdrawn.lock().unwrap().clone()
     }
 }
 
@@ -53,13 +56,13 @@ impl Guard for Person {
         Ok(())
     }
 
-    fn ask(&self, question: &str) -> bool {
+    fn ask(&self, _: u64, question: &str) -> bool {
         self.questions.lock().unwrap().push(question.into());
         self.answers.lock().unwrap().recv().unwrap()
     }
 
-    fn withdraw(&self) {
-        self.was_withdrawn.store(true, SeqCst);
+    fn withdraw(&self, id: u64) {
+        self.withdrawn.lock().unwrap().push(id);
         let _ = self.answer.send(false);
     }
 }
@@ -92,7 +95,7 @@ fn the_window_alone_cannot_add_a_device() {
     person.answer.send(true).unwrap();
     a.wait_online(true);
     assert_eq!(person.approved().unwrap(), [b.id()].into());
-    assert!(!person.was_withdrawn.load(SeqCst));
+    assert!(person.withdrawn().is_empty());
 
     a.engine.command(Command::Unpair(b.id()));
     assert!(person.approved().unwrap().is_empty());
@@ -120,12 +123,10 @@ fn the_question_goes_away_with_the_request() {
     a.start_pairing(b.engine.port());
     a.code();
     a.answer(Command::ConfirmPairing);
-    a.until("question", |v| v.pairing?.asking.then_some(()));
+    let id = a.until("question", |v| v.pairing.filter(|p| p.asking).map(|p| p.id));
     b.answer(Command::CancelPairing);
     a.until("end", |v| v.pairing.is_none().then_some(()));
-    a.until("withdrawn", |_| {
-        person.was_withdrawn.load(SeqCst).then_some(())
-    });
+    a.until("withdrawn", |_| (person.withdrawn() == [id]).then_some(()));
 }
 
 #[test]
