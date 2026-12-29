@@ -135,7 +135,8 @@ pub struct Router {
     /// The pointer has come back to this position without the user doing anything. They may still
     /// be typing something that is not meant for this device, and not know yet.
     surprised: Option<Point>,
-    /// When that was, if it has come back from a pinned screen.
+    /// When that was, if a pinned screen has disappeared. It only means something while there is
+    /// `surprised`, because it stays when the wait is over.
     pinned_gone: Option<Instant>,
     /// The screen of the device that the pointer is on is pinned, or was when it got there.
     on_pinned: bool,
@@ -262,11 +263,12 @@ impl Router {
     /// for that.
     #[must_use]
     pub fn release(&mut self) -> Option<Pointer> {
+        let id = self.focus()?;
         let pointer = self.come_home(self.left_at);
-        if pointer.is_some() {
-            self.surprised = Some(self.desktop.clamp(self.left_at));
-            self.pinned_gone = self.on_pinned.then(Instant::now);
-        }
+        self.surprised = Some(self.desktop.clamp(self.left_at));
+        // If another device's pointer has come here, the screen is still pinned, and stays.
+        let is_gone = self.on_pinned && !self.pins.contains_key(&id);
+        self.pinned_gone = is_gone.then(Instant::now);
         pointer
     }
 
@@ -1280,7 +1282,7 @@ mod tests {
     fn a_pin_does_not_end_up_here_after_a_pinned_screen_is_gone() {
         const DIGITS: [u16; 3] = [0x31, 0x32, 0x33];
         // Whatever the reason is.
-        let ways: [fn(&mut Router) -> Option<Pointer>; 5] = [
+        let ways: [fn(&mut Router) -> Option<Pointer>; 4] = [
             |router| router.set_pins(Pins::new(), |_| false),
             |router| router.remove_peer(B),
             |router| {
@@ -1291,7 +1293,6 @@ mod tests {
                 router.set_monitors(desktop(1920, 1080, 1.0));
                 router.set_pins(Pins::new(), |_| false)
             },
-            Router::release,
         ];
         let runs = (0..ways.len()).flat_map(|way| [(way, false), (way, true)]);
         for (way, was_typing) in runs {
@@ -1346,6 +1347,33 @@ mod tests {
         assert_eq!(r.key(DIGITS[0], false), PASS, "it was pressed here");
         assert_eq!(r.key(DIGITS[1], false), SWALLOW, "and this one there");
         assert_eq!(r.key(DIGITS[2], true), SWALLOW);
+    }
+
+    #[test]
+    fn typing_goes_on_here_if_a_pinned_screen_stays_without_the_pointer() {
+        // Another device's pointer has come here, and the pinned screen is still there.
+        let visited = |seconds| {
+            let mut r = pinned_rig();
+            r.go((1919, 540), (1950, 540));
+            if let Some(seconds) = seconds {
+                assert_eq!(r.key(0x31, true), SWALLOW);
+                assert_eq!(r.key(0x31, false), SWALLOW);
+                r.wait(seconds);
+            }
+            assert_eq!(r.router.release(), Some(Pointer::ShowAt(1919, 540)));
+            assert!(r.router.is_taken(&RIGHT_MONITOR));
+            r
+        };
+        let mut r = visited(None);
+        assert_eq!(r.key(0x32, true), PASS, "nothing was typed there");
+        let mut r = visited(Some(3));
+        assert_eq!(r.key(0x32, true), PASS);
+
+        let mut r = visited(Some(0));
+        assert_eq!(r.key(0x32, true), SWALLOW, "they are still typing");
+        assert_eq!(r.key(0x32, false), SWALLOW);
+        r.wait(3);
+        assert_eq!(r.key(0x32, true), PASS);
     }
 
     #[test]
