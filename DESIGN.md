@@ -345,7 +345,9 @@ A device that is locked and can show the field for the PIN does not stay on for 
 lock screen that is always on is of no use to anybody. Windows does not say anything when the display
 turns off. There are just no more pictures, and the last one could be seen for hours. So the locked
 device sends a black one then, and the monitor stays pinned. It sends none if it has said before that
-there is no picture, because by then the monitor belongs to the watching device again.
+there is no picture, because by then the monitor belongs to the watching device again. After a black
+one, capturing may fail for ten seconds before it says so: a graphics card that wakes up with the
+display can need longer than two, and nothing old can be seen meanwhile.
 
 The display is on again when the pointer moves there, or with the first `Play` of a visit, for which
 the locked device moves the pointer by one pixel and back. While the field is there, only the helper

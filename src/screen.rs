@@ -275,8 +275,11 @@ impl Outage {
             self.since = None;
         }
         let since = now.duration_since(*self.since.get_or_insert(now));
-        if can_return && since < CHANGE {
-            return (vec![], RETRY_SOON);
+        // Nothing old can be seen while it is black, and a graphics card that wakes up with the
+        // display may need longer. But each try can start a helper.
+        let limit = if self.is_black { MOMENT } else { CHANGE };
+        if can_return && since < limit {
+            return (vec![], if since < CHANGE { RETRY_SOON } else { RETRY });
         }
         let mut items = vec![];
         if !self.is_told(&item) {
@@ -710,6 +713,45 @@ mod tests {
         let late = start + Duration::from_millis(2050);
         let (sent, _) = outage.failed(failure(INTERRUPTED, true, true), late);
         assert_eq!(sent, [INTERRUPTED; 2]);
+    }
+
+    /// Nobody can see anything old then, and a graphics card that wakes up with the display may need
+    /// longer than two seconds.
+    #[test]
+    fn after_black_it_is_only_told_after_ten_seconds() {
+        let start = Instant::now();
+        let at = |time| start + Duration::from_millis(time);
+        let black = || {
+            let mut outage = Outage::default();
+            outage.end_with_black();
+            outage
+        };
+        let how = |_| failure(INTERRUPTED, true, true);
+
+        let mut outage = black();
+        for (now, wait) in [(0, 50), (3000, 500)] {
+            let expected = (vec![], Duration::from_millis(wait));
+            assert_eq!(outage.failed(how(now), at(now)), expected, "after {now} ms");
+            assert!(!outage.is_given_up(at(now)));
+        }
+
+        // It fails again and again, and each try can start a helper.
+        let mut outage = black();
+        let (sent, waits) = fail(&mut outage, start, (0, 14_000), how);
+        assert_eq!(sent, [(10_000, vec![INTERRUPTED; 2])]);
+        assert_eq!(waits[..40], [50; 40]);
+        assert_eq!(waits[40..56], [500; 16]);
+        assert_eq!(waits[56..], [3000; 2]);
+        assert!(outage.is_given_up(at(10_000)));
+
+        // Nothing is waited for in silence if the lock screen cannot be shown.
+        for from in [0, 3000] {
+            let mut outage = black();
+            fail(&mut outage, start, (0, from), how);
+            let failure = failure(INTERRUPTED, true, false);
+            let (sent, _) = outage.failed(failure, at(from));
+            assert_eq!(sent, [INTERRUPTED; 2], "after {from} ms");
+        }
     }
 
     /// The other device waits for two seconds, too, but only if it is not told twice.

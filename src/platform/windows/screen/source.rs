@@ -1202,6 +1202,38 @@ mod tests {
         assert_eq!(other.hears(), complete(1, Some(1)));
     }
 
+    /// The graphics card may have to wake up first. If the other device heard about that, a pinned
+    /// screen would disappear.
+    #[test]
+    fn coming_back_from_the_dark_may_take_a_few_seconds() {
+        let (first, second) = (LockScreen::new(), LockScreen::new());
+        second.show(1);
+        let Some((mut other, computer)) = Other::looks_at(&first) else {
+            return;
+        };
+        other.play(1);
+        assert_eq!(other.hears(), complete(1, Some(0)));
+        other.waits_until_quiet();
+        computer.now().is_screen_on = false;
+        assert_eq!(other.hears(), complete(1, None));
+        {
+            let mut now = computer.now();
+            (now.screen, now.refusals) = (second, vec![E_ACCESSDENIED; 1000].into());
+            now.is_screen_on = true;
+        }
+        first.unlock();
+        let fails_again = || {
+            let captures = computer.now().captures;
+            soon(|| computer.now().captures > captures + 1);
+        };
+        fails_again();
+        computer.passes(3 * SECOND);
+        fails_again();
+        assert!(other.stays_black(), "it is not told");
+        computer.now().refusals.clear();
+        assert_eq!(other.hears(), complete(1, Some(1)));
+    }
+
     /// It was tried in silence, and then nobody has looked for a while.
     #[test]
     fn an_outage_from_before_does_not_count_for_the_next_visit() {

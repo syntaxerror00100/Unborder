@@ -171,7 +171,9 @@ the user.
    turn. So nothing leaves the graphics card, and `source.rs` goes on converting, encoding and sending. The image
    of the pointer comes through the pipe.
 4. The helper ends when nobody looks any more, when another desktop gets the input, or when it is not certain
-   that the computer is locked. Then the background process captures by itself again.
+   that the computer is locked. Then the background process captures by itself again. If a helper runs but gives
+   no picture, for example because of a permission prompt, the other computer is told after two seconds, unless
+   it shows a black one.
 
 Right before each picture is handed over, the helper makes sure that the session is locked, that `Winlogon` gets
 the input, and that `LogonUI.exe` from the Windows folder is in front. A permission prompt is on the same desktop,
@@ -180,7 +182,9 @@ so there is no picture of it.
 Changing from one to the other takes a moment. Today the other computer hears at once that the screen is not
 available. Then a pinned screen disappears, the pointer comes home, and a PIN could end up in a program there. So
 if there is a service, the locked computer says nothing for up to two seconds, and the last picture stays that
-long. This has to happen on the locked computer, because the other one may have an older version.
+long. After a black picture (see below), it is up to ten seconds: a graphics card that wakes up with the display
+can need longer than two, and nothing old can be seen meanwhile. This has to happen on the locked computer,
+because the other one may have an older version.
 
 If it does not work, everything is as today: the other computer is told that the screen is not available, and the
 monitor belongs to it again. The pointer then comes back although nobody wanted that. Up to now, what is typed
