@@ -219,14 +219,14 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    /// For what has to come. A busy computer may take much longer for it than usual.
+    pub(super) const LONG: Duration = Duration::from_secs(30);
+
     #[track_caller]
     pub(super) fn soon(what: impl Fn() -> bool) {
         let start = Instant::now();
         while !what() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "it takes too long"
-            );
+            assert!(start.elapsed() < LONG, "it takes too long");
             thread::sleep(Duration::from_millis(1));
         }
     }

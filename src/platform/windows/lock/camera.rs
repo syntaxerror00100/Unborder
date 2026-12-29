@@ -354,6 +354,8 @@ pub(super) mod tests {
         pub(in super::super) pointer: Option<PointerImage>,
         pointer_visible: bool,
         works: bool,
+        /// How long the graphics card takes to wake up.
+        pub(in super::super) starting: Duration,
         /// Each start gives only this, and then it does not work.
         pub(in super::super) only_gives: Option<fn() -> Option<Seen>>,
         starts: u32,
@@ -375,6 +377,7 @@ pub(super) mod tests {
                 pointer: None,
                 pointer_visible: true,
                 works: true,
+                starting: Duration::ZERO,
                 only_gives: None,
                 starts: 0,
                 is_capturing: false,
@@ -433,6 +436,8 @@ pub(super) mod tests {
         }
 
         fn graphics(&self) -> Result<(Gpu, Size)> {
+            let starting = self.screen().starting;
+            thread::sleep(starting);
             let gpu = gpu().context("there is no graphics card")?;
             let pictures = (0..3).map(|number| picture_of(&gpu, &pattern(number)));
             self.screen().pictures = pictures.collect();

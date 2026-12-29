@@ -20,7 +20,7 @@ use std::{
     mem,
     os::windows::io::{FromRawHandle, OwnedHandle},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     thread,
@@ -31,7 +31,7 @@ use windows::Win32::Graphics::{
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 
-/// How long the helper may take to start.
+/// How long the first helper of each lock may take to start. See `patience`.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// So often it looks for something new.
 const LOOK: Duration = Duration::from_millis(2);
@@ -47,10 +47,14 @@ const MAX_TOLD: usize = 2 << 20;
 const WORKS: &str = "the lock screen can be shown on other devices";
 const UNUSABLE: &str = "the lock screen cannot be shown on other devices";
 
-/// What the log says already about the lock with this number.
-struct Logged {
+/// What there was so far in the lock with this number.
+#[derive(Default)]
+struct SoFar {
     lock: u64,
+    /// What the log says already.
     lines: Vec<String>,
+    /// How many helpers did not start in time.
+    slow: u32,
 }
 
 /// What this needs from the computer. The one in the tests is not real.
@@ -61,8 +65,10 @@ trait System: Send + Sync {
     fn session(&self) -> Session;
     /// The number of the latest lock.
     fn lock(&self) -> u64;
-    fn logged(&self) -> &Mutex<Logged>;
+    fn so_far(&self) -> &Mutex<SoFar>;
     fn log(&self, line: &str);
+    /// See `PATIENCE`.
+    fn patience(&self) -> Duration;
 }
 
 struct Windows;
@@ -84,16 +90,21 @@ impl System for Windows {
         client::lock_number()
     }
 
-    fn logged(&self) -> &Mutex<Logged> {
-        static LOGGED: Mutex<Logged> = Mutex::new(Logged {
+    fn so_far(&self) -> &Mutex<SoFar> {
+        static SO_FAR: Mutex<SoFar> = Mutex::new(SoFar {
             lock: 0,
             lines: Vec::new(),
+            slow: 0,
         });
-        &LOGGED
+        &SO_FAR
     }
 
     fn log(&self, line: &str) {
         crate::log!("{line}");
+    }
+
+    fn patience(&self) -> Duration {
+        PATIENCE
     }
 }
 
@@ -117,7 +128,8 @@ pub enum News {
 }
 
 impl Picture {
-    /// `size` is how large the monitor is. Takes two seconds at most.
+    /// `size` is how large the monitor is. Takes two seconds at most, but longer if that was not
+    /// enough before in the same lock.
     pub fn open(gpu: &Gpu, size: Size) -> Result<Self> {
         Self::open_with(Arc::new(Windows), gpu, size)
     }
@@ -133,7 +145,7 @@ impl Picture {
     /// `None` if that is nothing to complain about: there is no service for this user, or the field
     /// is gone already.
     fn connect(system: &Arc<dyn System>, gpu: &Gpu, size: Size) -> Result<Option<Self>> {
-        let until = Instant::now() + PATIENCE;
+        let until = Instant::now() + patience(&**system);
         let Some(service) = system.service()? else {
             return Ok(None);
         };
@@ -142,7 +154,7 @@ impl Picture {
             pipe,
             message: Vec::new(),
         };
-        let answer = wait_for(until, || inbox.answer())?;
+        let answer = wait_for(&**system, until, || inbox.answer())?;
         if answer == NO_FIELD {
             return Ok(None);
         }
@@ -151,7 +163,7 @@ impl Picture {
             "the helper gives up: {} ({answer})",
             reason(answer)
         );
-        let Message::Texture(handle) = wait_for(until, || inbox.next())? else {
+        let Message::Texture(handle) = wait_for(&**system, until, || inbox.next())? else {
             bail!("the helper says something else");
         };
         // The helper has put it into this process, for this only. So it is closed in any case.
@@ -243,27 +255,46 @@ fn complain(system: &dyn System, why: &Error) {
 
 /// Each line is there once for each lock, because this is tried again and again.
 fn log_once(system: &dyn System, line: String) {
-    let mut logged = system.logged().lock().unwrap();
-    let lock = system.lock();
-    if logged.lock != lock {
-        *logged = Logged {
-            lock,
-            lines: Vec::new(),
-        };
-    }
-    if !logged.lines.contains(&line) {
+    let mut so_far = so_far(system);
+    if !so_far.lines.contains(&line) {
         system.log(&line);
-        logged.lines.push(line);
+        so_far.lines.push(line);
     }
 }
 
+/// Starts anew with each lock.
+fn so_far(system: &dyn System) -> MutexGuard<'_, SoFar> {
+    let mut so_far = system.so_far().lock().unwrap();
+    let lock = system.lock();
+    if so_far.lock != lock {
+        *so_far = SoFar {
+            lock,
+            ..SoFar::default()
+        };
+    }
+    so_far
+}
+
+/// How long the next helper may take to start. If one was too slow, another one is not any faster.
+/// So it gets more time, up to eight seconds. Otherwise all of them would be thrown away.
+fn patience(system: &dyn System) -> Duration {
+    system.patience() * (1 << so_far(system).slow.min(2))
+}
+
 /// For what the helper says at its start.
-fn wait_for<T>(until: Instant, mut look: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+fn wait_for<T>(
+    system: &dyn System,
+    until: Instant,
+    mut look: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
     loop {
         if let Some(found) = look()? {
             return Ok(found);
         }
-        ensure!(Instant::now() < until, "the helper does not start");
+        if Instant::now() >= until {
+            so_far(system).slow += 1;
+            bail!("the helper does not start");
+        }
         thread::sleep(LOOK);
     }
 }
@@ -355,7 +386,7 @@ pub(in super::super) mod tests {
             NO_PICTURE, NOT_SYSTEM,
             camera::tests::{FIELD, PROMPT, Pretended, help, number_of},
             service::{self, Helper, instance, tests::OPEN, wait_for_client},
-            tests::{a_name, soon},
+            tests::{LONG, a_name, soon},
             write_told,
         },
         *,
@@ -396,8 +427,9 @@ pub(in super::super) mod tests {
         asked: AtomicU32,
         session: Mutex<Session>,
         lock: AtomicU64,
-        logged: Mutex<Logged>,
+        so_far: Mutex<SoFar>,
         lines: Mutex<Vec<String>>,
+        patience: Duration,
     }
 
     impl System for Computer {
@@ -417,32 +449,34 @@ pub(in super::super) mod tests {
             self.lock.load(SeqCst)
         }
 
-        fn logged(&self) -> &Mutex<Logged> {
-            &self.logged
+        fn so_far(&self) -> &Mutex<SoFar> {
+            &self.so_far
         }
 
         fn log(&self, line: &str) {
             self.lines.lock().unwrap().push(line.into());
         }
+
+        fn patience(&self) -> Duration {
+            self.patience
+        }
     }
 
     impl Computer {
         fn new() -> Arc<Self> {
-            Self::with(|_| Ok(Some(process::id())))
+            Self::with(|_| Ok(Some(process::id())), LONG)
         }
 
-        fn with(service: Answer) -> Arc<Self> {
+        fn with(service: Answer, patience: Duration) -> Arc<Self> {
             Arc::new(Self {
                 pipe: a_name(),
                 service,
                 asked: 0.into(),
                 session: Mutex::new(Session::Locked),
                 lock: 1.into(),
-                logged: Mutex::new(Logged {
-                    lock: 0,
-                    lines: Vec::new(),
-                }),
+                so_far: Mutex::default(),
                 lines: Mutex::default(),
+                patience,
             })
         }
 
@@ -519,8 +553,12 @@ pub(in super::super) mod tests {
     impl LockScreen {
         /// It shows the field, with the first picture.
         pub(in super::super::super) fn new() -> Self {
+            Self::on(Computer::new())
+        }
+
+        fn on(computer: Arc<Computer>) -> Self {
             let this = Self {
-                computer: Computer::new(),
+                computer,
                 screen: Pretended::new(),
                 starts: Arc::default(),
                 ends: Arc::default(),
@@ -1034,7 +1072,7 @@ pub(in super::super) mod tests {
         thread::scope(|scope| {
             for says in [&[][..], &[READY], &[READY, 1, 0]] {
                 scope.spawn(move || {
-                    let computer = Computer::new();
+                    let computer = Computer::with(|_| Ok(Some(process::id())), PATIENCE);
                     let helper = computer.helper(|pipe| pipe.write_all(says).unwrap());
                     let start = Instant::now();
                     assert!(computer.open(gpu).is_err());
@@ -1044,6 +1082,21 @@ pub(in super::super) mod tests {
                 });
             }
         });
+    }
+
+    /// Nobody would ever see the field if each one was thrown away right before it is ready.
+    #[test]
+    fn a_slow_helper_gets_more_time_the_next_time() {
+        let Some(gpu) = gpu() else { return };
+        let computer = Computer::with(|_| Ok(Some(process::id())), SECOND);
+        let screen = LockScreen::on(computer.clone());
+        screen.screen.screen().starting = SECOND * 3 / 2;
+        let opens = || screen.open(&gpu, SIZE).is_ok();
+        assert!(!opens());
+        soon(opens); // `source` tries again, too.
+        // The other computer shows an old picture meanwhile. So each lock starts with the usual time.
+        computer.lock.store(2, SeqCst);
+        assert!(!opens());
     }
 
     #[test]
@@ -1061,7 +1114,7 @@ pub(in super::super) mod tests {
             |asked| Ok((asked == 1).then(process::id)),
         ];
         for (number, answer) in answers.into_iter().enumerate() {
-            let computer = Computer::with(answer);
+            let computer = Computer::with(answer, LONG);
             let was_read = Arc::new(Mutex::new(None));
             let helper = computer.helper({
                 let was_read = was_read.clone();
@@ -1087,7 +1140,7 @@ pub(in super::super) mod tests {
     #[test]
     fn without_the_service_nothing_happens() {
         let Some(gpu) = gpu() else { return };
-        let computer = Computer::with(|_| Ok(None));
+        let computer = Computer::with(|_| Ok(None), LONG);
         let _pipe = instance(&computer.pipe, OPEN, true).unwrap();
         assert!(computer.open(&gpu).is_err());
         assert_eq!(computer.asked.load(SeqCst), 1);
