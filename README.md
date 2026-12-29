@@ -62,6 +62,7 @@ networks do not let computers find each other.
 | Move files over | Drag them past the edge and drop them where you want, or copy and paste |
 | See the other computer's screen | [Turn it on once](#see-a-laptops-screen-on-your-monitor), then push the pointer past the edge |
 | Keep that screen on a monitor | [Pin it](#keep-it-there): click the pin on that computer or in the menu at the top of its screen, or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> while the pointer is there |
+| Unlock another computer | [Turn it on once](#use-the-lock-screen), then push the pointer past the edge, press a key and type the PIN |
 | Send files | Drop them on the window, or click a computer and choose **Send files…** |
 | Remove a computer | Click it and choose **Remove** |
 
@@ -111,13 +112,53 @@ As long as the monitors of your computer are on, the laptop's screen does not tu
 the laptop does not lock itself. That ends soon after you lock your computer, or an hour after you
 have used it the last time. For this, both computers need Unborder 0.3.0 or later.
 
+## Use the lock screen
+
+You can unlock a computer with the mouse and keyboard of another one. Here the laptop is the one
+that gets locked. Only it needs Unborder 0.4.0 or later.
+
+Turn it on once:
+
+1. Run the installer on the laptop.
+2. Turn on **Let connected devices use the lock screen**. It is off at first, and can only be
+   chosen together with **Let connected devices also control programs that run as
+   administrator**. To turn it on later, run the installer again.
+
+All computers you have connected can then use the laptop's lock screen. They still need your PIN.
+
+When the laptop is locked:
+
+1. Push the pointer past the edge that leads to it, as usual.
+2. Press a key, such as <kbd>Space</kbd>, or click. As on the laptop's own keyboard, this only
+   opens the field for the PIN.
+3. Once the field is there, type your PIN or password.
+
+The lock screen cannot be shown on another computer yet, only used. So look at the laptop's own
+screen. If you have [pinned](#keep-it-there) it, the monitor is yours again while it is locked.
+
+So that you can reach it, a locked laptop that is plugged in stays awake for up to four hours. Its
+screen may still turn off. On battery it sleeps as usual. Closing the lid or pressing the power
+button still puts it to sleep.
+
+Also good to know:
+
+- Right after unlocking, what you type from the other computer is left out until you pause for two
+  seconds, or click a second or more after unlocking. That is so that the rest of a PIN does not
+  end up in a program.
+- After a restart, it does not work until somebody has signed in on the laptop.
+- It does not work for users without administrator rights on the laptop, or if the laptop asks for
+  <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd> to unlock.
+- If somebody types on the laptop at the same time, the keys get mixed, as when it is not locked.
+
 ## Limits
 
-- The lock screen and permission prompts cannot be controlled from another computer.
+- Permission prompts cannot be controlled from another computer. The
+  [lock screen](#use-the-lock-screen) can, if you turn that on, but it cannot be shown on another
+  computer yet.
 - When a computer's screen is shown on another one, that is always its main screen, without
-  sound, and not if it is rotated. The lock screen, permission prompts, and protected videos
-  are not shown. Neither are screens of other computers on it. If one is pinned to the main
-  monitor, that computer cannot show its own screen elsewhere.
+  sound, and not if it is rotated. Permission prompts and protected videos are not shown. Neither
+  are screens of other computers on it. If one is pinned to the main monitor, that computer cannot
+  show its own screen elsewhere.
 - On a pinned screen, you only see the pointer that you move there from this computer, and not one
   that somebody moves on the laptop itself.
 - If you turn off the administrator option in the installer, programs that run as
@@ -139,6 +180,10 @@ have used it the last time. For this, both computers need Unborder 0.3.0 or late
   on both computers. Unborder tells you so the first time you move the pointer there. If it is
   on, open the window: it shows a message if the laptop does not allow it or cannot do it. The
   mouse and keyboard work there in any case.
+- **The lock screen does not react.** Run the installer on the locked computer again and check
+  that both options are on. Then lock it, unlock it there and look at its log (see below). It says
+  that the lock screen can be used from other devices, or why it cannot. Restarting that computer
+  and signing in can help, too.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
   to it, in `config.json`. Set `save_to` there to receive files in another folder.
 

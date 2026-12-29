@@ -2,7 +2,8 @@
 
 ## Parts
 
-There is one program with two roles.
+There is one program with two roles. Whoever turns on [the lock screen](#the-lock-screen) also
+gets a small second one.
 
 - `unborder.exe --background` watches input, keeps the connections, and shows the icon in
   the notification area. It is what runs all day, so it is small: about 3 MB of memory and
@@ -36,9 +37,12 @@ whatever is registered for it, and every program can change that, too.
 | `screen.rs`, `engine/screen.rs` | Showing the screens of other devices. |
 | `guard.rs` | Which devices may control this one while it runs as administrator. |
 | `pins.rs` | Screens that stay on a monitor, and how the pointer gets on and off them. |
+| `lock.rs` | Where input from others goes while this device is locked, and what may be pressed there. Pure logic, no system calls. |
 | `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
+| `platform/windows/lock/` | The way of that input to the lock screen. |
+| `unborder-lock.exe` | The service for the lock screen and its helper, a program of its own. |
 | `ui/` | The window. |
 | `update.rs` | Finds out whether there is a newer version. |
 
@@ -132,6 +136,55 @@ quarter of a millisecond is added between the mouse and the network.
 
 While the pointer is elsewhere, the local one rests under a tiny invisible window without a
 cursor. If the program ends unexpectedly, that window disappears and the pointer is back.
+
+## The lock screen
+
+Only the system can press anything on the lock screen, and Unborder runs as the user. So there is
+a service, `unborder-lock.exe`, without network, window or settings. What has the rights of the
+system should only be there for those who want it, so the installer adds it if they turn it on.
+That is not a setting, because any program of the user can change those.
+
+A service runs in a session of its own and cannot reach the screen of the user from there. So it
+starts a helper in that session, and gives it the connection from the background process. What is
+typed goes straight to the helper, and the service reads none of it. PINs pass through here, so
+nothing writes down a key.
+
+Each end makes sure who is at the other one. Only the system and administrators may open the pipe,
+other computers are turned away, and the service only serves the session that is at the screen and
+locked. While the service does not run, any program can make a pipe with its name, to get the PIN.
+So before it sends anything, the background process makes sure that the process at the other end
+is the one that Windows runs for the service. It does not let that one act in its name.
+
+The clock of the lock screen is on the desktop of the user, and the field for the PIN on a desktop
+of its own. A thread can only see and press on the desktop that it is on, so the helper follows the
+one that gets the input. Keys and clicks only go to `LockApp.exe`, the clock, or `LogonUI.exe`, the
+field, from the Windows folder. A permission prompt is neither.
+
+Other programs of the user can see each key that is pressed where the clock is. So nothing that
+could be part of a PIN is pressed there: any key becomes a tap of Space, which opens the field, and
+Shift, Ctrl, Alt and Windows become nothing. In the field, letting go of a key also tells which one
+it was, and Windows can unlock between the two. So all other keys are pressed and let go of in one
+step.
+
+In the background process, letting go goes where the press went. The last digit of a PIN usually
+comes up only after Windows has unlocked, and programs there must not see which one it was. What was
+pressed before the computer was locked is still let go of, or the Windows key could stay down after
+Windows + L.
+
+Once the computer is unlocked, keys and clicks from others are left out for a moment. Windows takes
+many PINs without Enter, and the Enter that follows would press something. So keys count again after
+two seconds without any. A click counts after one second, and ends the wait for keys, too. Not
+sooner, because one that was meant for the lock screen can come late when a face has unlocked the
+computer.
+
+Whoever has not turned this on must not notice any of it. Without the service, input goes the same
+way as before, also after unlocking.
+
+A computer that sleeps cannot be reached. So while it is locked and plugged in, it stays awake for
+up to four hours, but its screen may turn off. On battery it sleeps as usual.
+
+None of this protects from a program with administrator rights on the same computer. It can use the
+pipe, too, but it could do all of this without Unborder.
 
 ## Showing screens
 
@@ -322,7 +375,7 @@ pre-releases do not count.
 ## Supporting another operating system
 
 1. Add a folder next to `src/platform/windows` with the same public functions: `input`, `power`,
-   `clipboard`, `drag`, `screen`, `web`, and the small ones from `mod.rs` and `shell.rs`.
+   `clipboard`, `drag`, `screen`, `web`, `lock`, and the small ones from `mod.rs` and `shell.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`
