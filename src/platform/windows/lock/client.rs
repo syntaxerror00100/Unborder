@@ -1204,7 +1204,7 @@ mod tests {
         };
         let service: &service::Server<_> =
             Box::leak(Box::new(service::Server::new(screen.clone())));
-        let mut free = service.instance(true).unwrap();
+        let mut free = service.first_instance().unwrap();
         thread::spawn(move || service.serve(&mut free));
         let starts = || screen.starts.load(SeqCst);
 

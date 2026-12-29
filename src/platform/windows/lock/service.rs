@@ -23,13 +23,14 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
         Foundation::{
-            ERROR_CALL_NOT_IMPLEMENTED, ERROR_EXCEPTION_IN_SERVICE, ERROR_NO_DATA,
-            ERROR_PIPE_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
-            NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
+            ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_EXCEPTION_IN_SERVICE,
+            ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+            LocalFree, NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
         },
         Security::{
             Authorization::{
@@ -53,7 +54,7 @@ use windows_sys::{
             RemoteDesktop::WTSGetActiveConsoleSessionId,
             Services::{
                 RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-                SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_STATUS,
+                SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
                 SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
                 SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
                 StartServiceCtrlDispatcherW,
@@ -77,6 +78,8 @@ const ACCESS: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const INSTANCES: u32 = 2;
 /// How many bytes can wait in the pipe.
 const ROOM: u32 = 4096;
+/// How long the service from before may take to end.
+const PATIENCE: Duration = Duration::from_secs(2);
 const LOCK_SCREEN: &str = r"winsta0\winlogon";
 
 static SERVER: Server<Windows> = Server::new(Windows);
@@ -117,7 +120,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 }
 
 fn work(end: Sender<io::Result<()>>, ended: &Receiver<io::Result<()>>) -> io::Result<()> {
-    let mut free = SERVER.instance(true)?;
+    say(SERVICE_START_PENDING, NO_ERROR)?;
+    let mut free = SERVER.first_instance()?;
     thread::Builder::new().spawn(move || {
         let _ = end.send(SERVER.serve(&mut free));
         mem::forget(free); // It still counts as running for a moment.
@@ -210,28 +214,48 @@ impl<S: System> Server<S> {
         }
     }
 
-    pub(super) fn instance(&self, is_first: bool) -> io::Result<File> {
+    /// A service that was just stopped has its instance until its process has ended, so this waits
+    /// a moment for the name.
+    pub(super) fn first_instance(&self) -> io::Result<File> {
+        let start = Instant::now();
+        loop {
+            match self.instance(true) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                        && start.elapsed() < PATIENCE =>
+                {
+                    thread::sleep(PATIENCE / 40);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn instance(&self, is_first: bool) -> io::Result<File> {
         let (name, access) = self.system.pipe();
         instance(name, access, is_first)
     }
 
     /// Goes on until something does not work. `free` is the instance for the next connection. It is
-    /// only given away once there is another one.
+    /// only given away once there is another one. If there is no room for that, the client is hung
+    /// up on, and tries again.
     pub(super) fn serve(&self, free: &mut File) -> io::Result<()> {
         loop {
             let client = wait_for_client(free)?;
-            let mut helper = self.helper.lock().unwrap();
+            // If Windows does not answer, `stop` must not wait for that. So `helper` is free here.
             let session = client.filter(|session| self.system.may_serve(*session));
-            // Two of them would press at the same time.
-            let is_alone = || helper.as_ref().is_none_or(Helper::end);
-            let Some(session) = session.filter(|_| is_alone()) else {
+            let mut helper = self.helper.lock().unwrap();
+            if let Some(session) = session
+                // Two of them would press at the same time.
+                && helper.as_ref().is_none_or(Helper::end)
+                && let Ok(next) = self.instance(false)
+            {
+                let connection = mem::replace(free, next);
+                // If it does not start, the connection is closed, and the client tries again.
+                *helper = self.system.start(session, connection).ok();
+            } else {
                 check(unsafe { DisconnectNamedPipe(free.as_raw_handle()) })?;
-                continue;
-            };
-            *helper = None;
-            let connection = mem::replace(free, self.instance(false)?);
-            // If it does not start, the connection is closed, and the client tries again.
-            *helper = self.system.start(session, connection).ok();
+            }
         }
     }
 
@@ -463,11 +487,11 @@ pub(super) mod tests {
             helper::own_session_id,
             read_input,
             tests::{a_name, soon},
-            waiting,
+            waiting, write_input,
         },
         *,
     };
-    use crate::{id::random_u64, platform::with_normal_rights};
+    use crate::{id::random_u64, platform::with_normal_rights, proto::Input};
     use std::{
         env,
         io::{ErrorKind, Write},
@@ -477,7 +501,6 @@ pub(super) mod tests {
             mpsc::{Receiver, Sender, channel},
         },
         thread::{self, JoinHandle},
-        time::{Duration, Instant},
     };
     use windows_sys::Win32::{
         Foundation::GENERIC_ALL,
@@ -550,6 +573,23 @@ pub(super) mod tests {
         }
     }
 
+    /// No helper ever starts. Has the name of the pipe.
+    struct Unusable(String);
+
+    impl System for Unusable {
+        fn pipe(&self) -> (&str, &str) {
+            (&self.0, OPEN)
+        }
+
+        fn may_serve(&self, _: u32) -> bool {
+            true
+        }
+
+        fn start(&self, _: u32, _: File) -> io::Result<Helper> {
+            Err(ErrorKind::OutOfMemory.into())
+        }
+    }
+
     /// Reads until there is nothing more to come, as the real one does.
     fn usual(mut connection: File, _: &Receiver<()>) {
         while read_input(&mut connection).is_ok() {}
@@ -560,16 +600,21 @@ pub(super) mod tests {
     /// A service that runs, and what ends a helper that hangs.
     fn service(helper: fn(File, &Receiver<()>)) -> (Service, Sender<()>) {
         let (go, wait) = channel();
-        let service: Service = Box::leak(Box::new(Server::new(Pretended {
+        let service = running(Pretended {
             pipe: a_name(),
             may_serve: true.into(),
             starts: 0.into(),
             helper,
             wait: Arc::new(Mutex::new(wait)),
-        })));
-        let mut free = service.instance(true).unwrap();
-        thread::spawn(move || service.serve(&mut free));
+        });
         (service, go)
+    }
+
+    fn running<S: System + Send + 'static>(system: S) -> &'static Server<S> {
+        let service: &Server<S> = Box::leak(Box::new(Server::new(system)));
+        let mut free = service.first_instance().unwrap();
+        thread::spawn(move || service.serve(&mut free));
+        service
     }
 
     impl Server<Pretended> {
@@ -661,18 +706,78 @@ pub(super) mod tests {
 
     #[test]
     fn whoever_leaves_right_away_does_no_harm() {
-        let (service, _go) = service(usual);
+        const LAST: Input = Input::Move { x: 3, y: 4 };
+        static HEARD: AtomicBool = AtomicBool::new(false);
+        let (service, _go) = service(|mut connection, _| {
+            while let Ok(input) = read_input(&mut connection) {
+                HEARD.fetch_or(input == LAST, SeqCst);
+            }
+        });
         for number in 0..200 {
             let mut client = service.connect();
             if number % 2 == 0 {
                 let _ = client.write(&[1]);
             }
         }
-        let client = service.connect();
+        // Helpers of the others may still be starting. But only its own one hears this client.
         let starts = service.starts();
-        soon(|| service.starts() > starts || !is_hung_up(&client));
-        thread::sleep(Duration::from_millis(100));
+        let mut client = service.connect();
+        write_input(&mut client, LAST).unwrap();
+        soon(|| HEARD.load(SeqCst));
+        assert!(service.starts() > starts);
         assert!(!is_hung_up(&client));
+    }
+
+    /// Something still has the end of the helper from before, so there is no room for another one.
+    #[test]
+    fn it_goes_on_if_it_cannot_make_the_next_instance() {
+        static KEPT: Mutex<Vec<File>> = Mutex::new(Vec::new());
+        let (service, _go) = service(|connection, wait| {
+            KEPT.lock().unwrap().push(connection.try_clone().unwrap());
+            usual(connection, wait);
+        });
+        let first = service.connect();
+        soon(|| KEPT.lock().unwrap().len() == 1);
+        for _ in 0..3 {
+            let refused = service.connect();
+            soon(|| is_hung_up(&refused));
+        }
+        assert!(!is_hung_up(&first), "its end is still open");
+        assert_eq!(service.starts(), 1);
+        KEPT.lock().unwrap().clear();
+        let client = service.connect();
+        soon(|| service.starts() == 2);
+        assert!(!is_hung_up(&client));
+    }
+
+    /// The service may just have been stopped, and its process has not quite ended yet.
+    #[test]
+    fn the_first_instance_waits_a_moment_for_its_name() {
+        let taken = || {
+            let name = a_name();
+            let other = instance(&name, OPEN, true).unwrap();
+            (Server::new(Unusable(name)), other)
+        };
+        let (service, other) = taken();
+        let leaving = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            drop(other);
+        });
+        service.first_instance().unwrap();
+        leaving.join().unwrap();
+
+        let (service, _other) = taken();
+        let start = Instant::now();
+        let refused = service.first_instance().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        assert!(start.elapsed() > Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(4));
+
+        // Waiting does not help here.
+        let start = Instant::now();
+        let refused = Server::new(Unusable("not a pipe".into())).first_instance();
+        assert!(refused.is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -712,6 +817,23 @@ pub(super) mod tests {
         assert!(!is_hung_up(&third));
     }
 
+    /// There is room for another connection then.
+    #[test]
+    fn there_are_not_two_if_the_first_has_let_go_of_its_connection() {
+        let (service, go) = service(|connection, wait| {
+            drop(connection);
+            let _ = wait.recv();
+        });
+        let first = service.connect();
+        soon(|| is_hung_up(&first));
+        let second = service.connect();
+        soon(|| is_hung_up(&second));
+        assert_eq!(service.starts(), 1);
+        go.send(()).unwrap();
+        let _third = service.connect();
+        soon(|| service.starts() == 2);
+    }
+
     #[test]
     fn nothing_starts_after_it_has_stopped() {
         let (service, _go) = service(usual);
@@ -726,25 +848,35 @@ pub(super) mod tests {
 
     #[test]
     fn a_helper_that_does_not_start_leaves_the_service_as_it_was() {
-        struct Broken(String);
-        impl System for Broken {
-            fn pipe(&self) -> (&str, &str) {
-                (&self.0, OPEN)
-            }
-            fn may_serve(&self, _: u32) -> bool {
-                true
-            }
-            fn start(&self, _: u32, _: File) -> io::Result<Helper> {
-                Err(ErrorKind::OutOfMemory.into())
-            }
-        }
-        let service: &Server<_> = Box::leak(Box::new(Server::new(Broken(a_name()))));
-        let mut free = service.instance(true).unwrap();
-        thread::spawn(move || service.serve(&mut free));
+        let service = running(Unusable(a_name()));
         for _ in 0..3 {
             let client = connect(&service.system.0);
             soon(|| is_hung_up(&client));
         }
+    }
+
+    #[test]
+    fn it_stops_even_if_windows_does_not_answer() {
+        struct Silent(String, AtomicBool);
+        impl System for Silent {
+            fn pipe(&self) -> (&str, &str) {
+                (&self.0, OPEN)
+            }
+            fn may_serve(&self, _: u32) -> bool {
+                self.1.store(true, SeqCst);
+                loop {
+                    thread::park();
+                }
+            }
+            fn start(&self, _: u32, _: File) -> io::Result<Helper> {
+                unreachable!()
+            }
+        }
+        let service = running(Silent(a_name(), false.into()));
+        let _client = connect(&service.system.0);
+        soon(|| service.system.1.load(SeqCst));
+        let stopping = thread::spawn(|| service.stop());
+        soon(|| stopping.is_finished());
     }
 
     /// `cmd.exe` plays the helper, because it reads from its standard input, too. It has no window,

@@ -20,7 +20,7 @@ fn libraries(program: &[u8]) -> BTreeSet<String> {
 }
 
 /// A copy of a program in a folder of its own.
-struct Copy {
+struct CopiedProgram {
     program: &'static str,
     folder: PathBuf,
     /// Unborder believes that it is already running because of this, and ends right away.
@@ -30,7 +30,7 @@ struct Copy {
     code: i32,
 }
 
-impl Copy {
+impl CopiedProgram {
     fn new(program: &'static str, args: &'static [&'static str], code: i32) -> Self {
         // No messages on the screen if it does not start. The copy inherits this.
         unsafe {
@@ -83,12 +83,14 @@ impl Copy {
 #[test]
 fn all_libraries_come_from_the_system() {
     let program = env!("CARGO_BIN_EXE_unborder");
-    Copy::new(program, &["--background"], 0).assert_all_come_from_the_system("winhttp.dll");
+    CopiedProgram::new(program, &["--background"], 0)
+        .assert_all_come_from_the_system("winhttp.dll");
 }
 
 /// It has the rights of the system later. Without them, it ends with an error.
 #[test]
 fn those_of_the_lock_screen_do_too() {
     let program = env!("CARGO_BIN_EXE_unborder-lock");
-    Copy::new(program, &["--helper", "1"], 1).assert_all_come_from_the_system("wtsapi32.dll");
+    CopiedProgram::new(program, &["--helper", "1"], 1)
+        .assert_all_come_from_the_system("wtsapi32.dll");
 }
