@@ -45,8 +45,7 @@ computers as they do today, so there is nothing new to say, and `VERSION` stays 
 - Somebody uses this to click a permission prompt, to type into anything but the lock screen, or to get
   more rights on that computer.
 - The rest of a PIN ends up in a window.
-- What was typed ends up in a log or a file.
-- It gets in the way of somebody who sits at the locked computer.
+- What was typed ends up in a log or a file, or with another program of the user.
 
 ## Approaches
 
@@ -57,7 +56,8 @@ computers as they do today, so there is nothing new to say, and `VERSION` stays 
 | Unlock all together | Nothing to type | Has to store the password of the other computer |
 
 Within the first one, *my call*: the part with system rights only takes the picture. It could also encode
-it, which is simpler, but then drivers and media libraries would work with system rights for every picture.
+it, which is simpler, but then the media libraries would work with system rights, too. Taking it needs the
+graphics driver there. That is why it is a process of its own, apart from the one that types.
 
 ## How it works
 
@@ -68,13 +68,19 @@ its own next to `unborder.exe`: `unborder-lock.exe`. It has no network, no windo
 
 1. The **service** waits on a named pipe that only the system and administrators may open, and that rejects
    other computers. So only the background process can use it, and only while that runs as administrator.
-2. The background process connects when the computer is locked. The service finds out from the pipe in which
-   session it is. It hangs up unless that session is the one at the screen and is locked.
-3. It starts the **helper** with system rights in that session, and gives it this connection. The service
-   itself reads nothing from it. It allows one helper at a time.
-4. The helper does what it is told until the computer is unlocked or the connection ends. Then it ends, too.
+2. The background process connects when the computer is locked. If the service is not running, another
+   program could have made a pipe with that name to get the PIN. So before it sends anything, the background
+   process makes sure that the process at the other end is the one that Windows runs for the service. It
+   lets the other end find out who it is, but not act in its name.
+3. The service finds out from the pipe in which session the background process is. It hangs up unless that
+   session is the one at the screen and is locked.
+4. It starts the **helper** with system rights in that session, and gives it this connection. The service
+   itself reads nothing from it. A new connection ends the helper from before.
+5. The helper does what it is told until the computer is unlocked, somebody else is at the screen, or the
+   connection ends. Then it ends, too.
 
-The helper runs in a job that ends it together with the service.
+The helper runs in a job that ends it together with the service. As long as the computer is locked, the
+background process tries again if the connection ends. The picture will have a pipe and a process of its own.
 
 ### Rules for the helper
 
@@ -82,17 +88,24 @@ The clock and the field for the PIN are on two different desktops: the clock is 
 the user (`Default`), the field `LogonUI.exe` on `Winlogon`. The test on 2026-12-29 has shown that. So the
 helper always follows the desktop that gets the input.
 
-Before it presses a key or a button, or turns the wheel, all of this has to be true. Otherwise it leaves it
-out:
+Before it presses anything, the session has to be at the screen, and the system has to say for certain that
+it is locked. This is checked last. Then it depends on the window in front:
 
-- The session is at the screen, and the system says for certain that it is locked. This is checked last.
-- The window in front belongs to `LogonUI.exe` or `LockApp.exe` from the Windows folder. On `Winlogon`,
-  there may also be none.
-- For buttons and the wheel, the same goes for the window below the pointer.
+| In front | A key | A button or the wheel |
+| --- | --- | --- |
+| `LogonUI.exe` on `Winlogon` | As it is | If the window below the pointer is also `LogonUI.exe` |
+| `LockApp.exe` on `Default` | One press of Space, whichever key it was. Nothing for Shift, Ctrl, Alt and Windows | If the window below the pointer is also `LockApp.exe` |
+| Anything else, or nothing | Nothing | Nothing |
 
-A permission prompt is `consent.exe`, so it gets nothing. Moving the pointer only needs a locked session,
-because it does nothing by itself. Releasing is only for what the helper has pressed. When it ends, it
-releases everything that is still held down.
+- Both programs only count if they are in the Windows folder.
+- On `Default`, other programs of the user can see each key. So no key that could be part of a PIN is ever
+  pressed there. The first key only opens the field, and does nothing more until it has been let go.
+- A permission prompt is `consent.exe`, so it gets nothing.
+- Moving the pointer only needs a locked session, because it does nothing by itself.
+- Letting go is passed on if the key was pressed, also if that was before the computer was locked. Otherwise
+  the Windows key could stay down after Windows + L. If the helper has left out a key, or pressed Space
+  instead, it leaves out letting go of it, too, because that also tells which key it was.
+- When the helper ends, it lets go of everything.
 
 It never writes down which keys it gets. Its messages have no `Debug` output.
 
@@ -100,32 +113,43 @@ It never writes down which keys it gets. Its messages have no `Debug` output.
 
 `platform::input::inject` is where all input from other devices ends up. It gets a switch:
 
-| State | Input goes to |
+| State | Keys, buttons and the wheel go to |
 | --- | --- |
 | Not locked | `SendInput`, as today |
 | Locked, and there is a helper | The helper |
-| Locked, without one | `SendInput`, as today. It only reaches the clock |
-| Just unlocked | Keys are left out until the user rests |
+| Locked, without one | Nowhere |
+| Just unlocked | Nowhere, until the user rests |
 
-*Just unlocked* begins when the helper or the system says so, whoever has unlocked it. It ends when no key
-has come for two seconds, or with a click, the wheel, or a movement of more than a few pixels. Windows
-accepts many PINs without Enter, so the Enter that follows would otherwise press something. `router.rs`
-has the same rule for a pointer that was sent back.
+From locking until the user has rested, the system is asked for every key, because its message about unlocking
+comes later than the end of the helper. If it does not say for certain, the state stays what it was. While the
+computer is not locked, nothing is asked, so that using it is as fast as before. Moving always works.
+
+Letting go follows the key. What was pressed on the desktop is let go of there, as soon as that is possible.
+What was left out or went to the helper is never let go of on the desktop: the last digit of a PIN usually
+comes up only after Windows has unlocked, and programs there could see which one it was.
+
+*Just unlocked* begins whenever the computer is not locked any more, whoever has unlocked it. For keys, it
+ends when none has come for two seconds. For buttons and the wheel, it ends after one second, and the first
+of them then ends it for keys, too. Windows accepts many PINs without Enter, so the Enter that follows would
+otherwise press something. And if a face unlocks the computer, a click that was meant for the lock screen
+can come too late. Moving the pointer does not end it.
 
 What decides this is plain logic without the system, in `src/lock.rs`, so that tests can cover all of it.
 
-Turning on the screen with a small movement (`power::show_to_other`) goes the same way.
-
 ### The picture
 
-The helper captures the main monitor the way `camera.rs` does, on whichever desktop gets the input, and
+A second helper captures the main monitor the way `camera.rs` does, on whichever desktop gets the input, and
 starts again when that changes. It copies each picture into a texture that the background process can open,
 too. So nothing leaves the graphics card, and `source.rs` goes on converting, encoding and sending. It only
 gets its pictures from somewhere else while the computer is locked. The image of the pointer comes through
 the pipe.
 
-The helper only captures while somebody is looking. If it does not work, everything is as today: the other
+It only captures while somebody is looking. If it does not work, everything is as today: the other
 computer is told that the screen is not available, and the monitor belongs to it again.
+
+While it is locked, a pinned screen does not keep the display of the laptop on. It goes dark after a while on
+both, and comes back when the pointer gets there *(my call)*. Today `Video::Play` keeps it on. Turning it on
+with a small movement (`power::show_to_other`) has to go through the helper then.
 
 Who may see the lock screen? Those who may see the screen, with the setting that exists. The lock screen can
 show the user's name and notifications.
@@ -169,12 +193,14 @@ If 1 fails, there is no second part. If only 2 fails, pictures go through memory
 ## Testing
 
 - `src/lock.rs`: the table of states, and how *just unlocked* ends. Which windows may get what.
-- Two engines with a pretended helper, like in `tests/guard.rs`: keys go there and nowhere else while locked,
-  and nothing of a PIN comes out after unlocking.
-- As administrator: the pipe refuses programs with normal rights, and the service hangs up if the session is
-  not locked.
-- By hand on two real computers: PIN, password, a wrong PIN, fingerprint, the number pad, a permission prompt
-  that is open while locking, another user signed in, unlocking by hand while somebody types from here, the
+- With a pretended helper: keys go there and nowhere else while locked, and nothing of a PIN comes out after
+  unlocking.
+- As administrator: the pipe refuses programs with normal rights, the background process refuses a pipe that
+  is not from the service, and the service hangs up if the session is not locked.
+- On a computer where permission prompts are on, before the release: one that is open while locking, and one
+  that a program asks for while it is locked.
+- By hand on two real computers: PIN, password, a wrong PIN, fingerprint, the number pad, Windows + L from
+  here, a key held down on the clock, typing right after the field has opened, another user signed in, unlocking by hand while somebody types from here, the
   screen off, plugged in for longer than the sleep setting, the other computer with 0.3.1.
 
 ## Limits to write into the README
@@ -183,6 +209,8 @@ If 1 fails, there is no second part. If only 2 fails, pictures go through memory
 - It does not work for users without administrator rights there, and not on computers that ask for
   Ctrl+Alt+Del.
 - It needs both options in the installer on the computer that is locked.
+- The first key or click only opens the field, as on the computer's own keyboard.
+- If somebody types there at the same time, the keys get mixed, as on a computer that is not locked.
 - Until the second part: the lock screen can only be seen there.
 
 ## Left to the builder
