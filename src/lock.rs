@@ -53,6 +53,8 @@ fn held(input: Input) -> Option<(Held, bool)> {
 const KEY_REST: Duration = Duration::from_secs(2);
 /// A click that was meant for the lock screen comes sooner than this after a face has unlocked.
 const CLICK_REST: Duration = Duration::from_secs(1);
+/// The message that the computer is locked comes sooner than this after it has locked.
+const LOCK_NEWS: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -92,6 +94,9 @@ pub struct Hands {
     /// through is not certain: the helper may end, and the system may say too early that the
     /// computer is unlocked. So it is sent again and again. Nothing is owed while unlocked.
     owed: Vec<Input>,
+    /// What was just let go of on the desktop while unlocked, and when. The computer may have been
+    /// locked by then, and the desktop may not have got it.
+    released: Vec<(Held, Instant)>,
 }
 
 impl Default for Hands {
@@ -108,6 +113,7 @@ impl Hands {
             helper: None,
             pressed: Vec::new(),
             owed: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -127,7 +133,7 @@ impl Hands {
         }
         match held(input) {
             Some((what, true)) => self.press(what, input, now, here),
-            Some((what, false)) => self.let_go_of(what, input, here),
+            Some((what, false)) => self.let_go_of(what, input, now, here),
             None if is_move => {
                 if !(self.state == State::Locked && self.give(input)) {
                     here(input);
@@ -141,7 +147,17 @@ impl Hands {
 
     pub fn set_session(&mut self, session: Session, now: Instant, here: impl Fn(Input)) {
         match session {
-            Session::Locked => self.state = State::Locked,
+            Session::Locked => {
+                // There is only something if it was unlocked until now.
+                for (what, at) in std::mem::take(&mut self.released) {
+                    let is_down_again = self.pressed.iter().any(|p| p.what == what && p.here);
+                    if now.duration_since(at) <= LOCK_NEWS && !is_down_again {
+                        self.owed.push(what.release());
+                        self.give(what.release());
+                    }
+                }
+                self.state = State::Locked;
+            }
             Session::Unlocked => {
                 if self.state == State::Locked {
                     self.state = State::Resting {
@@ -227,7 +243,7 @@ impl Hands {
     }
 
     /// Letting go goes where the press went.
-    fn let_go_of(&mut self, what: Held, input: Input, here: impl Fn(Input)) {
+    fn let_go_of(&mut self, what: Held, input: Input, now: Instant, here: impl Fn(Input)) {
         let Some(at) = self.pressed.iter().position(|press| press.what == what) else {
             // Nothing is known about it. While it may belong to a PIN, it goes nowhere.
             if self.state == State::Unlocked {
@@ -242,7 +258,12 @@ impl Hands {
             self.give(input);
         }
         if press.here {
-            if self.state != State::Unlocked {
+            if self.state == State::Unlocked {
+                // Only the latest time of each, and only for a while, so that this never grows.
+                self.released
+                    .retain(|&(other, at)| other != what && now.duration_since(at) <= LOCK_NEWS);
+                self.released.push((what, now));
+            } else {
                 self.owed.push(input);
             }
             if !is_locked {
@@ -899,6 +920,109 @@ mod tests {
         computer.put(13_000, Session::Unlocked, down(FIVE));
         computer.put(14_900, Session::Unlocked, down(A));
         assert_eq!(computer.here(), []);
+    }
+
+    /// Windows locks at once, and the message about it comes later. What is let go of in between
+    /// goes to the desktop and is lost.
+    #[test]
+    fn what_was_let_go_of_just_before_the_message_is_owed() {
+        let let_go_and_locked = |later: u64| {
+            let mut computer = Computer::new();
+            computer.put_unasked(0, down(WIN));
+            computer.put_unasked(0, down(L));
+            computer.put_unasked(100, up(L));
+            computer.put_unasked(100, up(WIN));
+            assert_eq!(computer.here(), [down(WIN), down(L), up(L), up(WIN)]);
+            computer.set_session(100 + later, Session::Locked);
+            computer
+        };
+
+        let mut computer = let_go_and_locked(300);
+        let helper = computer.helper();
+        assert_eq!(got(&helper), [up(L), up(WIN)]);
+        computer.set_session(500, Session::Unlocked);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
+
+        // No helper comes.
+        let mut computer = let_go_and_locked(300);
+        computer.set_session(500, Session::Unlocked);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
+
+        // Long enough before.
+        let mut computer = let_go_and_locked(2100);
+        let helper = computer.helper();
+        assert_eq!(got(&helper), []);
+        computer.set_session(3000, Session::Unlocked);
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn a_helper_that_is_there_before_the_message_gets_it_too() {
+        let mut computer = Computer::new();
+        computer.put_unasked(0, down(WIN));
+        computer.put_unasked(100, up(WIN));
+        let helper = computer.helper();
+        computer.set_session(400, Session::Locked);
+        assert_eq!(got(&helper), [up(WIN)]);
+    }
+
+    #[test]
+    fn what_is_down_again_is_not_owed_yet() {
+        let mut computer = Computer::new();
+        computer.put_unasked(0, down(WIN));
+        computer.put_unasked(100, up(WIN));
+        computer.put_unasked(200, down(WIN));
+        computer.here();
+        computer.set_session(300, Session::Locked);
+        let helper = computer.helper();
+        assert_eq!(got(&helper), []);
+        computer.put(400, Session::Locked, up(WIN));
+        assert_eq!(got(&helper), [up(WIN)]);
+        computer.set_session(500, Session::Unlocked);
+        assert_eq!(computer.here(), [up(WIN)]);
+    }
+
+    /// All within two seconds, so that only the lock in between makes the difference.
+    #[test]
+    fn nothing_is_remembered_from_before_a_lock() {
+        let mut computer = Computer::new();
+        computer.put_unasked(0, down(WIN));
+        computer.put_unasked(0, up(WIN));
+        computer.set_session(100, Session::Locked);
+        computer.set_session(200, Session::Unlocked);
+        computer.put(1300, Session::Unlocked, CLICK);
+        computer.here();
+        computer.set_session(1400, Session::Locked);
+        let helper = computer.helper();
+        assert_eq!(got(&helper), []);
+    }
+
+    #[test]
+    fn only_known_presses_are_remembered() {
+        let mut computer = Computer::new();
+        // Never seen going down.
+        computer.put_unasked(0, up(FIVE));
+        computer.set_session(100, Session::Locked);
+        let first = computer.helper();
+        assert_eq!(got(&first), []);
+        // Given to the helper, and let go of once the user has rested.
+        computer.put(200, Session::Locked, down(ONE));
+        computer.set_session(300, Session::Unlocked);
+        computer.put(1400, Session::Unlocked, CLICK);
+        computer.put_unasked(1500, up(ONE));
+        computer.set_session(1600, Session::Locked);
+        let next = computer.helper();
+        assert_eq!(got(&next), []);
+    }
+
+    #[test]
+    fn what_is_remembered_does_not_grow() {
+        let mut computer = Computer::new();
+        for (ms, vk) in [(0, A), (1000, L), (3500, FIVE), (3600, FIVE)] {
+            computer.put_unasked(ms, down(vk));
+            computer.put_unasked(ms, up(vk));
+        }
+        assert_eq!(computer.hands.released.len(), 1);
     }
 
     #[test]
