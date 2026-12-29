@@ -1,4 +1,6 @@
-# Typing into the lock screen: results
+# Using the lock screen: results
+
+## Typing
 
 A program that was thrown away afterwards: a service with system rights that starts a helper in the session
 of the user. The helper follows the desktop that gets the input, and types with `SendInput`.
@@ -14,3 +16,24 @@ Desktop PC, Windows 11 build 26300, English (US) keyboard, 2026-12-29. Run by th
 
 Not tested: Windows 10, a password, a fingerprint or face, the number pad, other keyboard layouts, the screen
 being off, and permission prompts while locked. On that PC they are turned off.
+
+## Capturing
+
+The same program and PC, same day, run twice by the user. The helper captures with `DuplicateOutput` and shares
+a texture with a program that only runs as administrator.
+
+| Question | Answer |
+| --- | --- |
+| Can the clock be captured? | Yes, the whole picture. It also works without the rights of the system |
+| Can the field for the PIN be captured? | Yes, the whole picture. Not tried without the rights of the system |
+| Do the pictures arrive in the other process? | Yes. All that were compared were the same. Copying one takes 0.1 ms |
+| Does the pointer move, and does its image come? | Yes, on both |
+| How long is there no picture when the desktop changes? | 0.12 to 0.13 s, nearly all of it for starting the graphics card again |
+
+To remember for the second part:
+
+- A picture only comes when something changes. The clock can stand still for a minute.
+- With the display off, no picture and no error comes.
+- On `Default`, only hand over pictures while `LockApp.exe` is in front. It is also the desktop of the user.
+- `AcquireSync` in the `windows` crate says that all is well when the time is over or the other process is gone.
+- Not tested: other graphics cards, more than one monitor, HDR.

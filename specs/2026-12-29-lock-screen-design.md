@@ -176,14 +176,14 @@ call)*: Windows does that, exactly as for somebody at the keyboard, and the user
 The first one is done: `specs/unlock-test-results.md`. A service can start a helper that types into the lock
 screen, and the PIN was accepted 0.1 seconds after Enter.
 
-The second one has to come before the picture, but not before keyboard and mouse:
+The second one had to answer this before the picture is built:
 
 1. Can the helper capture the clock and the field for the PIN?
 2. Can the background process read the pictures from the shared texture?
 3. How long is there no picture when the desktop changes?
 4. Does the pointer move there with `SendInput`, and is its image captured?
 
-If 1 fails, there is no second part. If only 2 fails, pictures go through memory, which costs more time.
+It is done, too, and everything works: see the same file.
 
 ## Order of the work
 
