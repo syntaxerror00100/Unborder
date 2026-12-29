@@ -96,6 +96,9 @@ enum Held {
 
 /// Somebody who types does not pause for longer than this without looking.
 const PAUSE: Duration = Duration::from_secs(2);
+/// The same after a pinned screen has disappeared. It may have shown a lock screen, and before
+/// typing a PIN there, people do pause.
+const PINNED_PAUSE: Duration = Duration::from_secs(30);
 /// Typing can shake the mouse a little.
 const SHAKE: f64 = 10.0;
 const LEFT: Held = Held::Button(Button::Left);
@@ -132,6 +135,8 @@ pub struct Router {
     /// The pointer has come back to this position without the user doing anything. They may still
     /// be typing something that is not meant for this device, and not know yet.
     surprised: Option<Point>,
+    /// When that was, if it has come back from a pinned screen.
+    pinned_gone: Option<Instant>,
     /// The screen of the device that the pointer is on is pinned, or was when it got there.
     on_pinned: bool,
     pub switch_at_edges: bool,
@@ -155,6 +160,7 @@ impl Router {
             pinning: false,
             typed: None,
             surprised: None,
+            pinned_gone: None,
             on_pinned: false,
             switch_at_edges,
         }
@@ -202,11 +208,11 @@ impl Router {
             self.on_pinned = true;
             return None;
         }
-        let was_pinned = std::mem::take(&mut self.on_pinned);
         let has_way_back = self.switch_at_edges && self.layout.side_of(id, self.me).is_some();
-        if was_pinned && !(is_shown(id) && has_way_back) {
+        if self.on_pinned && !(is_shown(id) && has_way_back) {
             self.release()
         } else {
+            self.on_pinned = false;
             None
         }
     }
@@ -259,6 +265,7 @@ impl Router {
         let pointer = self.come_home(self.left_at);
         if pointer.is_some() {
             self.surprised = Some(self.desktop.clamp(self.left_at));
+            self.pinned_gone = self.on_pinned.then(Instant::now);
         }
         pointer
     }
@@ -292,7 +299,15 @@ impl Router {
                 (to.0 as f64 - x).abs() > SHAKE || (to.1 as f64 - y).abs() > SHAKE
             }),
             Event::Button { .. } | Event::Wheel { .. } => true,
-            Event::Key { .. } => self.typed.is_none_or(|at| at.elapsed() > PAUSE),
+            Event::Key { .. } => {
+                let pause = if self.pinned_gone.is_some() {
+                    PINNED_PAUSE
+                } else {
+                    PAUSE
+                };
+                let last = self.typed.max(self.pinned_gone);
+                last.is_none_or(|at| at.elapsed() > pause)
+            }
         };
         if is_noticed {
             self.surprised = None;
@@ -740,6 +755,13 @@ mod tests {
                 || false,
                 || false,
             )
+        }
+        /// As if this much time had passed.
+        fn wait(&mut self, seconds: u64) {
+            let times = [&mut self.router.typed, &mut self.router.pinned_gone];
+            for at in times.into_iter().flatten() {
+                *at -= Duration::from_secs(seconds);
+            }
         }
     }
 
@@ -1237,7 +1259,7 @@ mod tests {
             assert_eq!(r.key(KEYS[1], true), PASS, "a click is as good");
 
             let mut r = typing(pinned);
-            r.router.typed = Some(Instant::now() - PAUSE * 2);
+            r.wait(if pinned { 31 } else { 3 });
             assert_eq!(r.key(KEYS[1], true), PASS, "and so is a pause");
             assert_eq!(r.key(KEYS[2], true), PASS);
 
@@ -1252,6 +1274,111 @@ mod tests {
         r.key(KEYS[0], false);
         r.push(-200, 0);
         assert_eq!(r.key(KEYS[1], true), PASS);
+    }
+
+    #[test]
+    fn a_pin_does_not_end_up_here_after_a_pinned_screen_is_gone() {
+        const DIGITS: [u16; 3] = [0x31, 0x32, 0x33];
+        // Whatever the reason is.
+        let ways: [fn(&mut Router) -> Option<Pointer>; 5] = [
+            |router| router.set_pins(Pins::new(), |_| false),
+            |router| router.remove_peer(B),
+            |router| {
+                router.switch_at_edges = false;
+                router.set_pins(Pins::new(), |_| true) // It was unpinned.
+            },
+            |router| {
+                router.set_monitors(desktop(1920, 1080, 1.0));
+                router.set_pins(Pins::new(), |_| false)
+            },
+            Router::release,
+        ];
+        let runs = (0..ways.len()).flat_map(|way| [(way, false), (way, true)]);
+        for (way, was_typing) in runs {
+            let gone = || {
+                let mut r = pinned_rig();
+                r.go((1919, 540), (1950, 540));
+                if was_typing {
+                    assert_eq!(r.key(DIGITS[0], true), SWALLOW);
+                    assert_eq!(r.key(DIGITS[0], false), SWALLOW);
+                }
+                // This opens the field for the PIN.
+                assert_eq!(r.button(true), SWALLOW);
+                assert_eq!(r.button(false), SWALLOW);
+                r.wait(60);
+                let pointer = ways[way](&mut r.router);
+                assert_eq!(pointer, Some(Pointer::ShowAt(1919, 540)), "way {way}");
+                r.wait(3);
+                r
+            };
+            let mut r = gone();
+            assert_eq!(r.key(DIGITS[0], true), SWALLOW, "way {way}");
+            assert_eq!(r.key(DIGITS[0], false), SWALLOW);
+            r.wait(29);
+            assert_eq!(r.key(DIGITS[1], true), SWALLOW, "each one counts");
+            assert_eq!(r.key(DIGITS[1], false), SWALLOW);
+            r.wait(31);
+            assert_eq!(r.key(DIGITS[2], true), PASS);
+            assert_eq!(r.key(DIGITS[2], false), PASS);
+
+            let mut r = gone();
+            r.wait(28);
+            assert_eq!(r.key(DIGITS[0], true), PASS, "it is over without any, too");
+
+            // The mouse is enough at once.
+            let mut r = gone();
+            assert_eq!(r.key(DIGITS[0], true), SWALLOW);
+            assert_eq!(r.go((1919, 540), (1892, 540)), PASS);
+            assert_eq!(r.key(DIGITS[1], true), PASS);
+            let mut r = gone();
+            assert_eq!(r.button(true), PASS);
+            assert_eq!(r.key(DIGITS[0], true), PASS);
+        }
+
+        // What was typed before does not make it shorter, and is let go of as usual.
+        let mut r = pinned_rig();
+        assert_eq!(r.key(DIGITS[0], true), PASS);
+        r.go((1919, 540), (1950, 540));
+        assert_eq!(r.key(DIGITS[1], true), SWALLOW);
+        r.wait(20);
+        assert!(r.router.remove_peer(B).is_some());
+        r.wait(20);
+        assert_eq!(r.key(DIGITS[0], false), PASS, "it was pressed here");
+        assert_eq!(r.key(DIGITS[1], false), SWALLOW, "and this one there");
+        assert_eq!(r.key(DIGITS[2], true), SWALLOW);
+    }
+
+    #[test]
+    fn a_screen_that_is_not_pinned_does_not_stop_typing_for_long() {
+        // It is an ordinary visit, also if there was a pinned screen right before it.
+        let visit = || {
+            let mut r = pinned_rig();
+            r.go((1919, 540), (1950, 540));
+            assert!(r.router.remove_peer(B).is_some());
+            r.go((3839, 540), (3850, 540));
+            assert_eq!(r.router.focus(), Some(C));
+            r
+        };
+        let mut r = visit();
+        assert!(r.router.remove_peer(C).is_some());
+        assert_eq!(r.key(0x31, true), PASS, "nothing was typed");
+
+        let mut r = visit();
+        r.key(0x31, true);
+        r.key(0x31, false);
+        assert!(r.router.remove_peer(C).is_some());
+        r.wait(1);
+        assert_eq!(r.key(0x31, true), SWALLOW);
+        assert_eq!(r.key(0x31, false), SWALLOW);
+        r.wait(3);
+        assert_eq!(r.key(0x31, true), PASS);
+
+        // The same if it was unpinned, and stayed until now.
+        let mut r = pinned_rig();
+        r.go((1919, 540), (1950, 540));
+        r.pin(Pins::new());
+        assert!(r.router.remove_peer(B).is_some());
+        assert_eq!(r.key(0x31, true), PASS);
     }
 
     #[test]
