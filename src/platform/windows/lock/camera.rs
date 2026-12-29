@@ -164,7 +164,7 @@ impl<S: System> Camera<S> {
             }
             thread::sleep(LOOK);
         }
-        let camera = Self {
+        let mut camera = Self {
             system,
             gpu,
             size,
@@ -173,6 +173,8 @@ impl<S: System> Camera<S> {
             may_be_old: false,
             pointer_visible: None,
         };
+        // Something else can have been in front until now, and it may have been captured already.
+        camera.stop();
         Ok((camera, handle))
     }
 
@@ -198,7 +200,8 @@ impl<S: System> Camera<S> {
                     return Err(error);
                 }
             } else {
-                failing = None;
+                // Only a picture shows that it works. The turn is gone then.
+                failing = failing.filter(|_| self.has_turn);
             }
         }
         Ok(())
@@ -305,6 +308,7 @@ mod tests {
     };
     use crate::lock::Program;
     use std::{
+        collections::VecDeque,
         io::Read,
         os::windows::io::AsHandle,
         sync::{Arc, Mutex, MutexGuard},
@@ -350,10 +354,12 @@ mod tests {
         pointer: Option<PointerImage>,
         pointer_visible: bool,
         works: bool,
+        /// Each start gives only this, and then it does not work.
+        only_gives: Option<fn() -> Option<Seen>>,
         starts: u32,
         is_capturing: bool,
-        /// It has not been captured yet.
-        is_new: bool,
+        /// What waits for the helper. The first one is what was drawn when capturing has started.
+        captured: VecDeque<usize>,
     }
 
     impl Pretended {
@@ -369,9 +375,10 @@ mod tests {
                 pointer: None,
                 pointer_visible: true,
                 works: true,
+                only_gives: None,
                 starts: 0,
                 is_capturing: false,
-                is_new: false,
+                captured: VecDeque::new(),
             })))
         }
 
@@ -389,6 +396,17 @@ mod tests {
         fn show(&mut self, sight: Sight, picture: usize) {
             self.now.0 = sight;
             (self.drawn_next, self.looked) = (Some(picture), None);
+        }
+
+        fn draw(&mut self) {
+            if self.looked.is_some_and(|at| at.elapsed() > LOOK / 2)
+                && let Some(picture) = self.drawn_next.take()
+            {
+                self.picture = picture;
+                if self.is_capturing {
+                    self.captured.push_back(picture);
+                }
+            }
         }
     }
 
@@ -420,9 +438,10 @@ mod tests {
             let mut screen = self.screen();
             ensure!(screen.works, "it does not work");
             if !screen.is_capturing {
+                screen.draw();
                 screen.is_capturing = true;
                 screen.starts += 1;
-                screen.is_new = true; // The first picture is what is there already.
+                screen.captured = [screen.picture].into();
             }
             Ok(())
         }
@@ -434,20 +453,19 @@ mod tests {
                 let mut screen = self.screen();
                 assert!(screen.is_capturing);
                 ensure!(screen.works, "it does not work any more");
-                if screen.looked.is_some_and(|at| at.elapsed() > LOOK / 2)
-                    && let Some(picture) = screen.drawn_next.take()
-                {
-                    screen.picture = picture;
-                    screen.is_new = true;
+                if let Some(gives) = screen.only_gives {
+                    ensure!(screen.captured.pop_front().is_some(), "it is lost");
+                    return Ok(gives());
                 }
-                if mem::take(&mut screen.is_new) {
+                screen.draw();
+                if let Some(picture) = screen.captured.pop_front() {
                     if let Some(after) = screen.after_picture.take() {
                         screen.now = after;
                     }
                     return Ok(Some(Seen {
                         pointer: screen.pointer.take(),
                         pointer_visible: Some(screen.pointer_visible),
-                        picture: Some(screen.pictures[screen.picture].clone()),
+                        picture: Some(screen.pictures[picture].clone()),
                     }));
                 }
                 drop(screen);
@@ -569,6 +587,7 @@ mod tests {
         assert_eq!(viewer.told(), shape);
         assert_eq!(viewer.told(), Told::PointerVisible(true));
 
+        let starts = screen.screen().starts;
         screen.show(FIELD, 1);
         assert_eq!(viewer.picture(&exchange), Some(1));
         // Nothing is told twice.
@@ -576,7 +595,7 @@ mod tests {
         screen.show(FIELD, 2);
         assert_eq!(viewer.picture(&exchange), Some(2));
         assert_eq!(viewer.told(), Told::PointerVisible(false));
-        assert_eq!(screen.screen().starts, 1);
+        assert_eq!(screen.screen().starts, starts);
         assert!(!helper.is_finished());
     }
 
@@ -609,6 +628,7 @@ mod tests {
         };
         let exchange = viewer.exchange();
         assert_eq!(viewer.picture(&exchange), Some(0));
+        let starts = screen.screen().starts;
         // It is on the screen for a moment before it is in front.
         {
             let mut screen = screen.screen();
@@ -621,7 +641,7 @@ mod tests {
         // And for a moment after that, too.
         screen.show(FIELD, 2);
         assert_eq!(viewer.picture(&exchange), Some(2));
-        assert_eq!(screen.screen().starts, 2);
+        assert_eq!(screen.screen().starts, starts + 1);
     }
 
     /// The helper has only seen it once, right after capturing it.
@@ -633,6 +653,7 @@ mod tests {
         };
         let exchange = viewer.exchange();
         assert_eq!(viewer.picture(&exchange), Some(0));
+        let starts = screen.screen().starts;
         let prompt = (PROMPT, Session::Locked);
         {
             let mut screen = screen.screen();
@@ -640,7 +661,7 @@ mod tests {
             (screen.after_picture, screen.back_with) = (Some(prompt), Some(2));
         }
         assert_eq!(viewer.picture(&exchange), Some(2));
-        assert_eq!(screen.screen().starts, 2);
+        assert_eq!(screen.screen().starts, starts + 1);
     }
 
     /// Nothing on the screen changes in all this time.
@@ -741,6 +762,26 @@ mod tests {
         assert!(helper.join().unwrap().is_err());
     }
 
+    /// The first frame often has no picture. After a change of the resolution, the next one fails.
+    #[test]
+    fn it_only_works_if_a_picture_comes() {
+        for gives in [|| Some(Seen::default()), || None] {
+            let screen = Pretended::new();
+            let Some((helper, mut viewer)) = connect(screen.clone(), &NEVER) else {
+                return;
+            };
+            let exchange = viewer.exchange();
+            assert_eq!(viewer.picture(&exchange), Some(0));
+            screen.screen().only_gives = Some(gives);
+            screen.show(FIELD, 1);
+            let start = Instant::now();
+            soon(|| helper.is_finished());
+            assert!(start.elapsed() > PATIENCE * 2 / 3);
+            assert!(start.elapsed() < PATIENCE * 3 / 2);
+            assert!(helper.join().unwrap().is_err());
+        }
+    }
+
     /// Everything that comes from a helper with this lock screen, until it ends.
     fn all_from(system: Result<impl System, u8>) -> Vec<u8> {
         let (connection, mut client) = connection();
@@ -785,6 +826,22 @@ mod tests {
         assert_eq!(screen.screen().starts, 0);
         screen.show(FIELD, 1);
         assert_eq!(viewer.picture(&exchange), Some(1));
+    }
+
+    /// The helper has only seen it when it started. Windows still shows it when the graphics card is
+    /// ready.
+    #[test]
+    fn a_prompt_from_before_the_start_is_not_handed_over() {
+        let screen = Pretended::new();
+        {
+            let mut screen = screen.screen();
+            (screen.now.0, screen.picture, screen.back_with) = (PROMPT, 1, Some(2));
+        }
+        let Some((_helper, mut viewer)) = connect(screen.clone(), &NEVER) else {
+            return;
+        };
+        let exchange = viewer.exchange();
+        assert_eq!(viewer.picture(&exchange), Some(2));
     }
 
     /// Its number can belong to another program by then.
