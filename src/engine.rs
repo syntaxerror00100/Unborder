@@ -159,12 +159,7 @@ impl Engine {
     pub fn start(dir: &Path, desktop: Desktop, guard: Option<Arc<dyn Guard>>) -> Result<Arc<Self>> {
         let approved = guard.as_ref().map(|g| g.approved()).transpose();
         let approved = approved.context("reading which devices are approved")?;
-        let is_new = matches!(approved, Some(None));
-        let (mut config, identity) = Config::load(dir, approved.flatten().as_ref())?;
-        if let Some(guard) = guard.as_ref().filter(|_| is_new) {
-            // Versions before 0.3.1 only had the settings file, so this once, it has to do.
-            guard.set_approved(&config.paired.keys().copied().collect())?;
-        }
+        let (mut config, identity) = Config::load(dir, approved.as_ref())?;
         let unapproved = config.unapproved.join(", ");
         let monitors = platform::screen::monitors();
         if pins::fix_places(&mut config, identity.id, &monitors) {
@@ -222,8 +217,8 @@ impl Engine {
         if !unapproved.is_empty() {
             log!("removed devices that are not approved");
             engine.notice(format!(
-                "You have not confirmed these devices while Unborder was running as administrator, \
-                 so they were removed: {unapproved}. Connect them again if they are yours."
+                "These devices were removed, because another program could have added them: \
+                 {unapproved}. Connect them again if they are yours."
             ));
         }
 

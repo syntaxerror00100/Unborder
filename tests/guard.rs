@@ -19,7 +19,7 @@ use unborder::{guard::Guard, id::DeviceId, ipc::Command};
 
 /// Somebody at the screen, who can also be asked what has happened.
 struct Person {
-    approved: Mutex<Option<BTreeSet<DeviceId>>>,
+    approved: Mutex<BTreeSet<DeviceId>>,
     questions: Mutex<Vec<String>>,
     answers: Mutex<Receiver<bool>>,
     answer: Sender<bool>,
@@ -27,7 +27,7 @@ struct Person {
 }
 
 impl Person {
-    fn who_has_approved(devices: Option<BTreeSet<DeviceId>>) -> Arc<Self> {
+    fn who_has_approved(devices: BTreeSet<DeviceId>) -> Arc<Self> {
         let (answer, answers) = channel();
         Arc::new(Self {
             approved: Mutex::new(devices),
@@ -44,12 +44,12 @@ impl Person {
 }
 
 impl Guard for Person {
-    fn approved(&self) -> Result<Option<BTreeSet<DeviceId>>> {
+    fn approved(&self) -> Result<BTreeSet<DeviceId>> {
         Ok(self.approved.lock().unwrap().clone())
     }
 
     fn set_approved(&self, devices: &BTreeSet<DeviceId>) -> Result<()> {
-        *self.approved.lock().unwrap() = Some(devices.clone());
+        *self.approved.lock().unwrap() = devices.clone();
         Ok(())
     }
 
@@ -70,7 +70,7 @@ fn start(name: &str, person: &Arc<Person>) -> Device {
 
 #[test]
 fn the_window_alone_cannot_add_a_device() {
-    let person = Person::who_has_approved(None);
+    let person = Person::who_has_approved([].into());
     let (a, b) = (start("alpha", &person), Device::start("beta"));
     a.start_pairing(b.engine.port());
     let code = a.code();
@@ -91,16 +91,16 @@ fn the_window_alone_cannot_add_a_device() {
 
     person.answer.send(true).unwrap();
     a.wait_online(true);
-    assert_eq!(person.approved().unwrap(), Some([b.id()].into()));
+    assert_eq!(person.approved().unwrap(), [b.id()].into());
     assert!(!person.was_withdrawn.load(SeqCst));
 
     a.engine.command(Command::Unpair(b.id()));
-    assert_eq!(person.approved().unwrap(), Some([].into()));
+    assert!(person.approved().unwrap().is_empty());
 }
 
 #[test]
 fn a_refusal_ends_it_on_both_sides() {
-    let person = Person::who_has_approved(None);
+    let person = Person::who_has_approved([].into());
     let (a, b) = (start("alpha", &person), Device::start("beta"));
     a.start_pairing(b.engine.port());
     a.code();
@@ -115,7 +115,7 @@ fn a_refusal_ends_it_on_both_sides() {
 
 #[test]
 fn the_question_goes_away_with_the_request() {
-    let person = Person::who_has_approved(None);
+    let person = Person::who_has_approved([].into());
     let (a, b) = (start("alpha", &person), Device::start("beta"));
     a.start_pairing(b.engine.port());
     a.code();
@@ -129,30 +129,22 @@ fn the_question_goes_away_with_the_request() {
 }
 
 #[test]
-fn devices_from_before_are_kept_once() {
+fn devices_that_are_only_in_the_file_are_removed() {
     let (friend, intruder) = (DeviceId([9; 32]), DeviceId([66; 32]));
-    let with = |id: DeviceId| {
-        serde_json::json!({
-            "paired": { id.to_string(): { "name": "other", "address": null } }
-        })
-    };
-    // The first time after an update, there is only the settings file.
-    let person = Person::who_has_approved(None);
-    let a = Device::start_guarded("alpha", with(friend), Some(person.clone()));
-    // Without a key of its own in the file, this counts as a copy from another computer.
-    assert!(a.engine.view().devices.is_empty());
-    assert_eq!(person.approved().unwrap(), Some([].into()));
+    // The first time after an update or on a new computer, nothing has been approved yet. Any
+    // program can have written that file.
+    for approved in [BTreeSet::new(), [friend].into()] {
+        let person = Person::who_has_approved(approved.clone());
+        let a = Device::start_paired_and_guarded("alpha", intruder, person.clone());
+        assert!(a.engine.view().devices.is_empty());
+        assert_eq!(person.approved().unwrap(), approved);
+        assert!(person.questions().is_empty());
+        let notice = a.engine.view().notice.unwrap();
+        assert!(notice.contains("other"), "{notice}");
+    }
 
-    let person = Person::who_has_approved(None);
-    let a = Device::start_paired_and_guarded("alpha", friend, person.clone());
+    let person = Person::who_has_approved([friend].into());
+    let a = Device::start_paired_and_guarded("alpha", friend, person);
     assert_eq!(a.other().id, friend);
-    assert_eq!(person.approved().unwrap(), Some([friend].into()));
     assert_eq!(a.engine.view().notice, None);
-
-    // From then on, what is in there does not count.
-    let a = Device::start_paired_and_guarded("alpha", intruder, person.clone());
-    assert!(a.engine.view().devices.is_empty());
-    assert_eq!(person.approved().unwrap(), Some([friend].into()));
-    let notice = a.engine.view().notice.unwrap();
-    assert!(notice.contains("other"), "{notice}");
 }

@@ -190,7 +190,7 @@ impl Engine {
         let Some(guard) = &self.guard else {
             return Ok(());
         };
-        let mut devices = guard.approved()?.unwrap_or_default();
+        let mut devices = guard.approved()?;
         if is_approved {
             devices.insert(id);
         } else {

@@ -98,10 +98,11 @@ file. So two things are different:
   where only administrators can write. A device that is only in the settings file is removed at the
   start, and the window says so.
 
-Versions before 0.3.1 did not have that list. The first start after the update takes over the devices
-from the settings file, so that nobody has to connect them again. Devices that are connected while
-Unborder runs with normal rights are not on the list either, and have to be connected again if it runs
-as administrator later.
+Versions before 0.3.1 did not have that list, so after the update all devices have to be connected
+again once. The first start must not take them over from the settings file: another program could have
+put one there. Asking would not help, because that program also chooses the name that the user would
+see. The same goes for devices that were connected while Unborder ran with normal rights, if it runs as
+administrator later.
 
 ## Connections
 

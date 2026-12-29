@@ -42,7 +42,7 @@ pub fn guard() -> Result<Option<Arc<dyn Guard>>> {
 }
 
 impl Guard for Administrators {
-    fn approved(&self) -> Result<Option<BTreeSet<DeviceId>>> {
+    fn approved(&self) -> Result<BTreeSet<DeviceId>> {
         let (key, value) = (wide(&self.key), wide(VALUE));
         let read = |into: *mut u16, size: &mut u32| unsafe {
             let (key, value, into) = (key.as_ptr(), value.as_ptr(), into.cast());
@@ -51,14 +51,14 @@ impl Guard for Administrators {
         let mut size = 0;
         match read(null_mut(), &mut size) {
             ERROR_SUCCESS => {}
-            ERROR_FILE_NOT_FOUND => return Ok(None),
+            ERROR_FILE_NOT_FOUND => return Ok(BTreeSet::new()), // Never stored.
             error => return Err(io::Error::from_raw_os_error(error as i32).into()),
         }
         let mut text = vec![0; size as usize / 2];
         check(read(text.as_mut_ptr(), &mut size))?;
         let text = String::from_utf16_lossy(&text[..size as usize / 2]);
         let ids = text.trim_end_matches('\0').split_whitespace();
-        Ok(Some(ids.filter_map(DeviceId::parse).collect()))
+        Ok(ids.filter_map(DeviceId::parse).collect())
     }
 
     fn set_approved(&self, devices: &BTreeSet<DeviceId>) -> Result<()> {
@@ -150,11 +150,11 @@ mod tests {
     #[test]
     fn approved_devices_are_remembered() {
         let guard = Temporary::new(HKEY_CURRENT_USER);
-        assert_eq!(guard.0.approved().unwrap(), None, "never stored");
+        assert!(guard.0.approved().unwrap().is_empty(), "never stored");
         let many: BTreeSet<_> = (0..100).map(|i| DeviceId([i; 32])).collect();
         for devices in [many, [DeviceId([7; 32])].into(), BTreeSet::new()] {
             guard.0.set_approved(&devices).unwrap();
-            assert_eq!(guard.0.approved().unwrap(), Some(devices));
+            assert_eq!(guard.0.approved().unwrap(), devices);
         }
     }
 
@@ -166,7 +166,7 @@ mod tests {
         guard.0.set_approved(&friend).unwrap();
         let refused = with_normal_rights(|| guard.0.set_approved(&BTreeSet::new()));
         assert!(refused.is_err());
-        assert_eq!(guard.0.approved().unwrap(), Some(friend));
+        assert_eq!(guard.0.approved().unwrap(), friend);
         assert!(super::guard().unwrap().is_some());
     }
 

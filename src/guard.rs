@@ -10,8 +10,8 @@ use anyhow::Result;
 use std::collections::BTreeSet;
 
 pub trait Guard: Send + Sync {
-    /// The devices that the user has agreed to. Nothing if this has never been stored.
-    fn approved(&self) -> Result<Option<BTreeSet<DeviceId>>>;
+    /// The devices that the user has agreed to.
+    fn approved(&self) -> Result<BTreeSet<DeviceId>>;
     fn set_approved(&self, devices: &BTreeSet<DeviceId>) -> Result<()>;
     /// Waits for the answer.
     fn ask(&self, question: &str) -> bool;

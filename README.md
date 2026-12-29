@@ -44,6 +44,9 @@ The second question is there because other computers can also control programs t
 administrator, and programs without such rights cannot click in it. It does not come if you have
 turned that off in the installer.
 
+If you update from a version before 0.3.1, connect your computers again once, unless you have turned
+that off. Any program could have added one to the old list, so Unborder does not trust it.
+
 If a computer does not show up, use **Connect by IP address**. Some guest and company
 networks do not let computers find each other.
 
