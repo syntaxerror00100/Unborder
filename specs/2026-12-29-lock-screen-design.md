@@ -236,7 +236,8 @@ It is done, too, and everything works: see the same file.
 
 1. Keyboard and mouse: the switch in `inject`, the service and the helper, staying awake, the installer,
    README and DESIGN. This is version 0.4.0.
-2. The picture. This is version 0.5.0. Both are released together (`specs/2026-12-29-lock-screen-picture-plan.md`).
+2. The picture (`specs/2026-12-29-lock-screen-picture-plan.md`). The installer for its test is called 0.5.0. Both are
+   released together as version 1.0.0.
 
 ## Testing
 

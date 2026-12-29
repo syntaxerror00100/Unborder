@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.89 (edition 2024), `windows` 0.62 for graphics, `windows-sys` 0.61 for the rest, `postcard`, Inno Setup 6. No new dependencies.
 
-**Spec:** `specs/2026-12-29-lock-screen-design.md`, section "The picture". This is version 0.5.0. It is released together with 0.4.0, and only after the user has tested it.
+**Spec:** `specs/2026-12-29-lock-screen-design.md`, section "The picture". The next release is 1.0.0, decided by the user on 2026-12-29. It has everything since 0.3.0, and is only released after the user has tested it. The installers for the tests are called 0.5.0, so that the laptop is still offered the real 1.0.0 afterwards.
 
 ## Global Constraints
 
@@ -44,6 +44,8 @@
 | `src/screen.rs` | `Outage`: what the other computer hears while there is no picture |
 | `src/platform/windows/screen/source.rs`, `power.rs`, `input.rs` | Uses that. Goes dark with the display |
 | `src/router.rs` | How long typing is left out after a pinned screen has disappeared |
+| `src/config.rs` | Settings that cannot be read are never replaced |
+| `installer/unborder.iss` | No administrator rights from a folder that everybody can change |
 
 The throwaway program in `spike/src/` (not in git) has working code for sharing a texture (`graphics.rs`), giving a handle to another process (`look.rs`) and opening it (`view.rs`). It may be read and taken over where it fits. It is much longer than needed here.
 
@@ -243,13 +245,63 @@ How it works: when `release` takes the pointer home from a pinned screen (`on_pi
 - [ ] **Step 4: Run everything**, with clippy and fmt. Expected: PASS and no output.
 - [ ] **Step 5: Commit** `Wait longer before typing goes here after a pinned screen is gone`
 
-### Task 5: Describe it, and version 0.5.0
+### Task 5: Settings that cannot be read are never lost
+
+Not about the picture. The user wants this fixed in the same release.
+
+**Files:**
+- Modify: `src/config.rs`
+- Test: in `src/config.rs`
+
+**Interfaces:** `Config::load` keeps its signature.
+
+How it works: today `Config::load` takes every error of reading `config.json` for a first start. It makes a new identity without connected computers, and saves over the file.
+
+- Only `ErrorKind::NotFound` means a first start.
+- After any other error it tries again every 100 ms, for three seconds. Then it fails with the context `reading the settings`, and changes nothing. `main.rs` already shows such an error to the user.
+- A damaged file is set aside as `config.damaged.json`, as today. If that does not work, it fails in the same way, and does not save over the file.
+- If the file has a key, but this user cannot open it (`platform::unprotect`), a new identity is made as today. Before that, the file is copied to `config.damaged.json`, because it still has the names of the connected computers. The log says so. An empty key is a first start and copies nothing.
+
+- [ ] **Step 1: Write the failing tests**
+  - `settings_that_cannot_be_read_are_not_replaced`: another handle has the file open without sharing (`share_mode(0)`) all the time. `load` fails after 2.5 to 6 s, and the file has the same bytes as before.
+  - `settings_that_can_be_read_a_moment_later_are_kept`: the same handle is closed after 500 ms. `load` gives the same identity and the connected computer.
+  - `a_damaged_file_that_cannot_be_set_aside_is_not_replaced`: `config.damaged.json` is a folder that is not empty.
+  - `the_file_is_kept_if_its_key_cannot_be_opened`: the key is changed to other hexadecimal digits. A new identity without connected computers, and `config.damaged.json` has the bytes from before.
+  - `a_first_start_sets_nothing_aside`.
+- [ ] **Step 2: Run them.** `cargo test --lib config` Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run everything**, with clippy and fmt. Expected: PASS and no output.
+- [ ] **Step 5: Commit** `Never replace settings that cannot be read`
+
+### Task 6: No administrator rights from a folder that everybody can change
+
+Not about the picture. The user wants this fixed in the same release.
+
+**Files:**
+- Modify: `installer/unborder.iss`
+
+**Interfaces:** uses `IsBelowProgramFolder`, which is there already for the service.
+
+How it works: `/DIR=` can put Unborder into a folder where every program can replace it. The task that starts it at sign-in then gives administrator rights to whatever is there.
+
+- `CreateSignInTask` sets `RunLevel` to 1 only if the task `administrator` is selected and `{app}\unborder.exe` is below the folder for programs of Windows.
+- If it is selected, but the program is elsewhere, Unborder still starts at sign-in, with normal rights. One message says why, in place of the one about the service: `Unborder is installed, but connected devices cannot control programs that run as administrator or use the lock screen. Other programs could change Unborder in this folder.` It is suppressible, like the others. The part about the lock screen is only there if that was chosen, too.
+- Nothing changes for an installation in the usual folder.
+
+- [ ] **Step 1: Implement it.** There are no automatic tests for the installer. Compile a copy of the script with the output in the scratchpad (`ISCC.exe /O<folder>`), never with `/O-`: that deletes the finished installer. Expected: it compiles without warnings.
+- [ ] **Step 2: Write into the report**, as a table, what happens for each combination of the folder (usual, another one) and the two options: the run level, whether there is a service, and which message appears. Read it from the code, line by line.
+- [ ] **Step 3: Run everything**, with clippy and fmt. Expected: PASS and no output.
+- [ ] **Step 4: Commit** `Give administrator rights only where nobody else can change the program`
+
+### Task 7: Describe it, and the installer for the test
 
 **Files:**
 - Modify: `README.md`, `DESIGN.md`, `docs/index.html`, `Cargo.toml`, `Cargo.lock`, `installer/unborder.iss` (only if a text there is wrong now)
 
-- [ ] **Step 1: README.** "Use the lock screen": the lock screen is shown where the laptop's screen is shown, if the laptop has 0.5.0. A pinned screen stays, and goes dark together with the laptop's display. Moving the pointer there turns it on again. Under "Limits": permission prompts are still not shown. Whoever may see the laptop's screen also sees its lock screen, with the name of the user and notifications. What the two lines in the log mean.
-- [ ] **Step 2: DESIGN.md.** "The lock screen": the second helper, why it only captures the field, why it reads nothing, and the three checks before each picture. "Showing screens" and "Pinned screens": what happens in the first two seconds, the black picture, `Play` while locked, and the 30 seconds.
-- [ ] **Step 3: Website.** The sentence that the lock screen is not shown is wrong now. Version 0.5.0, and the size of the installer.
-- [ ] **Step 4: Run everything**, with clippy and fmt, `cargo build --release`, and `ISCC.exe installer\unborder.iss`. Expected: PASS and no output. Commit `Describe the picture of the lock screen, version 0.5.0`
+The texts are for people who have 0.3.0 and get 1.0.0. The numbers 0.3.1, 0.4.0 and 0.5.0 were never published, so no text for users mentions them, also where it does today. Only `Cargo.toml` says 0.5.0 until the release.
+
+- [ ] **Step 1: README.** "Use the lock screen": the lock screen is shown where the laptop's screen is shown, if the laptop has 1.0.0. A pinned screen stays, and goes dark together with the laptop's display. Moving the pointer there turns it on again. Under "Limits": permission prompts are still not shown. Whoever may see the laptop's screen also sees its lock screen, with the name of the user and notifications. What the two lines in the log mean. What happens with settings that cannot be read (Task 5), if the README says anything about that file.
+- [ ] **Step 2: DESIGN.md.** "The lock screen": the second helper, why it only captures the field, why it reads nothing, and the three checks before each picture. "Showing screens" and "Pinned screens": what happens in the first two seconds, the black picture, `Play` while locked, and the 30 seconds. Why settings that cannot be read are not replaced, and why another folder gets no administrator rights.
+- [ ] **Step 3: Website.** The sentence that the lock screen is not shown is wrong now. Version 1.0.0, and the size of the installer.
+- [ ] **Step 4: Run everything**, with clippy and fmt, `cargo build --release`, and `ISCC.exe installer\unborder.iss`. Expected: PASS and no output. Commit `Describe the picture of the lock screen`
 - [ ] **Step 5: The user tests it** on two computers: the field shown after Space, Enter and a click, with a pinned screen and without; unlocking; a wrong PIN; locking with Windows + L; leaving it locked until the display is off, and coming back; the log. The results go into `specs/unlock-test-results.md`.
