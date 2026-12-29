@@ -1,16 +1,18 @@
 pub mod clipboard;
 pub mod drag;
+mod guard;
 pub mod input;
 pub mod power;
+mod rights;
 pub mod screen;
 mod shell;
 pub mod web;
 
+pub use guard::guard;
+pub use rights::*;
 pub use shell::*;
 
-use anyhow::{Result, ensure};
 use std::{
-    cell::Cell,
     ffi::OsString,
     fs,
     os::windows::ffi::OsStringExt,
@@ -20,54 +22,18 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, LocalFree},
-        Security::{
-            Cryptography::{
-                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-            },
-            GetTokenInformation, ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-            TOKEN_QUERY, TokenElevation,
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
         },
-        System::{
-            Com::CoTaskMemFree,
-            Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
-        },
+        System::Com::CoTaskMemFree,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, SHGetKnownFolderPath},
-            WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
         },
     },
     core::GUID,
 };
-
-/// Makes this thread handle files with the user's normal rights, even if the program runs as
-/// administrator. Other programs and devices decide which files those are, and must not reach
-/// any through us that they could not reach themselves. It also makes the user's network
-/// drives visible, which administrator programs do not see.
-pub fn use_normal_rights() -> Result<()> {
-    thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
-    if DONE.get() || !is_elevated() {
-        return Ok(());
-    }
-    // The desktop always runs with the user's normal rights.
-    unsafe {
-        let mut id = 0;
-        GetWindowThreadProcessId(GetShellWindow(), &mut id);
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        let mut token = null_mut();
-        let done = OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) != 0
-            && ImpersonateLoggedOnUser(token) != 0;
-        let error = std::io::Error::last_os_error();
-        CloseHandle(token);
-        CloseHandle(process);
-        ensure!(done, "the user's normal rights are not available: {error}");
-    }
-    DONE.set(true);
-    Ok(())
-}
 
 /// Must run before anything asks about screens or the pointer, so that every coordinate is
 /// in real pixels.
@@ -176,28 +142,6 @@ fn crypt(
         let bytes = slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(output.pbData.cast());
         Some(bytes)
-    }
-}
-
-/// Whether this process runs as administrator.
-fn is_elevated() -> bool {
-    unsafe {
-        let mut token: HANDLE = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let size = size_of::<TOKEN_ELEVATION>() as u32;
-        let mut written = 0;
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            size,
-            &mut written,
-        );
-        CloseHandle(token);
-        elevation.TokenIsElevated != 0
     }
 }
 

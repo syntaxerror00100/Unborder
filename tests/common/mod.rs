@@ -12,6 +12,7 @@ use std::{
 };
 use unborder::{
     engine::Engine,
+    guard::Guard,
     id::{DeviceId, encode_hex, random_u64},
     ipc::{Command, DeviceView, View},
     platform,
@@ -31,17 +32,33 @@ impl Device {
 
     /// Already paired with a device that is not an engine, but part of the test.
     pub fn start_paired_with(name: &str, other: DeviceId) -> Self {
+        Self::start_with(name, Self::paired_with(other))
+    }
+
+    pub fn start_paired_and_guarded(name: &str, other: DeviceId, guard: Arc<dyn Guard>) -> Self {
+        Self::start_guarded(name, Self::paired_with(other), Some(guard))
+    }
+
+    fn paired_with(other: DeviceId) -> serde_json::Value {
         let me = Identity::generate();
         let key = platform::protect(&me.to_bytes()).unwrap();
-        let settings = serde_json::json!({
+        serde_json::json!({
             "key": encode_hex(&key),
             "paired": { other.to_string(): { "name": "other", "address": null } },
             "layout": { "rev": 1, "cells": { me.id.to_string(): [0, 0], other.to_string(): [1, 0] } },
-        });
-        Self::start_with(name, settings)
+        })
     }
 
     pub fn start_with(name: &str, more: serde_json::Value) -> Self {
+        Self::start_guarded(name, more, None)
+    }
+
+    /// As if it was running as administrator.
+    pub fn start_guarded(
+        name: &str,
+        more: serde_json::Value,
+        guard: Option<Arc<dyn Guard>>,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("unborder-{name}-{:x}", random_u64()));
         fs::create_dir_all(dir.join("received")).unwrap();
         let mut config = serde_json::json!({
@@ -51,7 +68,7 @@ impl Device {
         config.extend(more.as_object().unwrap().clone());
         let config = serde_json::to_string(config).unwrap();
         fs::write(dir.join("config.json"), config).unwrap();
-        let engine = Engine::start(&dir, platform::input::desktop()).unwrap();
+        let engine = Engine::start(&dir, platform::input::desktop(), guard).unwrap();
         // With a window "open", the engine does not start one of its own.
         engine.window_opened().unwrap();
         Self { engine, dir }

@@ -19,7 +19,10 @@ sign-in task that the installer creates starts it this way. The window always ru
 normal rights, so that files can be dropped on it.
 
 Files are always read and written with the user's normal rights. Otherwise any program could
-have the background process fetch files for it that only administrators may see.
+have the background process fetch files for it that only administrators may see. This includes its
+own settings and log. They are in the user's profile, where any program can replace a folder with a
+link to another one. Folders are shown by the desktop for the same reason: opening one starts
+whatever is registered for it, and every program can change that, too.
 
 | File | What it does |
 | --- | --- |
@@ -31,6 +34,7 @@ have the background process fetch files for it that only administrators may see.
 | `outbox.rs` | Messages waiting to be sent. Merges pointer movement if the network is slow. |
 | `transfer.rs` | Files and large clipboard contents. |
 | `screen.rs`, `engine/screen.rs` | Showing the screens of other devices. |
+| `guard.rs` | Which devices may control this one while it runs as administrator. |
 | `pins.rs` | Screens that stay on a monitor, and how the pointer gets on and off them. |
 | `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
@@ -40,7 +44,7 @@ have the background process fetch files for it that only administrators may see.
 
 ## Pairing
 
-The goal is that pairing takes one click and one look, without typing anything, and is still
+The goal is that pairing takes a click or two and one look, without typing anything, and is still
 safe on a network with strangers in it.
 
 1. Every device announces its name in the local network with small broadcast messages.
@@ -80,6 +84,24 @@ connections are closed, and after two seconds so is the last one. New connection
 turned away.
 
 The private key is stored encrypted with the user's Windows account.
+
+### While running as administrator
+
+Then a paired device can do more here than the user's own programs. Those must not be able to add one.
+But they can read the token of the window and send the same commands, and they can change the settings
+file. So two things are different:
+
+- A click on **Numbers match** is not enough. The background process asks once more in a window of its
+  own, and the system does not let programs with fewer rights click in there. It asks only after the
+  click, so that a stranger on the network cannot make it appear.
+- The devices that the user has agreed to are also in the registry, below `HKLM\SOFTWARE\Unborder`,
+  where only administrators can write. A device that is only in the settings file is removed at the
+  start, and the window says so.
+
+Versions before 0.3.1 did not have that list. The first start after the update takes over the devices
+from the settings file, so that nobody has to connect them again. Devices that are connected while
+Unborder runs with normal rights are not on the list either, and have to be connected again if it runs
+as administrator later.
 
 ## Connections
 

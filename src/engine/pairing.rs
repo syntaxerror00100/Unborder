@@ -74,6 +74,7 @@ impl Pairings {
                 name: name.into(),
                 code: None,
                 incoming,
+                asking: false,
                 confirmed: false,
             },
             answers: None,
@@ -92,6 +93,20 @@ impl Pairings {
         } else if !accept && !pairing.view.incoming {
             self.current = None; // Still connecting.
         }
+    }
+
+    /// What the user still has to be asked outside the window. Only once, however often the button
+    /// is clicked.
+    fn ask(&mut self, id: u64) -> Option<String> {
+        let view = &mut self.get(id)?.view;
+        let code = view.code.as_ref().filter(|_| !view.asking)?;
+        let (first, second) = code.split_at(code.len() / 2);
+        view.asking = true;
+        Some(format!(
+            "Do both screens show this number?\n\n{first} {second}\n\nIf you click OK, “{}” can \
+             control this computer, and also programs that run as administrator.",
+            view.name
+        ))
     }
 
     /// Returns what the user has seen of it last, unless they have cancelled it.
@@ -152,6 +167,36 @@ impl Engine {
             Some(address) => self.start_pairing(address, None, text.to_owned()),
             None => self.notice(format!("“{text}” is not an IP address.")),
         }
+    }
+
+    /// The button in the window was clicked, or another program of the user pretends that.
+    pub(super) fn confirm_pairing(self: &Arc<Self>, id: u64) {
+        let Some(guard) = self.guard.clone() else {
+            return self.answer_pairing(id, true);
+        };
+        let question = self.pairing.lock().unwrap().ask(id);
+        if let Some(question) = question {
+            self.refresh();
+            self.spawn("ask", move |e| {
+                let answer = guard.ask(&question);
+                e.answer_pairing(id, answer);
+            });
+        }
+    }
+
+    /// Remembers what the user has decided about a device, where other programs cannot. The
+    /// settings are locked meanwhile, so that no two of these get in each other's way.
+    pub(super) fn approve(&self, id: DeviceId, is_approved: bool) -> Result<()> {
+        let Some(guard) = &self.guard else {
+            return Ok(());
+        };
+        let mut devices = guard.approved()?.unwrap_or_default();
+        if is_approved {
+            devices.insert(id);
+        } else {
+            devices.remove(&id);
+        }
+        guard.set_approved(&devices)
     }
 
     pub(super) fn answer_pairing(&self, id: u64, accept: bool) {
@@ -221,15 +266,15 @@ impl Engine {
 
     fn end_pairing(&self, id: u64, incoming: bool, result: Result<bool>, name: &str) {
         let was_added = matches!(result, Ok(true));
-        let seen = self
-            .pairing
-            .lock()
-            .unwrap()
-            .end(id, incoming, was_added)
-            .is_some();
+        let ended = self.pairing.lock().unwrap().end(id, incoming, was_added);
+        if let Some(guard) = &self.guard
+            && ended.as_ref().is_some_and(|p| p.asking && !p.confirmed)
+        {
+            guard.withdraw();
+        }
         if let Err(e) = result {
             log!("pairing with {name}: {e:#}");
-            if seen {
+            if ended.is_some() {
                 self.notice(format!("{name} was not added. {e}"));
             }
         }
@@ -295,7 +340,7 @@ impl Engine {
             }
         }
 
-        self.add_device(peer, name, address, !incoming);
+        self.add_device(peer, name, address, !incoming)?;
         // Connecting before the other side has stored the pairing would be refused.
         let _ = tx.send(&PairMsg::Saved);
         while let Ok(Event::Here(_)) = events.recv_timeout(Duration::from_secs(3)) {}
@@ -306,9 +351,16 @@ impl Engine {
     }
 
     /// `decides` is true on the device that started the pairing: its arrangement wins.
-    fn add_device(&self, id: DeviceId, name: &str, address: SocketAddr, decides: bool) {
+    fn add_device(
+        &self,
+        id: DeviceId,
+        name: &str,
+        address: SocketAddr,
+        decides: bool,
+    ) -> Result<()> {
         let layout = {
             let mut config = self.config();
+            self.approve(id, true).context("It could not be stored.")?;
             config.paired.insert(
                 id,
                 Paired {
@@ -328,6 +380,7 @@ impl Engine {
         log!("{id:?} paired");
         self.router.lock().unwrap().set_layout(layout);
         self.refresh();
+        Ok(())
     }
 }
 

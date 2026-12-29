@@ -172,7 +172,7 @@ impl Engine {
         match command {
             Command::Pair(id) => self.pair_with_nearby(id),
             Command::PairAddress(text) => self.pair_with_address(&text),
-            Command::ConfirmPairing(id) => self.answer_pairing(id, true),
+            Command::ConfirmPairing(id) => self.confirm_pairing(id),
             Command::CancelPairing(id) => self.answer_pairing(id, false),
             Command::Unpair(id) => {
                 if let Some(peer) = self.peers.lock().unwrap().get(&id) {

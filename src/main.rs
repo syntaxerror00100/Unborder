@@ -33,17 +33,20 @@ fn main() {
 
 /// Everything except the window.
 fn run_background(dir: &Path, at_sign_in: bool) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let lock = File::create(dir.join("lock"))?;
+    let lock = platform::with_normal_rights(|| {
+        std::fs::create_dir_all(dir)?;
+        Ok(File::create(dir.join("lock"))?)
+    })?;
     if lock.try_lock().is_err() {
         return Ok(()); // Already running.
     }
     log::start(dir);
-    let wanted = std::fs::remove_file(dir.join(WANTED)).is_ok();
-    if at_sign_in && !wanted && !Config::load(dir)?.0.settings.start_at_sign_in {
+    let take = || Ok(std::fs::remove_file(dir.join(WANTED))?);
+    let wanted = platform::with_normal_rights(take).is_ok();
+    if at_sign_in && !wanted && !Config::load(dir, None)?.0.settings.start_at_sign_in {
         return Ok(());
     }
-    let engine = Engine::start(dir, platform::input::desktop())?;
+    let engine = Engine::start(dir, platform::input::desktop(), platform::guard()?)?;
     ipc::serve(engine.clone(), dir)?;
     let handler: Arc<dyn platform::Handler> = Arc::new(engine);
     platform::clipboard::start(handler.clone());
@@ -58,8 +61,10 @@ fn show_window(dir: &Path) -> Result<()> {
     platform::allow_focus_handover();
     let mut connection = ipc::connect(dir);
     if connection.is_err() {
-        std::fs::create_dir_all(dir)?;
-        File::create(dir.join(WANTED))?;
+        platform::with_normal_rights(|| {
+            std::fs::create_dir_all(dir)?;
+            Ok(File::create(dir.join(WANTED))?)
+        })?;
         let started = env::var_os(HOME).is_none() && platform::start_as_installed();
         for attempt in 0..150 {
             // If that did not help after 3 seconds, start it without special rights.

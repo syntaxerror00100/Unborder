@@ -11,6 +11,7 @@ use crate::{
     config::{Config, Paired},
     discovery::{self, Beacon},
     geometry::Desktop,
+    guard::Guard,
     id::{DeviceId, clean_name, random_u64},
     log,
     log::now_ms,
@@ -58,6 +59,8 @@ const MAX_LOGGED: u32 = 10;
 
 pub struct Engine {
     identity: Identity,
+    /// Only if the background process has more rights than the user's other programs.
+    guard: Option<Arc<dyn Guard>>,
     dir: PathBuf,
     port: u16,
     config: Mutex<Config>,
@@ -153,8 +156,16 @@ struct Nearby {
 }
 
 impl Engine {
-    pub fn start(dir: &Path, desktop: Desktop) -> Result<Arc<Self>> {
-        let (mut config, identity) = Config::load(dir)?;
+    pub fn start(dir: &Path, desktop: Desktop, guard: Option<Arc<dyn Guard>>) -> Result<Arc<Self>> {
+        let approved = guard.as_ref().map(|g| g.approved()).transpose();
+        let approved = approved.context("reading which devices are approved")?;
+        let is_new = matches!(approved, Some(None));
+        let (mut config, identity) = Config::load(dir, approved.flatten().as_ref())?;
+        if let Some(guard) = guard.as_ref().filter(|_| is_new) {
+            // Versions before 0.3.1 only had the settings file, so this once, it has to do.
+            guard.set_approved(&config.paired.keys().copied().collect())?;
+        }
+        let unapproved = config.unapproved.join(", ");
         let monitors = platform::screen::monitors();
         if pins::fix_places(&mut config, identity.id, &monitors) {
             config.save();
@@ -164,7 +175,8 @@ impl Engine {
             env!("CARGO_PKG_VERSION"),
             identity.id
         );
-        let _ = std::fs::remove_dir_all(dir.join(transfers::PASTE_FOLDER));
+        let old = dir.join(transfers::PASTE_FOLDER);
+        let _ = platform::with_normal_rights(|| Ok(std::fs::remove_dir_all(old)?));
 
         // The port is announced, so any free one will do if the usual one is taken.
         let listen_on = config.listen_on;
@@ -183,6 +195,7 @@ impl Engine {
             )),
             config: Mutex::new(config),
             identity,
+            guard,
             dir: dir.to_owned(),
             peers: Default::default(),
             redial: Default::default(),
@@ -205,6 +218,14 @@ impl Engine {
             answered: Default::default(),
             last_awake: 0.into(),
         });
+
+        if !unapproved.is_empty() {
+            log!("removed devices that are not approved");
+            engine.notice(format!(
+                "You have not confirmed these devices while Unborder was running as administrator, \
+                 so they were removed: {unapproved}. Connect them again if they are yours."
+            ));
+        }
 
         engine.spawn("listen", move |e| {
             for stream in listener.incoming().flatten() {
@@ -608,6 +629,9 @@ impl Engine {
     fn forget(self: &Arc<Self>, id: DeviceId) {
         let layout = {
             let mut config = self.config();
+            if let Err(e) = self.approve(id, false) {
+                log!("{id:?} is still approved: {e:#}");
+            }
             config.paired.remove(&id);
             config.layout.remove(id);
             config.save();
@@ -1041,7 +1065,7 @@ mod tests {
             "paired": { friend.to_string(): { "name": "beta", "address": address } },
         });
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
-        let engine = Engine::start(&dir, platform::input::desktop()).unwrap();
+        let engine = Engine::start(&dir, platform::input::desktop(), None).unwrap();
 
         let start = Instant::now();
         there.set_nonblocking(true).unwrap();

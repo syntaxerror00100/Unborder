@@ -51,6 +51,10 @@ Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; DestName: "Third-party licenses.
 Name: "{autoprograms}\Unborder"; Filename: "{app}\unborder.exe"
 Name: "{autodesktop}\Unborder"; Filename: "{app}\unborder.exe"; Tasks: desktopicon
 
+[Registry]
+; Which devices may control programs that run as administrator. Unborder writes this itself.
+Root: HKLM; Subkey: "SOFTWARE\Unborder"; Flags: dontcreatekey uninsdeletekey
+
 [Run]
 ; At home and at work, other devices may connect from anywhere in the network. Elsewhere
 ; only from the same local network. Unknown devices cannot do anything but ask to pair.

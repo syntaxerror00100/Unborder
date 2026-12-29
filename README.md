@@ -32,12 +32,17 @@ this off, open **Settings** and turn off **Look for new versions**.
 
 1. Open Unborder on both. Each one shows up under **Nearby** on the other.
 2. Click **Connect** on one of them.
-3. Both screens show the same six digits. Click **Numbers match** on both.
+3. Both screens show the same six digits. Click **Numbers match** on both. Then Unborder asks once
+   more whether they are the same. Click **OK**.
 
 That is all, and only once. From then on they reconnect by themselves whenever both are on,
 also after a restart. Repeat this for every computer you want to add.
 
 Then drag the screens in the window so they are arranged the way they stand on your desk.
+
+The second question is there because other computers can also control programs that run as
+administrator, and programs without such rights cannot click in it. It does not come if you have
+turned that off in the installer.
 
 If a computer does not show up, use **Connect by IP address**. Some guest and company
 networks do not let computers find each other.

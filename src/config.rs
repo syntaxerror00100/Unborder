@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -81,6 +81,9 @@ pub struct Config {
     pub settings: Settings,
     pub paired: BTreeMap<DeviceId, Paired>,
     pub layout: Layout,
+    /// The names of devices that were in the file, although the user has not agreed to them.
+    #[serde(skip)]
+    pub unapproved: Vec<String>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -96,20 +99,26 @@ impl Default for Config {
             settings: Settings::default(),
             paired: BTreeMap::new(),
             layout: Layout::default(),
+            unapproved: Vec::new(),
             path: PathBuf::new(),
         }
     }
 }
 
 impl Config {
-    pub fn load(dir: &Path) -> Result<(Self, Identity)> {
-        fs::create_dir_all(dir)?;
+    /// If `approved` is given, no other devices are trusted, whatever the file says. See `guard`.
+    pub fn load(dir: &Path, approved: Option<&BTreeSet<DeviceId>>) -> Result<(Self, Identity)> {
         let path = dir.join("config.json");
-        let mut config = match fs::read(&path) {
+        let read = || {
+            fs::create_dir_all(dir)?;
+            Ok(fs::read(&path))
+        };
+        let mut config = match platform::with_normal_rights(read)? {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 // Keep the unreadable file so nothing is lost silently.
                 crate::log!("config is damaged, starting fresh: {e}");
-                let _ = fs::rename(&path, dir.join("config.damaged.json"));
+                let keep = || Ok(fs::rename(&path, dir.join("config.damaged.json"))?);
+                let _ = platform::with_normal_rights(keep);
                 Config::default()
             }),
             Err(_) => Config::default(),
@@ -133,6 +142,14 @@ impl Config {
                 identity
             }
         };
+        if let Some(approved) = approved {
+            let unapproved = config
+                .paired
+                .iter()
+                .filter(|(id, _)| !approved.contains(id));
+            config.unapproved = unapproved.map(|(_, p)| clean_name(&p.name)).collect();
+            config.paired.retain(|id, _| approved.contains(id));
+        }
         config.layout.cells.entry(identity.id).or_insert((0, 0));
         config.tidy_layout(identity.id);
         config.save();
@@ -157,7 +174,7 @@ impl Config {
             fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
             Ok(fs::rename(&temp, &self.path)?)
         };
-        if let Err(e) = write() {
+        if let Err(e) = platform::with_normal_rights(write) {
             crate::log!("saving the config failed: {e:#}");
         }
     }
@@ -174,7 +191,7 @@ mod tests {
     #[test]
     fn identity_and_pairings_survive_a_restart() {
         let dir = temp_dir();
-        let (mut config, identity) = Config::load(&dir).unwrap();
+        let (mut config, identity) = Config::load(&dir, None).unwrap();
         let other = DeviceId([9; 32]);
         config.paired.insert(
             other,
@@ -191,7 +208,7 @@ mod tests {
         config.settings.share_clipboard = false;
         config.save();
 
-        let (again, same) = Config::load(&dir).unwrap();
+        let (again, same) = Config::load(&dir, None).unwrap();
         assert_eq!(same.id, identity.id);
         assert_eq!(again.paired[&other].name, "Laptop");
         let show = again.paired[&other].show.clone().unwrap();
@@ -221,11 +238,35 @@ mod tests {
     }
 
     #[test]
+    fn devices_that_another_program_has_added_are_not_trusted() {
+        let dir = temp_dir();
+        let (mut config, _) = Config::load(&dir, None).unwrap();
+        let (laptop, intruder) = (DeviceId([9; 32]), DeviceId([66; 32]));
+        for (id, name) in [(laptop, "Laptop"), (intruder, "Not\nyours")] {
+            let paired = serde_json::json!({ "name": name, "address": null });
+            let paired = serde_json::from_value(paired).unwrap();
+            config.paired.insert(id, paired);
+        }
+        config.save();
+
+        let (config, _) = Config::load(&dir, Some(&[laptop].into())).unwrap();
+        let known: Vec<_> = config.paired.keys().copied().collect();
+        assert_eq!(known, [laptop]);
+        assert!(!config.layout.cells.contains_key(&intruder));
+        assert_eq!(config.unapproved, ["Notyours"]);
+        // And it does not come back when the program runs without special rights.
+        let (config, _) = Config::load(&dir, None).unwrap();
+        assert_eq!(config.paired.len(), 1);
+        assert!(config.unapproved.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_damaged_file_is_set_aside() {
         let dir = temp_dir();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), b"{ not json").unwrap();
-        Config::load(&dir).unwrap();
+        Config::load(&dir, None).unwrap();
         assert!(dir.join("config.damaged.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }

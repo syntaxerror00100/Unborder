@@ -4,6 +4,7 @@ pub mod config;
 pub mod discovery;
 pub mod engine;
 pub mod geometry;
+pub mod guard;
 pub mod id;
 pub mod ipc;
 pub mod layout;

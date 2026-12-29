@@ -10,6 +10,7 @@ use crate::{
     geometry::Side,
     id::{self, DeviceId},
     layout::Cell,
+    platform,
     screen::Monitor,
 };
 use anyhow::{Context, Result, ensure};
@@ -77,6 +78,8 @@ pub struct PairingView {
     pub code: Option<String>,
     /// The other device started this.
     pub incoming: bool,
+    /// The user has to answer a question outside the window, too. See `guard`.
+    pub asking: bool,
     /// Confirmed here, waiting for the other device.
     pub confirmed: bool,
 }
@@ -139,7 +142,8 @@ pub fn serve(engine: Arc<Engine>, dir: &Path) -> Result<()> {
         port: listener.local_addr()?.port(),
         token,
     };
-    fs::write(endpoint_file(dir), serde_json::to_vec(&endpoint)?)?;
+    let text = serde_json::to_vec(&endpoint)?;
+    platform::with_normal_rights(|| Ok(fs::write(endpoint_file(dir), text)?))?;
 
     thread::Builder::new()
         .name("window".into())

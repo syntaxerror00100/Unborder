@@ -1,6 +1,6 @@
 //! The notification area icon, notifications, and other small things the desktop provides.
 
-use super::{copy_wide, is_elevated, wide};
+use super::{copy_wide, is_elevated, wide, with_normal_rights};
 use crate::platform::Handler;
 use std::{
     os::windows::process::CommandExt,
@@ -224,17 +224,31 @@ pub fn lock_screen() {
 }
 
 pub fn open_folder(path: &Path) {
-    let _ = std::fs::create_dir_all(path);
-    open("explore", &path.to_string_lossy());
+    let _ = with_normal_rights(|| Ok(std::fs::create_dir_all(path)?));
+    if let Some(mut command) = show_folder(path)
+        && let Err(e) = command.spawn()
+    {
+        crate::log!("opening a folder failed: {e}");
+    }
 }
 
-/// Shows a website in the user's browser.
+/// How to have the desktop show this folder. Opening it from here would start whatever the user's
+/// programs have registered for folders, and this program may run as administrator.
+fn show_folder(path: &Path) -> Option<Command> {
+    // Explorer also takes options, and starts files. The path comes from the settings, which any
+    // program can change.
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    let mut command = Command::new("explorer.exe");
+    command.raw_arg(format!("\"{}\"", path.display()));
+    Some(command)
+}
+
+/// Shows a website in the user's browser. Only for the window, which has the user's normal rights:
+/// this starts whatever is registered for websites.
 pub fn open_page(url: &str) {
-    open("open", url);
-}
-
-fn open(how: &str, what: &str) {
-    let (how, what) = (wide(how), wide(what));
+    let (how, what) = (wide("open"), wide(url));
     unsafe {
         ShellExecuteW(
             null_mut(),
@@ -250,4 +264,39 @@ fn open(how: &str, what: &str) {
 pub fn show_error(text: &str) {
     let (text, title) = (wide(text), wide("Unborder"));
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, fs};
+
+    #[test]
+    fn folders_are_shown_by_the_desktop() {
+        let dir = env::temp_dir().join(format!("unborder, test {:x}", crate::id::random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let command = show_folder(&dir).unwrap();
+        // This passes it on to the desktop, and does not look up what the user's programs have
+        // registered for folders.
+        assert_eq!(command.get_program(), "explorer.exe");
+        // Without quotes, a comma would end the path.
+        let quoted = format!("\"{}\"", dir.display());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [quoted.as_str()]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_folders_are_shown() {
+        // The settings can contain anything, and Explorer has options that do more than that.
+        for text in [
+            "/root,C:\\",
+            "C:\\\" /factory,{0}",
+            "https://example.com",
+            "",
+        ] {
+            assert!(show_folder(Path::new(text)).is_none(), "{text}");
+        }
+        let file = env::current_exe().unwrap();
+        assert!(show_folder(&file).is_none(), "it would be started");
+    }
 }
