@@ -18,6 +18,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -27,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
 
 pub(in super::super) const SIZE: Size = (1280, 720);
 
@@ -189,6 +191,34 @@ fn nobody_waits_forever_for_a_decoder() {
     assert!(start.elapsed() < Duration::from_secs(8));
     if is_stuck {
         std::mem::forget(gpu); // The decoder may never let go of it.
+    }
+}
+
+/// With the last `Media` of a program, the system unloads the decoder. If that is still in use then,
+/// the program crashes. So this needs a program of its own, where nothing else can keep it loaded.
+#[test]
+fn a_decoder_is_not_unloaded_while_it_is_in_use() {
+    let test = "platform::windows::screen::tests::many_screens_are_no_longer_shown";
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let ended = child.args(["--ignored", "--exact", test]).output().unwrap();
+    let (code, said) = (ended.status.code(), String::from_utf8_lossy(&ended.stdout));
+    let is_fine = ended.status.success() && said.contains("1 passed");
+    assert!(is_fine, "exit code {:#x}: {said}", code.unwrap_or(-1));
+}
+
+#[test]
+#[ignore = "only runs in a process that the test above has started"]
+fn many_screens_are_no_longer_shown() {
+    // A crash is only for the test above, and not for the reports of Windows.
+    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+    let Some((gpu, media)) = gpu() else { return };
+    drop(media);
+    for _ in 0..50 {
+        // What the viewer has, and lets go of in this order.
+        let media = Media::start().unwrap();
+        let decoder = PatientDecoder::new(&gpu, SIZE).unwrap();
+        drop(decoder);
+        drop(media);
     }
 }
 

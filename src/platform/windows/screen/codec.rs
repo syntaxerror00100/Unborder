@@ -324,6 +324,9 @@ fn read(
 pub struct Decoder {
     transform: IMFTransform,
     _manager: IMFDXGIDeviceManager,
+    /// Has to be the last one to go. With the last one of the program, the system unloads the
+    /// decoder.
+    _media: Media,
 }
 
 /// A decoded picture. It is one of several in the same texture.
@@ -340,6 +343,7 @@ unsafe impl Send for Decoded {}
 impl Decoder {
     /// Works best with pictures of this size, but takes others, too.
     pub fn new(device: &ID3D11Device, size: Size) -> Result<Self> {
+        let media = Media::start()?;
         let manager = libraries::device_manager(device)?;
         unsafe {
             let transform: IMFTransform =
@@ -352,6 +356,7 @@ impl Decoder {
             let decoder = Self {
                 transform,
                 _manager: manager,
+                _media: media,
             };
             decoder.choose_output()?;
             let begin = MFT_MESSAGE_NOTIFY_BEGIN_STREAMING;
@@ -441,12 +446,8 @@ impl PatientDecoder {
         let run = move || {
             input::raise_thread_priority();
             let device = device;
-            let start = || -> Result<_> {
-                let media = Media::start()?;
-                Ok((Decoder::new(&device.0, size)?, media))
-            };
-            let (mut decoder, _media) = match start() {
-                Ok(started) => started,
+            let mut decoder = match Decoder::new(&device.0, size) {
+                Ok(decoder) => decoder,
                 Err(e) => return drop(done.send(Err(e))),
             };
             let mut result = Ok(None);
