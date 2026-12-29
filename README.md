@@ -109,17 +109,24 @@ the pointer moves on and off it like between any two monitors.
 
 It is still pinned after a restart. If you have not chosen a monitor in the settings, it is the
 one at the edge that leads to the laptop. Your own windows on that monitor stay behind the
-laptop's screen until you unpin it. While the laptop is off, locked or out of reach, the monitor
-is yours as usual.
+laptop's screen until you unpin it.
 
-As long as the monitors of your computer are on, the laptop's screen does not turn itself off, and
-the laptop does not lock itself. That ends soon after you lock your computer, or an hour after you
-have used it the last time. For this, both computers need Unborder 0.3.0 or later.
+While the laptop is off or out of reach, the monitor is yours as usual. The same goes while it asks
+for a PIN or password, unless you have turned on its [lock screen](#use-the-lock-screen). If the
+laptop's screen disappears while the pointer is on it, what you type is left out until you use the
+mouse or pause for 30 seconds. That is so that the rest of a password does not end up in one of your
+own programs.
+
+As long as the monitors of your computer are on and the laptop is not locked, its screen does not
+turn itself off, and it does not lock itself. That ends soon after you lock your computer, or an hour
+after you have used it the last time. For this, both computers need Unborder 0.3.0 or later.
 
 ## Use the lock screen
 
 You can unlock a computer with the mouse and keyboard of another one. Here the laptop is the one
-that gets locked. Only it needs Unborder 0.4.0 or later.
+that gets locked. It needs Unborder 1.0.0 or later. It is best to update your other computers, too,
+because the new version takes better care of what you type if a [pinned screen](#keep-it-there)
+disappears.
 
 Turn it on once:
 
@@ -140,13 +147,14 @@ When the laptop is locked:
    key alone do not open it.
 3. Once the field is there, type your PIN or password.
 
-The lock screen cannot be shown on another computer yet, only used. So look at the laptop's own
-screen. If you have [pinned](#keep-it-there) it, the monitor is yours again while it is locked.
+If you [show the laptop's screen on your monitor](#see-a-laptops-screen-on-your-monitor), you see its
+lock screen there, too, and a pinned screen stays. Otherwise, look at the laptop's own screen.
 
 So that you can reach it, a locked laptop that is plugged in stays awake for up to four hours. Its
-screen may still turn off. On battery it sleeps as usual, and Unborder cannot wake a computer that
-already sleeps. Closing the lid or pressing the power button does what Windows is set to do, which
-is usually sleep.
+screen may still turn off, and is then black on your monitor, too. Move the pointer there to turn it
+on again. On battery the laptop sleeps as usual, and Unborder cannot wake a computer that already
+sleeps. Closing the lid or pressing the power button does what Windows is set to do, which is usually
+sleep.
 
 Also good to know:
 
@@ -163,12 +171,13 @@ Also good to know:
 ## Limits
 
 - Permission prompts cannot be controlled from another computer. The
-  [lock screen](#use-the-lock-screen) can, if you turn that on, but it cannot be shown on another
-  computer yet.
+  [lock screen](#use-the-lock-screen) can, if you turn that on.
 - When a computer's screen is shown on another one, that is always its main screen, without
   sound, and not if it is rotated. Permission prompts and protected videos are not shown. Neither
   are screens of other computers on it. If one is pinned to the main monitor, that computer cannot
   show its own screen elsewhere.
+- Whoever may see a computer's screen also sees its lock screen, which can show your name and
+  notifications.
 - On a pinned screen, you only see the pointer that you move there from this computer, and not one
   that somebody moves on the laptop itself.
 - If you turn off the administrator option in the installer, programs that run as
@@ -191,12 +200,22 @@ Also good to know:
   on, open the window: it shows a message if the laptop does not allow it or cannot do it. The
   mouse and keyboard work there in any case.
 - **The lock screen of a computer does not react.** Lock that computer, wait ten seconds, unlock it
-  at its own keyboard and look at its log (see below). It should say that the lock screen can be
-  used from other devices, or why not. If it says nothing about that, you have no administrator
-  rights there, or the option was not set up: run the installer again with both options on, and look
-  out for a message. Restarting the computer and signing in can help, too.
+  at its own keyboard and look at its log (see below). It should say
+  `the lock screen can be used from other devices`, or why not. If it says nothing about that, you
+  have no administrator rights there, or the option was not set up: run the installer again with both
+  options on, and look out for a message. Restarting the computer and signing in can help, too.
+- **You see the lock screen of a computer, but not the field for the PIN.** The field is only shown if
+  the [lock screen](#use-the-lock-screen) is turned on there. If it is, open the field from here, wait
+  ten seconds, unlock that computer and look at its log. If it says
+  `the lock screen can be shown on other devices`, that computer could capture the field. After
+  `the lock screen cannot be shown on other devices:` comes the reason why it could not.
+- **Unborder could not start, and the message says “reading the settings”.** Another program may be
+  using the file with the settings. Open Unborder again a little later. It does not start without its
+  settings, because it would forget your connected computers.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
-  to it, in `config.json`. Set `save_to` there to receive files in another folder.
+  to it, in `config.json`. Set `save_to` there to receive files in another folder. If a mistake in
+  that file makes it unusable, Unborder keeps it as `config.damaged.json` and starts over, without
+  your connected computers.
 
 ## Build
 
