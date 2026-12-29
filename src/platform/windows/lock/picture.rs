@@ -364,7 +364,7 @@ pub(in super::super) mod tests {
         super::{
             super::screen::{exchange::tests::gpu, tests::SIZE},
             NO_PICTURE, NOT_SYSTEM,
-            camera::tests::{FIELD, PROMPT, Pretended, assert_ends_soon, help, number_of},
+            camera::tests::{FIELD, PROMPT, Pretended, help, number_of, until_the_end},
             service::{self, Helper, instance, tests::OPEN, wait_for_client},
             tests::{LONG, a_name, can_be_below, soon},
             write_told,
@@ -786,14 +786,19 @@ pub(in super::super) mod tests {
         let (from, to) = (texture(&gpu), texture(&gpu));
         thread::scope(|scope| {
             let waiting = scope.spawn(|| picture.next(LONG, &into).unwrap());
-            for _ in 0..50 {
-                unsafe {
-                    gpu.context.CopyResource(&to, &from);
-                    gpu.context.Flush();
+            let takes = || {
+                let start = Instant::now();
+                for _ in 0..50 {
+                    unsafe {
+                        gpu.context.CopyResource(&to, &from);
+                        gpu.context.Flush();
+                    }
+                    thread::sleep(Duration::from_millis(5));
                 }
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(!waiting.is_finished(), "they had to wait for it");
+                start.elapsed()
+            };
+            assert!(can_be_below(SECOND, takes), "they have to wait for it");
+            assert!(!waiting.is_finished(), "it does not wait any more");
             screen.show(1);
             assert_eq!(waiting.join().unwrap(), News::Changed);
         });
@@ -948,12 +953,14 @@ pub(in super::super) mod tests {
     #[test]
     fn it_ends_when_nobody_looks_any_more() {
         let Some(gpu) = gpu() else { return };
-        let (screen, into) = (LockScreen::new(), texture(&gpu));
-        let picture = screen.open(&gpu, SIZE).unwrap();
-        wait_until_quiet(&picture, &into);
-        assert_eq!(screen.ends(), 0);
-        drop(picture);
-        assert_ends_soon(&screen.screen, || screen.ends() == 1);
+        assert!(can_be_below(SOON, || {
+            let (screen, into) = (LockScreen::new(), texture(&gpu));
+            let picture = screen.open(&gpu, SIZE).unwrap();
+            wait_until_quiet(&picture, &into);
+            assert_eq!(screen.ends(), 0);
+            drop(picture);
+            until_the_end(&screen.screen, || screen.ends() == 1)
+        }));
     }
 
     #[test]

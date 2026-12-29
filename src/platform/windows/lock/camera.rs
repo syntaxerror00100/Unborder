@@ -302,7 +302,7 @@ pub(super) mod tests {
             NOT_LOCKED, NOT_SYSTEM, OTHER_SESSION,
             helper::own_session_id,
             service::{instance, tests::OPEN},
-            tests::{LONG, a_name, soon},
+            tests::{LONG, a_name, can_be_below, soon},
         },
         *,
     };
@@ -578,14 +578,19 @@ pub(super) mod tests {
         (0..3).find(|number| pattern(*number) == seen)
     }
 
-    /// How long that takes says little on a busy computer. But whoever goes on looks around again and
-    /// again.
+    /// How long it takes to end. A busy computer can make that longer, but not how often it still looks
+    /// around.
     #[track_caller]
-    pub(in super::super) fn assert_ends_soon(screen: &Pretended, has_ended: impl Fn() -> bool) {
-        let before = screen.screen().looks;
+    pub(in super::super) fn until_the_end(
+        screen: &Pretended,
+        has_ended: impl Fn() -> bool,
+    ) -> Duration {
+        let (start, before) = (Instant::now(), screen.screen().looks);
         soon(has_ended);
+        let took = start.elapsed();
         let looks = screen.screen().looks - before;
         assert!(looks < 5, "it goes on, and has looked {looks} times");
+        took
     }
 
     /// It has tried again until this time was over, and only once more after that. The time starts
@@ -700,53 +705,62 @@ pub(super) mod tests {
     /// Nothing on the screen changes in all this time.
     #[test]
     fn it_ends_when_nobody_looks_any_more() {
-        let begin = || {
+        if gpu().is_none() {
+            return;
+        }
+        let takes = |gives_back_at: Option<Sight>| {
             let screen = Pretended::new();
-            let (helper, mut viewer) = connect(screen.clone(), &NEVER)?;
+            let (helper, mut viewer) = connect(screen.clone(), &NEVER).unwrap();
             let exchange = viewer.exchange();
             assert!(exchange.take(Turn::Viewer, LONG).unwrap());
-            Some((screen, helper, viewer, exchange))
-        };
-        // The other end still has the picture.
-        let Some((screen, helper, viewer, _exchange)) = begin() else {
-            return;
-        };
-        drop(viewer);
-        assert_ends_soon(&screen, || helper.is_finished());
-        for sight in [FIELD, PROMPT] {
-            let (screen, helper, viewer, exchange) = begin().unwrap();
-            exchange.give(Turn::Helper).unwrap();
-            screen.screen().now.0 = sight;
+            // Otherwise the other end still has the picture, and the helper waits for its turn.
+            if let Some(sight) = gives_back_at {
+                exchange.give(Turn::Helper).unwrap();
+                screen.screen().now.0 = sight;
+            }
             thread::sleep(SOON);
             assert!(!helper.is_finished());
             drop(viewer);
-            assert_ends_soon(&screen, || helper.is_finished());
+            until_the_end(&screen, || helper.is_finished())
+        };
+        for at in [None, Some(FIELD), Some(PROMPT)] {
+            assert!(can_be_below(SOON, || takes(at)), "{at:?}");
         }
     }
 
     /// What nobody reads would also hide that the other end is gone.
     #[test]
     fn it_ends_when_somebody_tells_it_something() {
-        let screen = Pretended::new();
-        let Some((helper, mut viewer)) = connect(screen.clone(), &NEVER) else {
+        if gpu().is_none() {
             return;
-        };
-        let _exchange = viewer.exchange();
-        viewer.pipe.write_all(&[READY]).unwrap();
-        assert_ends_soon(&screen, || helper.is_finished());
+        }
+        assert!(can_be_below(SOON, || {
+            let screen = Pretended::new();
+            let (helper, mut viewer) = connect(screen.clone(), &NEVER).unwrap();
+            let exchange = viewer.exchange();
+            assert!(exchange.take(Turn::Viewer, LONG).unwrap());
+            thread::sleep(SOON); // It waits for its turn by then.
+            assert!(!helper.is_finished());
+            viewer.pipe.write_all(&[READY]).unwrap();
+            until_the_end(&screen, || helper.is_finished())
+        }));
     }
 
     #[test]
     fn it_ends_when_the_field_is_gone() {
-        for gone in GONE {
+        if gpu().is_none() {
+            return;
+        }
+        let takes = |gone| {
             let screen = Pretended::new();
-            let Some((helper, mut viewer)) = connect(screen.clone(), &NEVER) else {
-                return;
-            };
+            let (helper, mut viewer) = connect(screen.clone(), &NEVER).unwrap();
             let exchange = viewer.exchange();
             assert_eq!(viewer.picture(&exchange), Some(0));
             screen.screen().now = gone;
-            assert_ends_soon(&screen, || helper.is_finished());
+            until_the_end(&screen, || helper.is_finished())
+        };
+        for gone in GONE {
+            assert!(can_be_below(SOON, || takes(gone)), "{gone:?}");
         }
     }
 
@@ -776,22 +790,40 @@ pub(super) mod tests {
 
     #[test]
     fn capturing_may_fail_for_a_moment() {
+        if gpu().is_none() {
+            return;
+        }
+        let goes_on = |_| {
+            let screen = Pretended::new();
+            let (helper, mut viewer) = connect(screen.clone(), &NEVER).unwrap();
+            let exchange = viewer.exchange();
+            assert_eq!(viewer.picture(&exchange), Some(0));
+            // Together, that is longer than it may fail at once.
+            (0..2).all(|_| {
+                let starts = screen.screen().starts;
+                screen.screen().works = false;
+                thread::sleep(PATIENCE * 2 / 3);
+                screen.screen().works = true;
+                soon(|| screen.screen().starts > starts || helper.is_finished());
+                if helper.is_finished() {
+                    return false;
+                }
+                assert_eq!(viewer.picture(&exchange), Some(0));
+                true
+            })
+        };
+        // On a busy computer, such a moment can be too long. But not every time.
+        assert!((0..10).any(goes_on), "it does not start again");
+    }
+
+    #[test]
+    fn it_ends_when_capturing_does_not_work_any_more() {
         let screen = Pretended::new();
         let Some((helper, mut viewer)) = connect(screen.clone(), &NEVER) else {
             return;
         };
         let exchange = viewer.exchange();
         assert_eq!(viewer.picture(&exchange), Some(0));
-        for _ in 0..2 {
-            let start = Instant::now();
-            screen.screen().works = false;
-            thread::sleep(PATIENCE * 2 / 3);
-            screen.screen().works = true;
-            if start.elapsed() > PATIENCE {
-                return eprintln!("skipped: this computer is too busy"); // It may have ended by now.
-            }
-            assert_eq!(viewer.picture(&exchange), Some(0), "it starts again");
-        }
         let start = Instant::now();
         {
             let mut screen = screen.screen();
