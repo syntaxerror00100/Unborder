@@ -1,0 +1,988 @@
+//! The rules for input from other devices while this computer is locked: where it goes, and what
+//! may be pressed on the lock screen. Nothing here calls the system.
+//!
+//! PINs pass through here. So no type that holds what is typed has `Debug`.
+
+use crate::proto::{Button, Input, Key};
+use std::{
+    sync::mpsc::Sender,
+    time::{Duration, Instant},
+};
+
+/// Whether the session is locked, as far as the system tells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Session {
+    Locked,
+    Unlocked,
+    Unknown,
+}
+
+/// What can be held down.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    Button(Button),
+    Key(Key),
+}
+
+impl Held {
+    fn release(self) -> Input {
+        match self {
+            Self::Button(button) => Input::Button {
+                button,
+                down: false,
+            },
+            Self::Key(key) => Input::Key { key, down: false },
+        }
+    }
+}
+
+/// What this presses or lets go of, and which of the two.
+fn held(input: Input) -> Option<(Held, bool)> {
+    match input {
+        Input::Button { button, down } => Some((Held::Button(button), down)),
+        Input::Key { key, down } => Some((Held::Key(key), down)),
+        Input::Move { .. } | Input::Wheel { .. } => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The background process
+
+/// Somebody who is still typing a PIN does not pause for longer than this. Windows takes many of
+/// them without Enter, and the Enter that follows must not press anything.
+const KEY_REST: Duration = Duration::from_secs(2);
+/// A click that was meant for the lock screen comes sooner than this after a face has unlocked.
+const CLICK_REST: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Unlocked,
+    Locked,
+    /// Not locked any more, but the user has not rested yet.
+    Resting {
+        since: Instant,
+        last_key: Instant,
+    },
+}
+
+/// Where a press has gone.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Desktop,
+    Helper,
+    Nowhere,
+}
+
+/// What another device is holding down. It is also kept if it went nowhere, so that letting go of
+/// it never gets to the desktop.
+struct Press {
+    what: Held,
+    /// It is down on the desktop.
+    here: bool,
+    /// The helper that there is now has it.
+    there: bool,
+}
+
+/// Where input from other devices goes. In the background process.
+pub struct Hands {
+    state: State,
+    helper: Option<Sender<Input>>,
+    pressed: Vec<Press>,
+    /// Let go of while locked and without a helper, but still down on the desktop.
+    owed: Vec<Input>,
+}
+
+impl Default for Hands {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hands {
+    /// Of a computer that is not locked.
+    pub const fn new() -> Self {
+        Self {
+            state: State::Unlocked,
+            helper: None,
+            pressed: Vec::new(),
+            owed: Vec::new(),
+        }
+    }
+
+    /// `session` is asked at most once for each input, and only from locking until the user has
+    /// rested.
+    pub fn put(
+        &mut self,
+        input: Input,
+        session: impl FnOnce() -> Session,
+        now: Instant,
+        here: impl Fn(Input),
+    ) {
+        let is_move = matches!(input, Input::Move { .. });
+        // Moving always works. For the rest, the message about unlocking may still be on its way.
+        if !is_move && self.state != State::Unlocked {
+            self.set_session(session(), now, &here);
+        }
+        match held(input) {
+            Some((what, true)) => self.press(what, input, now, here),
+            Some((what, false)) => self.let_go_of(what, input, here),
+            None if is_move => {
+                if !(self.state == State::Locked && self.give(input)) {
+                    here(input);
+                }
+            }
+            None => {
+                self.forward(input, now, here);
+            }
+        }
+    }
+
+    pub fn set_session(&mut self, session: Session, now: Instant, here: impl Fn(Input)) {
+        match session {
+            Session::Locked => self.state = State::Locked,
+            Session::Unlocked if self.state == State::Locked => {
+                self.state = State::Resting {
+                    since: now,
+                    last_key: now,
+                };
+                self.owed.drain(..).for_each(here);
+            }
+            Session::Unlocked | Session::Unknown => {}
+        }
+    }
+
+    /// `None` if the helper is gone.
+    pub fn set_helper(&mut self, helper: Option<Sender<Input>>) {
+        self.helper = helper;
+        for press in &mut self.pressed {
+            press.there = false;
+        }
+        if let Some(helper) = &self.helper {
+            self.owed.retain(|&input| helper.send(input).is_err());
+        }
+    }
+
+    /// False if there is no helper that takes it. One that is gone takes nothing any more.
+    fn give(&self, input: Input) -> bool {
+        self.helper.as_ref().is_some_and(|h| h.send(input).is_ok())
+    }
+
+    /// Sends a press or a turn of the wheel where it belongs now.
+    fn forward(&mut self, input: Input, now: Instant, here: impl Fn(Input)) -> Place {
+        if self.state == State::Locked {
+            return if self.give(input) {
+                Place::Helper
+            } else {
+                Place::Nowhere
+            };
+        }
+        if let State::Resting { since, last_key } = &mut self.state {
+            if matches!(input, Input::Key { .. }) {
+                if now.duration_since(*last_key) < KEY_REST {
+                    *last_key = now;
+                    return Place::Nowhere;
+                }
+            } else if now.duration_since(*since) < CLICK_REST {
+                return Place::Nowhere;
+            }
+            self.state = State::Unlocked;
+        }
+        here(input);
+        Place::Desktop
+    }
+
+    fn press(&mut self, what: Held, input: Input, now: Instant, here: impl Fn(Input)) {
+        let at = self.pressed.iter().position(|press| press.what == what);
+        // A repeat of what is held since before the lock. The helper would take it for one that was
+        // pressed on the lock screen, and not let go of it.
+        let is_from_before =
+            self.state == State::Locked && at.is_some_and(|i| self.pressed[i].here);
+        let place = if is_from_before {
+            Place::Nowhere
+        } else {
+            self.forward(input, now, here)
+        };
+        let at = at.unwrap_or_else(|| {
+            self.pressed.push(Press {
+                what,
+                here: false,
+                there: false,
+            });
+            self.pressed.len() - 1
+        });
+        self.pressed[at].here |= place == Place::Desktop;
+        self.pressed[at].there |= place == Place::Helper;
+    }
+
+    /// Letting go goes where the press went.
+    fn let_go_of(&mut self, what: Held, input: Input, here: impl Fn(Input)) {
+        let Some(at) = self.pressed.iter().position(|press| press.what == what) else {
+            // Nothing is known about it. While it may belong to a PIN, it goes nowhere.
+            if self.state == State::Unlocked {
+                here(input);
+            }
+            return;
+        };
+        let press = self.pressed.swap_remove(at);
+        let is_locked = self.state == State::Locked;
+        // What was pressed on the desktop can be let go of on the lock screen, too.
+        let is_given = (press.there || press.here && is_locked) && self.give(input);
+        if press.here {
+            if !is_locked {
+                here(input);
+            } else if !is_given {
+                self.owed.push(input);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The helper
+
+/// What the helper sees. `None` for a program that is neither of the two, or not in the Windows
+/// folder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Program {
+    LogonUi,
+    LockApp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Desk {
+    /// `Default`
+    User,
+    /// `Winlogon`
+    SignIn,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sight {
+    pub desk: Desk,
+    /// The program of the window in front.
+    pub front: Option<Program>,
+    /// The program of the window below the pointer.
+    pub below: Option<Program>,
+}
+
+impl Sight {
+    /// The program that keys may go to. Each of the two only counts on its own desktop.
+    fn target(self) -> Option<Program> {
+        match (self.desk, self.front) {
+            (Desk::SignIn, Some(Program::LogonUi)) | (Desk::User, Some(Program::LockApp)) => {
+                self.front
+            }
+            _ => None,
+        }
+    }
+
+    /// A button or the wheel goes to the window below the pointer, so that has to be it, too.
+    fn takes_mouse(self) -> bool {
+        self.target().is_some() && self.below == self.target()
+    }
+}
+
+/// `Tap` is down and up in one step. No `Debug`, because it could tell what is typed.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Act {
+    Do(Input),
+    Tap(Key),
+    Skip,
+}
+
+/// What opens the field for the PIN.
+pub const SPACE: Key = Key {
+    vk: 0x20,
+    scan: 0x39,
+    extended: false,
+};
+
+/// Shift, Ctrl, Alt and Windows, also the left and right ones.
+fn is_modifier(key: Key) -> bool {
+    matches!(key.vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// What the helper has made of something that the user is holding down.
+#[derive(Clone, Copy, PartialEq)]
+enum Finger {
+    /// A modifier or a button that it holds down, too.
+    Down,
+    /// Tapped or left out. There is nothing to let go of.
+    Done,
+    /// It has opened the field. It does nothing more until it is let go of.
+    Opened,
+}
+
+/// What the helper has pressed.
+#[derive(Default)]
+pub struct Fingers {
+    pressed: Vec<(Held, Finger)>,
+}
+
+impl Fingers {
+    /// `is_locked` is asked last, right before pressing.
+    pub fn act(
+        &mut self,
+        input: Input,
+        sight: impl FnOnce() -> Sight,
+        is_locked: impl FnOnce() -> bool,
+    ) -> Act {
+        match held(input) {
+            Some((what, true)) => self.press(what, input, sight, is_locked),
+            Some((what, false)) => self.let_go_of(what, input, is_locked),
+            None => {
+                // Moving the pointer does nothing by itself.
+                let is_allowed = matches!(input, Input::Move { .. }) || sight().takes_mouse();
+                if is_allowed && is_locked() {
+                    Act::Do(input)
+                } else {
+                    Act::Skip
+                }
+            }
+        }
+    }
+
+    /// The modifiers and buttons that are still down, as input that lets go of them.
+    pub fn let_go(&mut self) -> Vec<Input> {
+        let down = self
+            .pressed
+            .extract_if(.., |(_, finger)| *finger == Finger::Down);
+        down.map(|(what, _)| what.release()).collect()
+    }
+
+    fn press(
+        &mut self,
+        what: Held,
+        input: Input,
+        sight: impl FnOnce() -> Sight,
+        is_locked: impl FnOnce() -> bool,
+    ) -> Act {
+        let at = self.pressed.iter().position(|(other, _)| *other == what);
+        if at.is_some_and(|i| self.pressed[i].1 == Finger::Opened) {
+            return Act::Skip;
+        }
+        let sight = sight();
+        let target = sight.target();
+        let mut act = match what {
+            Held::Button(_) if sight.takes_mouse() => Act::Do(input),
+            Held::Button(_) => Act::Skip,
+            Held::Key(key) => match target {
+                Some(Program::LogonUi) if is_modifier(key) => Act::Do(input),
+                Some(Program::LogonUi) => Act::Tap(key),
+                // Other programs of the user can see each key here. So nothing that could be
+                // part of a PIN is pressed.
+                Some(Program::LockApp) if !is_modifier(key) => Act::Tap(SPACE),
+                _ => Act::Skip,
+            },
+        };
+        if act != Act::Skip && !is_locked() {
+            act = Act::Skip;
+        }
+        let finger = match act {
+            Act::Do(_) => Finger::Down,
+            Act::Tap(_) if target == Some(Program::LockApp) => Finger::Opened,
+            _ => Finger::Done,
+        };
+        match at {
+            // What it holds down stays down, whatever becomes of a repeat.
+            Some(i) if self.pressed[i].1 == Finger::Down => {}
+            Some(i) => self.pressed[i].1 = finger,
+            None => self.pressed.push((what, finger)),
+        }
+        act
+    }
+
+    fn let_go_of(&mut self, what: Held, input: Input, is_locked: impl FnOnce() -> bool) -> Act {
+        let at = self.pressed.iter().position(|(other, _)| *other == what);
+        match at.map(|i| self.pressed.swap_remove(i).1) {
+            Some(Finger::Down) => Act::Do(input),
+            Some(Finger::Done | Finger::Opened) => Act::Skip,
+            // Pressed before the computer was locked. It could stay down otherwise.
+            None if is_locked() => Act::Do(input),
+            None => Act::Skip,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        sync::mpsc::{Receiver, channel},
+        time::Duration,
+    };
+
+    const WIN: u16 = 0x5B;
+    const L: u16 = 0x4C;
+    const A: u16 = 0x41;
+    const FIVE: u16 = 0x35;
+    const ONE: u16 = 0x31;
+    const SHIFT: u16 = 0x10;
+    const CTRL: u16 = 0x11;
+    /// Shift, Ctrl, Alt and Windows: generic, left and right.
+    const MODIFIERS: [u16; 11] = [
+        0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C,
+    ];
+
+    const MOVE: Input = Input::Move { x: 3, y: 4 };
+    const WHEEL: Input = Input::Wheel { dx: 0, dy: 120 };
+    const CLICK: Input = Input::Button {
+        button: Button::Left,
+        down: true,
+    };
+    const UNCLICK: Input = Input::Button {
+        button: Button::Left,
+        down: false,
+    };
+
+    const fn a_key(vk: u16) -> Key {
+        Key {
+            vk,
+            scan: vk,
+            extended: false,
+        }
+    }
+
+    const fn down(vk: u16) -> Input {
+        Input::Key {
+            key: a_key(vk),
+            down: true,
+        }
+    }
+
+    const fn up(vk: u16) -> Input {
+        Input::Key {
+            key: a_key(vk),
+            down: false,
+        }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Hands
+
+    /// `Hands` with a list for what gets to the desktop.
+    struct Computer {
+        hands: Hands,
+        desktop: RefCell<Vec<Input>>,
+        start: Instant,
+    }
+
+    impl Computer {
+        fn new() -> Self {
+            Self {
+                hands: Hands::new(),
+                desktop: RefCell::default(),
+                start: Instant::now(),
+            }
+        }
+
+        fn at(&self, ms: u64) -> Instant {
+            self.start + Duration::from_millis(ms)
+        }
+
+        /// What the system would answer is `session`.
+        fn put(&mut self, ms: u64, session: Session, input: Input) {
+            let now = self.at(ms);
+            let here = |input| self.desktop.borrow_mut().push(input);
+            self.hands.put(input, || session, now, here);
+        }
+
+        /// The system must not be asked.
+        fn put_unasked(&mut self, ms: u64, input: Input) {
+            let now = self.at(ms);
+            let here = |input| self.desktop.borrow_mut().push(input);
+            self.hands.put(input, || panic!("asked"), now, here);
+        }
+
+        fn set_session(&mut self, ms: u64, session: Session) {
+            let now = self.at(ms);
+            let here = |input| self.desktop.borrow_mut().push(input);
+            self.hands.set_session(session, now, here);
+        }
+
+        fn helper(&mut self) -> Receiver<Input> {
+            let (sender, receiver) = channel();
+            self.hands.set_helper(Some(sender));
+            receiver
+        }
+
+        /// What has got to the desktop since the last time.
+        fn here(&self) -> Vec<Input> {
+            self.desktop.take()
+        }
+    }
+
+    fn got(helper: &Receiver<Input>) -> Vec<Input> {
+        helper.try_iter().collect()
+    }
+
+    /// The last one lets go of something that was never seen going down.
+    const EVERYTHING: [Input; 7] = [down(A), CLICK, WHEEL, MOVE, up(A), UNCLICK, up(FIVE)];
+
+    #[test]
+    fn everything_is_pressed_here_while_unlocked() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Unlocked);
+        for input in EVERYTHING {
+            computer.put(0, Session::Unlocked, input);
+        }
+        assert_eq!(computer.here(), EVERYTHING);
+    }
+
+    #[test]
+    fn it_asks_nothing_while_unlocked() {
+        let mut computer = Computer::new();
+        for input in EVERYTHING {
+            computer.put_unasked(0, input);
+        }
+        assert_eq!(computer.here(), EVERYTHING);
+    }
+
+    #[test]
+    fn a_lock_sends_everything_to_the_helper() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let helper = computer.helper();
+        let sent = [down(A), CLICK, WHEEL, MOVE, up(A), UNCLICK];
+        for input in sent {
+            computer.put(0, Session::Locked, input);
+        }
+        assert_eq!(got(&helper), sent);
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn without_a_helper_nothing_is_pressed() {
+        for is_dropped in [false, true] {
+            let mut computer = Computer::new();
+            computer.set_session(0, Session::Locked);
+            let helper = computer.helper();
+            if is_dropped {
+                drop(helper);
+            } else {
+                computer.hands.set_helper(None);
+            }
+            for input in [down(A), CLICK, WHEEL, MOVE, up(A), UNCLICK] {
+                computer.put(0, Session::Locked, input);
+            }
+            assert_eq!(computer.here(), [MOVE]);
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_pin_goes_nowhere() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        for ms in [10_000, 11_900, 13_800] {
+            computer.put(ms, Session::Unlocked, down(ONE));
+            computer.put(ms, Session::Unlocked, up(ONE));
+        }
+        assert_eq!(computer.here(), []);
+        computer.put(15_900, Session::Unlocked, down(A));
+        computer.put_unasked(15_900, up(A));
+        assert_eq!(computer.here(), [down(A), up(A)]);
+    }
+
+    #[test]
+    fn it_starts_when_the_helper_is_gone_first() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let helper = computer.helper();
+        computer.hands.set_helper(None);
+        computer.put(100, Session::Locked, down(ONE));
+        computer.put(150, Session::Locked, up(ONE));
+        computer.put(200, Session::Locked, down(FIVE));
+        computer.put(300, Session::Unlocked, up(FIVE));
+        computer.put(400, Session::Unlocked, down(ONE));
+        computer.put(450, Session::Unlocked, up(ONE));
+        assert_eq!(computer.here(), []);
+        assert_eq!(got(&helper), []);
+    }
+
+    #[test]
+    fn clicks_end_it_after_a_second() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        computer.set_session(10_000, Session::Unlocked);
+        for input in [CLICK, UNCLICK, WHEEL] {
+            computer.put(10_900, Session::Unlocked, input);
+        }
+        assert_eq!(computer.here(), []);
+        computer.put(11_100, Session::Unlocked, CLICK);
+        computer.put_unasked(11_100, down(A));
+        assert_eq!(computer.here(), [CLICK, down(A)]);
+
+        // The wheel is like a click.
+        computer.set_session(20_000, Session::Locked);
+        computer.set_session(30_000, Session::Unlocked);
+        computer.put(31_100, Session::Unlocked, WHEEL);
+        computer.put_unasked(31_100, down(L));
+        assert_eq!(computer.here(), [WHEEL, down(L)]);
+    }
+
+    #[test]
+    fn moving_does_not_end_it() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        // The helper has not ended yet.
+        let helper = computer.helper();
+        computer.set_session(10_000, Session::Unlocked);
+        computer.put_unasked(11_500, MOVE);
+        assert_eq!(computer.here(), [MOVE]);
+        computer.put(11_600, Session::Unlocked, down(ONE));
+        assert_eq!(computer.here(), []);
+        assert_eq!(got(&helper), []);
+    }
+
+    #[test]
+    fn the_last_digit_comes_up_unseen() {
+        for has_helper in [true, false] {
+            // The user rests before letting go, or not.
+            for let_go_at in [200, 10_000] {
+                let mut computer = Computer::new();
+                computer.set_session(0, Session::Locked);
+                let helper = has_helper.then(|| computer.helper());
+                computer.put(0, Session::Locked, down(FIVE));
+                computer.hands.set_helper(None);
+                computer.set_session(100, Session::Unlocked);
+                if let_go_at > 2000 {
+                    computer.put(let_go_at, Session::Unlocked, down(A));
+                    assert_eq!(computer.here(), [down(A)]);
+                }
+                computer.put(let_go_at, Session::Unlocked, up(FIVE));
+                assert_eq!(computer.here(), []);
+                assert_eq!(helper.map(|h| got(&h).len()), has_helper.then_some(1));
+            }
+        }
+    }
+
+    /// While the helper is still there, it is the one that hears of letting go.
+    #[test]
+    fn what_the_helper_holds_is_let_go_of_there() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let helper = computer.helper();
+        computer.put(0, Session::Locked, down(SHIFT));
+        computer.put(100, Session::Unlocked, up(SHIFT));
+        assert_eq!(got(&helper), [down(SHIFT), up(SHIFT)]);
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn windows_and_l_do_not_stay_down() {
+        let pressed = || {
+            let mut computer = Computer::new();
+            computer.put_unasked(0, down(WIN));
+            computer.put_unasked(0, down(L));
+            assert_eq!(computer.here(), [down(WIN), down(L)]);
+            computer.set_session(10, Session::Locked);
+            computer
+        };
+        let let_go = |computer: &mut Computer| {
+            computer.put(20, Session::Locked, up(L));
+            computer.put(20, Session::Locked, up(WIN));
+        };
+
+        let mut computer = pressed();
+        let helper = computer.helper();
+        let_go(&mut computer);
+        assert_eq!(got(&helper), [up(L), up(WIN)]);
+        assert_eq!(computer.here(), []);
+        // Nothing is left to do.
+        computer.set_session(30, Session::Unlocked);
+        assert_eq!(computer.here(), []);
+
+        // The next helper gets them, also if it was not known that the last one is gone.
+        for is_dropped in [false, true] {
+            let mut computer = pressed();
+            if is_dropped {
+                drop(computer.helper());
+            }
+            let_go(&mut computer);
+            assert_eq!(computer.here(), []);
+            let helper = computer.helper();
+            assert_eq!(got(&helper), [up(L), up(WIN)]);
+            computer.set_session(30, Session::Unlocked);
+            assert_eq!(computer.here(), []);
+        }
+
+        // None comes.
+        let mut computer = pressed();
+        let_go(&mut computer);
+        computer.set_session(30, Session::Unlocked);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
+
+        // The same if an input tells that it is unlocked. They come before it.
+        let mut computer = pressed();
+        computer.put(20, Session::Locked, up(L));
+        computer.put(30, Session::Unlocked, up(WIN));
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
+
+        // Let go only after unlocking.
+        let mut computer = pressed();
+        computer.set_session(30, Session::Unlocked);
+        computer.put(40, Session::Unlocked, up(L));
+        computer.put(40, Session::Unlocked, up(WIN));
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
+    }
+
+    /// The helper would take it for one that was pressed there, and not let go of it.
+    #[test]
+    fn what_is_held_since_before_the_lock_is_not_pressed_there() {
+        let mut computer = Computer::new();
+        computer.put_unasked(0, down(WIN));
+        computer.set_session(10, Session::Locked);
+        let helper = computer.helper();
+        computer.put(500, Session::Locked, down(WIN));
+        assert_eq!(got(&helper), []);
+        computer.put(600, Session::Locked, up(WIN));
+        assert_eq!(got(&helper), [up(WIN)]);
+    }
+
+    #[test]
+    fn what_was_never_seen_is_only_let_go_of_while_unlocked() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let helper = computer.helper();
+        computer.put(0, Session::Locked, up(FIVE));
+        computer.put(100, Session::Unlocked, up(FIVE));
+        assert_eq!(got(&helper), []);
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn a_new_helper_knows_nothing_of_the_old_one() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let first = computer.helper();
+        computer.put(0, Session::Locked, down(A));
+        let second = computer.helper();
+        computer.put(100, Session::Locked, up(A));
+        assert_eq!(got(&first), [down(A)]);
+        assert_eq!(got(&second), []);
+        assert_eq!(computer.here(), []);
+    }
+
+    #[test]
+    fn an_unknown_session_changes_nothing() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        computer.set_session(0, Session::Unknown);
+        let helper = computer.helper();
+        computer.put(0, Session::Unknown, down(A));
+        assert_eq!(got(&helper), [down(A)]);
+        computer.set_session(100, Session::Unlocked);
+        computer.set_session(100, Session::Unknown);
+        computer.put(200, Session::Unknown, down(ONE));
+        assert_eq!(got(&helper), []);
+        assert_eq!(computer.here(), []);
+
+        // It does not lock an unlocked computer either.
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Unknown);
+        computer.put_unasked(0, down(A));
+        assert_eq!(computer.here(), [down(A)]);
+    }
+
+    #[test]
+    fn a_late_answer_does_no_harm() {
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let helper = computer.helper();
+        computer.put(10, Session::Unlocked, down(ONE));
+        computer.put(20, Session::Locked, down(FIVE));
+        computer.put(30, Session::Locked, up(ONE));
+        assert_eq!(got(&helper), [down(FIVE)]);
+        assert_eq!(computer.here(), []);
+
+        // Locked again before the user has rested: resting starts over afterwards.
+        computer.set_session(5000, Session::Unlocked);
+        computer.put(6000, Session::Unlocked, down(A));
+        assert_eq!(computer.here(), []);
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Fingers
+
+    const FIELD: Sight = Sight {
+        desk: Desk::SignIn,
+        front: Some(Program::LogonUi),
+        below: Some(Program::LogonUi),
+    };
+    const CLOCK: Sight = Sight {
+        desk: Desk::User,
+        front: Some(Program::LockApp),
+        below: Some(Program::LockApp),
+    };
+    /// A permission prompt, for example.
+    const ELSE: Sight = Sight {
+        desk: Desk::SignIn,
+        front: None,
+        below: None,
+    };
+
+    /// On a locked computer.
+    fn act(fingers: &mut Fingers, sight: Sight, input: Input) -> Act {
+        fingers.act(input, || sight, || true)
+    }
+
+    #[test]
+    fn the_field_gets_every_key() {
+        let mut fingers = Fingers::default();
+        assert!(act(&mut fingers, FIELD, down(ONE)) == Act::Tap(a_key(ONE)));
+        assert!(act(&mut fingers, FIELD, down(ONE)) == Act::Tap(a_key(ONE)));
+        for vk in MODIFIERS {
+            assert!(
+                act(&mut fingers, FIELD, down(vk)) == Act::Do(down(vk)),
+                "{vk:X}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_clock_only_gets_a_space() {
+        let mut fingers = Fingers::default();
+        assert!(act(&mut fingers, CLOCK, down(ONE)) == Act::Tap(SPACE));
+        for vk in MODIFIERS {
+            assert!(act(&mut fingers, CLOCK, down(vk)) == Act::Skip, "{vk:X}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_opened_the_field_does_not_repeat() {
+        let mut fingers = Fingers::default();
+        assert!(act(&mut fingers, CLOCK, down(ONE)) == Act::Tap(SPACE));
+        assert!(act(&mut fingers, CLOCK, down(ONE)) == Act::Skip);
+        assert!(act(&mut fingers, FIELD, down(ONE)) == Act::Skip);
+        assert!(act(&mut fingers, FIELD, up(ONE)) == Act::Skip);
+        assert!(act(&mut fingers, FIELD, down(ONE)) == Act::Tap(a_key(ONE)));
+    }
+
+    #[test]
+    fn nothing_else_gets_anything() {
+        let (logon_ui, lock_app) = (Some(Program::LogonUi), Some(Program::LockApp));
+        for (desk, front) in [
+            (Desk::SignIn, None),
+            (Desk::User, None),
+            (Desk::Other, logon_ui),
+            (Desk::Other, lock_app),
+            (Desk::SignIn, lock_app),
+            (Desk::User, logon_ui),
+        ] {
+            let below = front;
+            let sight = Sight { desk, front, below };
+            let mut fingers = Fingers::default();
+            for input in [down(ONE), down(SHIFT), CLICK, WHEEL] {
+                assert!(act(&mut fingers, sight, input) == Act::Skip, "{sight:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_needs_the_right_window_below() {
+        for right in [FIELD, CLOCK] {
+            let other = if right == FIELD { CLOCK } else { FIELD };
+            for input in [CLICK, WHEEL] {
+                let mut fingers = Fingers::default();
+                for below in [None, other.front] {
+                    let sight = Sight { below, ..right };
+                    assert!(act(&mut fingers, sight, input) == Act::Skip, "{sight:?}");
+                }
+                assert!(
+                    act(&mut fingers, right, input) == Act::Do(input),
+                    "{right:?}"
+                );
+                // The pointer alone is not enough.
+                let sight = Sight {
+                    front: None,
+                    ..right
+                };
+                assert!(act(&mut fingers, sight, input) == Act::Skip, "{sight:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn letting_go_follows_the_key() {
+        let mut fingers = Fingers::default();
+        // Held down here.
+        for (input, release) in [(down(SHIFT), up(SHIFT)), (CLICK, UNCLICK)] {
+            assert!(act(&mut fingers, FIELD, input) == Act::Do(input));
+            assert!(act(&mut fingers, ELSE, release) == Act::Do(release));
+        }
+        // Also if a repeat of it was left out.
+        assert!(act(&mut fingers, FIELD, down(SHIFT)) == Act::Do(down(SHIFT)));
+        assert!(act(&mut fingers, ELSE, down(SHIFT)) == Act::Skip);
+        assert!(act(&mut fingers, FIELD, up(SHIFT)) == Act::Do(up(SHIFT)));
+        // Tapped, opened the field, or left out.
+        for (sight, input, release) in [
+            (FIELD, down(ONE), up(ONE)),
+            (CLOCK, down(ONE), up(ONE)),
+            (ELSE, down(ONE), up(ONE)),
+            (CLOCK, down(SHIFT), up(SHIFT)),
+            (ELSE, CLICK, UNCLICK),
+        ] {
+            act(&mut fingers, sight, input);
+            assert!(act(&mut fingers, FIELD, release) == Act::Skip, "{sight:?}");
+        }
+        // Never seen here, so pressed before the computer was locked.
+        for release in [up(WIN), up(L), UNCLICK] {
+            assert!(act(&mut fingers, ELSE, release) == Act::Do(release));
+        }
+    }
+
+    #[test]
+    fn nothing_is_pressed_unless_it_is_locked() {
+        let unlocked = |fingers: &mut Fingers, input| fingers.act(input, || FIELD, || false);
+        let mut fingers = Fingers::default();
+        for input in [down(ONE), down(SHIFT), CLICK, WHEEL, MOVE, up(WIN)] {
+            assert!(unlocked(&mut fingers, input) == Act::Skip);
+        }
+        let mut fingers = Fingers::default();
+        let clock = fingers.act(down(ONE), || CLOCK, || false);
+        assert!(clock == Act::Skip);
+        for (input, release) in [(down(SHIFT), up(SHIFT)), (CLICK, UNCLICK)] {
+            assert!(act(&mut fingers, FIELD, input) == Act::Do(input));
+            assert!(unlocked(&mut fingers, release) == Act::Do(release));
+        }
+        // Moving only needs a locked session.
+        assert!(act(&mut fingers, ELSE, MOVE) == Act::Do(MOVE));
+    }
+
+    #[test]
+    fn the_lock_is_checked_last() {
+        for (sight, input) in [
+            (FIELD, down(ONE)),
+            (CLOCK, down(ONE)),
+            (FIELD, CLICK),
+            (FIELD, WHEEL),
+        ] {
+            let (has_looked, has_asked) = (Cell::new(false), Cell::new(false));
+            Fingers::default().act(
+                input,
+                || {
+                    has_looked.set(true);
+                    sight
+                },
+                || {
+                    assert!(has_looked.get());
+                    has_asked.set(true);
+                    true
+                },
+            );
+            assert!(has_asked.get());
+        }
+    }
+
+    #[test]
+    fn it_lets_go_of_everything() {
+        let mut fingers = Fingers::default();
+        for input in [down(SHIFT), CLICK, down(CTRL), up(CTRL), down(A)] {
+            act(&mut fingers, FIELD, input);
+        }
+        assert_eq!(fingers.let_go(), [up(SHIFT), UNCLICK]);
+        assert_eq!(fingers.let_go(), []);
+    }
+}

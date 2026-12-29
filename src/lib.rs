@@ -8,6 +8,7 @@ pub mod guard;
 pub mod id;
 pub mod ipc;
 pub mod layout;
+pub mod lock;
 pub mod log;
 pub mod menu;
 pub mod outbox;
