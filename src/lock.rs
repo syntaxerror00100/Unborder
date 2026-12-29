@@ -38,6 +38,10 @@ impl Held {
     fn is_modifier(self) -> bool {
         matches!(self, Self::Key(key) if is_modifier(key))
     }
+
+    fn is_windows(self) -> bool {
+        matches!(self, Self::Key(key) if is_windows(key))
+    }
 }
 
 /// What this presses or lets go of, and which of the two.
@@ -87,6 +91,8 @@ struct Press {
     here: bool,
     /// The helper that there is now has it.
     there: bool,
+    /// The L of Windows + L, so the computer locks because of it.
+    locks: bool,
 }
 
 /// Where input from other devices goes. In the background process.
@@ -98,8 +104,9 @@ pub struct Hands {
     /// through is not certain: the helper may end, and the system may say too early that the
     /// computer is unlocked. So it is sent again and again. Nothing is owed while unlocked.
     owed: Vec<Input>,
-    /// Modifiers and the left button that were just let go of on the desktop while unlocked, and
-    /// when. The computer may have been locked by then, and the desktop may not have got it.
+    /// Modifiers, the left button and the L of Windows + L that were just let go of on the desktop
+    /// while unlocked, and when. The computer may have been locked by then, and the desktop may not
+    /// have got it.
     ///
     /// Nothing else, because this is sent again. Letting go of the right button once more can open
     /// a menu, and a digit may have been typed after the lock, but before the message about it.
@@ -245,10 +252,13 @@ impl Hands {
             self.forward(input, now, here)
         };
         let at = at.unwrap_or_else(|| {
+            let is_l = matches!(what, Held::Key(key) if key.vk == 0x4C);
+            let locks = is_l && self.pressed.iter().any(|p| p.here && p.what.is_windows());
             self.pressed.push(Press {
                 what,
                 here: false,
                 there: false,
+                locks,
             });
             self.pressed.len() - 1
         });
@@ -274,7 +284,7 @@ impl Hands {
         if press.here {
             if self.state != State::Unlocked {
                 self.owed.push(input);
-            } else if what.is_modifier() || what == Held::Button(Button::Left) {
+            } else if what.is_modifier() || what == Held::Button(Button::Left) || press.locks {
                 // Only the latest time of each, and only for a while, so that this never grows.
                 self.released
                     .retain(|&(other, at)| other != what && now.duration_since(at) <= LOCK_NEWS);
@@ -350,7 +360,11 @@ pub const SPACE: Key = Key {
 
 /// Shift, Ctrl, Alt and Windows, also the left and right ones.
 fn is_modifier(key: Key) -> bool {
-    matches!(key.vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+    is_windows(key) || matches!(key.vk, 0x10..=0x12 | 0xA0..=0xA5)
+}
+
+fn is_windows(key: Key) -> bool {
+    matches!(key.vk, 0x5B | 0x5C)
 }
 
 /// What the helper has made of something that the user is holding down.
@@ -958,14 +972,14 @@ mod tests {
 
         let mut computer = let_go_and_locked(300);
         let helper = computer.helper();
-        assert_eq!(got(&helper), [up(WIN)]);
+        assert_eq!(got(&helper), [up(L), up(WIN)]);
         computer.set_session(500, Session::Unlocked);
-        assert_eq!(computer.here(), [up(WIN)]);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
 
         // No helper comes.
         let mut computer = let_go_and_locked(300);
         computer.set_session(500, Session::Unlocked);
-        assert_eq!(computer.here(), [up(WIN)]);
+        assert_eq!(computer.here(), [up(L), up(WIN)]);
 
         // Long enough before.
         let mut computer = let_go_and_locked(2100);
@@ -999,6 +1013,43 @@ mod tests {
         assert_eq!(got(&helper), expected);
         computer.set_session(200, Session::Unlocked);
         assert_eq!(computer.here(), expected);
+    }
+
+    /// Any other L may belong to a password, typed after the lock, but before the message about it.
+    #[test]
+    fn an_l_is_only_let_go_of_again_if_it_has_locked_the_computer() {
+        let owed_after = |inputs: &[Input]| {
+            let mut computer = Computer::new();
+            for &input in inputs {
+                computer.put_unasked(0, input);
+            }
+            computer.set_session(100, Session::Locked);
+            got(&computer.helper())
+        };
+        const RIGHT_WIN: u16 = 0x5C;
+        for win in [WIN, RIGHT_WIN] {
+            let locks = [down(win), down(L), up(win), up(L)];
+            assert_eq!(owed_after(&locks), [up(win), up(L)]);
+            assert_eq!(owed_after(&[down(win), down(L), down(L), up(L)]), [up(L)]);
+            // The Windows key was let go of before it, or came after it.
+            assert_eq!(owed_after(&[down(win), up(win), down(L), up(L)]), [up(win)]);
+            assert_eq!(owed_after(&[down(L), down(win), up(L), up(win)]), [up(win)]);
+            // Another key.
+            assert_eq!(owed_after(&[down(win), down(FIVE), up(FIVE)]), []);
+        }
+        assert_eq!(owed_after(&[down(CTRL), down(L), up(L)]), []);
+
+        // Only the helper has that Windows key.
+        let mut computer = Computer::new();
+        computer.set_session(0, Session::Locked);
+        let _first = computer.helper();
+        computer.put(0, Session::Locked, down(WIN));
+        computer.set_session(100, Session::Unlocked);
+        computer.put(1200, Session::Unlocked, WHEEL);
+        computer.put_unasked(1300, down(L));
+        computer.put_unasked(1300, up(L));
+        computer.set_session(1400, Session::Locked);
+        assert_eq!(got(&computer.helper()), []);
     }
 
     #[test]

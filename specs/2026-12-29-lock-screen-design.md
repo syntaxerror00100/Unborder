@@ -133,6 +133,10 @@ Letting go follows the key. What was pressed on the desktop is let go of there, 
 What was left out or went to the helper is never let go of on the desktop: the last digit of a PIN usually
 comes up only after Windows has unlocked, and programs there could see which one it was.
 
+The message about locking comes a moment later than the lock, and what is let go of in between is lost. So
+Shift, Ctrl, Alt, Windows, the left button and the L of Windows + L are let go of once more then. No other
+key, because it may already be one of the PIN.
+
 *Just unlocked* begins whenever the computer is not locked any more, whoever has unlocked it. For keys, it
 ends when none has come for two seconds. For buttons and the wheel, it ends after one second, and the first
 of them then ends it for keys, too. Windows accepts many PINs without Enter, so the Enter that follows would
