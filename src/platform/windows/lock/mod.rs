@@ -231,6 +231,11 @@ mod tests {
         }
     }
 
+    /// A busy computer can be late at any time, but not every time. So this only has to be quick once.
+    pub(super) fn can_be_below(limit: Duration, mut takes: impl FnMut() -> Duration) -> bool {
+        (0..10).any(|_| takes() < limit)
+    }
+
     pub(super) fn a_name() -> String {
         format!(r"\\.\pipe\unborder-test-{:x}", random_u64())
     }

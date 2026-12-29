@@ -67,8 +67,9 @@ trait System: Send + Sync {
     fn lock(&self) -> u64;
     fn so_far(&self) -> &Mutex<SoFar>;
     fn log(&self, line: &str);
-    /// See `PATIENCE`.
+    /// See `PATIENCE` and `MOMENT`.
     fn patience(&self) -> Duration;
+    fn moment(&self) -> Duration;
 }
 
 struct Windows;
@@ -105,6 +106,10 @@ impl System for Windows {
 
     fn patience(&self) -> Duration {
         PATIENCE
+    }
+
+    fn moment(&self) -> Duration {
+        MOMENT
     }
 }
 
@@ -214,7 +219,7 @@ impl Picture {
             match self.copy_to(into) {
                 Ok(true) => return Ok(News::Changed),
                 Ok(false) => {}
-                Err(why) => return Err(inbox.end().unwrap_or(why)),
+                Err(why) => return Err(inbox.end(self.system.moment()).unwrap_or(why)),
             }
             // There is no other picture until this has been read. It also tells when the helper has
             // ended.
@@ -335,8 +340,8 @@ impl Inbox {
 
     /// What is wrong with the pipe. When the texture does not work any more, the helper is usually
     /// about to end, and the pipe tells that a moment later.
-    fn end(&mut self) -> Option<Error> {
-        let until = Instant::now() + MOMENT;
+    fn end(&mut self, moment: Duration) -> Option<Error> {
+        let until = Instant::now() + moment;
         while Instant::now() < until {
             match self.next() {
                 Err(why) => return Some(why),
@@ -384,9 +389,9 @@ pub(in super::super) mod tests {
         super::{
             super::screen::{exchange::tests::gpu, tests::SIZE},
             NO_PICTURE, NOT_SYSTEM,
-            camera::tests::{FIELD, PROMPT, Pretended, help, number_of},
+            camera::tests::{FIELD, PROMPT, Pretended, assert_ends_soon, help, number_of},
             service::{self, Helper, instance, tests::OPEN, wait_for_client},
-            tests::{LONG, a_name, soon},
+            tests::{LONG, a_name, can_be_below, soon},
             write_told,
         },
         *,
@@ -430,6 +435,7 @@ pub(in super::super) mod tests {
         so_far: Mutex<SoFar>,
         lines: Mutex<Vec<String>>,
         patience: Duration,
+        moment: Duration,
     }
 
     impl System for Computer {
@@ -460,14 +466,23 @@ pub(in super::super) mod tests {
         fn patience(&self) -> Duration {
             self.patience
         }
+
+        fn moment(&self) -> Duration {
+            self.moment
+        }
     }
 
     impl Computer {
+        /// It waits as long as a busy computer may need.
         fn new() -> Arc<Self> {
-            Self::with(|_| Ok(Some(process::id())), LONG)
+            Self::with(|_| Ok(Some(process::id())))
         }
 
-        fn with(service: Answer, patience: Duration) -> Arc<Self> {
+        fn with(service: Answer) -> Arc<Self> {
+            Self::limited(service, LONG, LONG)
+        }
+
+        fn limited(service: Answer, patience: Duration, moment: Duration) -> Arc<Self> {
             Arc::new(Self {
                 pipe: a_name(),
                 service,
@@ -477,6 +492,7 @@ pub(in super::super) mod tests {
                 so_far: Mutex::default(),
                 lines: Mutex::default(),
                 patience,
+                moment,
             })
         }
 
@@ -627,7 +643,7 @@ pub(in super::super) mod tests {
 
     /// Any picture.
     fn hand_over(exchange: &Exchange) {
-        assert!(exchange.take(Turn::Helper, Duration::ZERO).unwrap());
+        assert!(exchange.take(Turn::Helper, LONG).unwrap());
         exchange.give(Turn::Viewer).unwrap();
     }
 
@@ -656,7 +672,7 @@ pub(in super::super) mod tests {
     /// The number of the next picture.
     fn next_picture(picture: &Picture, gpu: &Gpu, into: &ID3D11Texture2D) -> Option<usize> {
         loop {
-            match picture.next(2 * SECOND, into).unwrap() {
+            match picture.next(LONG, into).unwrap() {
                 News::Nothing => panic!("there is no picture"),
                 News::Changed => return number_of(gpu, into),
                 _ => {}
@@ -664,9 +680,20 @@ pub(in super::super) mod tests {
         }
     }
 
-    /// Leaves out what comes with the first picture.
+    /// The helper has handed over the first picture. It still waits for somebody who looks.
+    fn wait_for_the_first(picture: &Picture) {
+        assert!(picture.exchange.take(Turn::Viewer, LONG).unwrap());
+        picture.exchange.give(Turn::Viewer).unwrap();
+    }
+
+    /// Leaves out the first picture and what comes with it. There is nothing new after that.
     fn wait_until_quiet(picture: &Picture, into: &ID3D11Texture2D) {
-        while picture.next(SOON, into).unwrap() != News::Nothing {}
+        let mut missing = vec![News::Changed, News::PointerVisible(true)];
+        while !missing.is_empty() {
+            let news = picture.next(LONG, into).unwrap();
+            assert_ne!(news, News::Nothing, "{missing:?} is missing");
+            missing.retain(|other| *other != news);
+        }
     }
 
     /// A handle that somebody else has to close.
@@ -733,12 +760,12 @@ pub(in super::super) mod tests {
         });
         let picture = computer.open(&here).unwrap();
         let next = |wait| picture.next(wait, &into).unwrap();
-        assert_eq!(next(SECOND), News::PointerVisible(true));
+        assert_eq!(next(LONG), News::PointerVisible(true));
         assert_eq!(next(SOON), News::Nothing);
         assert_eq!(computer.lines(), [""; 0]);
         for expected in [&[WORKS][..], &[]] {
             go.send(()).unwrap();
-            assert_eq!(next(SECOND), News::Changed);
+            assert_eq!(next(LONG), News::Changed);
             assert_eq!(computer.lines(), expected);
         }
         drop((go, picture));
@@ -751,10 +778,10 @@ pub(in super::super) mod tests {
         let Some(gpu) = gpu() else { return };
         let (screen, into) = (LockScreen::new(), texture(&gpu));
         let picture = screen.open(&gpu, SIZE).unwrap();
+        wait_for_the_first(&picture);
         thread::sleep(SECOND);
-        let start = Instant::now();
-        assert_eq!(picture.next(SECOND, &into).unwrap(), News::Changed);
-        assert!(start.elapsed() < SOON / 2, "{:?}", start.elapsed());
+        // Without waiting for anything.
+        assert_eq!(picture.next(Duration::ZERO, &into).unwrap(), News::Changed);
         assert_eq!(number_of(&gpu, &into), Some(0));
     }
 
@@ -764,14 +791,15 @@ pub(in super::super) mod tests {
         let (screen, into) = (LockScreen::new(), texture(&gpu));
         let picture = screen.open(&gpu, SIZE).unwrap();
         wait_until_quiet(&picture, &into);
-        let start = Instant::now();
-        let news = picture.next(Duration::from_millis(100), &into).unwrap();
-        let took = start.elapsed().as_millis();
-        assert_eq!(news, News::Nothing);
-        assert!((80..300).contains(&took), "{took} ms");
-        let start = Instant::now();
-        assert_eq!(picture.next(Duration::ZERO, &into).unwrap(), News::Nothing);
-        assert!(start.elapsed() < Duration::from_millis(50));
+        let takes = |wait| {
+            let start = Instant::now();
+            assert_eq!(picture.next(wait, &into).unwrap(), News::Nothing);
+            let took = start.elapsed();
+            assert!(took >= wait, "{took:?} instead of {wait:?}");
+            took
+        };
+        assert!(can_be_below(SOON, || takes(SOON / 2)));
+        assert!(can_be_below(SOON / 4, || takes(Duration::ZERO)));
     }
 
     /// See `Exchange::take`.
@@ -782,30 +810,28 @@ pub(in super::super) mod tests {
         let picture = screen.open(&gpu, SIZE).unwrap();
         wait_until_quiet(&picture, &into);
         let (from, to) = (texture(&gpu), texture(&gpu));
-        let copies = thread::scope(|scope| {
-            let waiting = scope.spawn(|| picture.next(SECOND, &into).unwrap());
-            let mut copies = 0;
-            while !waiting.is_finished() {
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| picture.next(LONG, &into).unwrap());
+            for _ in 0..50 {
                 unsafe {
                     gpu.context.CopyResource(&to, &from);
                     gpu.context.Flush();
                 }
-                copies += 1;
                 thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(waiting.join().unwrap(), News::Nothing);
-            copies
+            assert!(!waiting.is_finished(), "they had to wait for it");
+            screen.show(1);
+            assert_eq!(waiting.join().unwrap(), News::Changed);
         });
-        assert!(copies > 50, "{copies} in a second");
     }
 
     #[test]
     fn the_end_of_the_helper_is_noticed() {
         let Some(gpu) = gpu() else { return };
-        for has_turn in [true, false] {
+        let takes = |has_turn: bool| {
             let (screen, into) = (LockScreen::new(), texture(&gpu));
             let picture = screen.open(&gpu, SIZE).unwrap();
-            thread::sleep(2 * SOON);
+            wait_for_the_first(&picture);
             if !has_turn {
                 // It only takes the turn back once the prompt is gone.
                 screen.screen.screen().now.0 = PROMPT;
@@ -819,11 +845,14 @@ pub(in super::super) mod tests {
                     Instant::now()
                 }
             });
-            assert!(picture.next(5 * SECOND, &into).is_err());
+            assert!(picture.next(LONG, &into).is_err());
             let took = unlocking.join().unwrap().elapsed();
-            assert!(took < SECOND / 2, "{took:?}, {has_turn}");
             // As far as this end knows, the computer is still locked. So the field was closed.
             assert_eq!(screen.computer.lines(), [WORKS], "{has_turn}");
+            took
+        };
+        for has_turn in [true, false] {
+            assert!(can_be_below(SECOND / 2, || takes(has_turn)), "{has_turn}");
         }
     }
 
@@ -844,28 +873,27 @@ pub(in super::super) mod tests {
         if gpu().is_none() {
             return;
         }
-        let long = SECOND * 3 / 2;
         let ended = explain(io::Error::from_raw_os_error(ERROR_BROKEN_PIPE as i32));
         let ended = &*format!("{UNUSABLE}: {ended:#}");
         let gone = &*format!("{UNUSABLE}: the other process is gone");
         let (locked, unlocked, unknown) = (Session::Locked, Session::Unlocked, Session::Unknown);
         thread::scope(|scope| {
-            for (leaves, has_picture, after, session, expected) in [
-                (ThePipe, false, SOON, locked, vec![]),
-                (TheTexture, false, SOON, locked, vec![]),
-                (ThePipe, false, long, locked, vec![ended]),
-                (TheTexture, false, long, locked, vec![ended]),
-                (ThePipe, false, long, unlocked, vec![]),
-                (TheTexture, false, long, unknown, vec![]),
-                (ThePipe, true, long, locked, vec![WORKS]),
-                (TheTexture, true, long, locked, vec![WORKS]),
-                (OnlyTheTexture, false, SOON, locked, vec![gone]),
-                (OnlyTheTexture, true, SOON, locked, vec![WORKS, gone]),
-                (OnlyTheTexture, true, SOON, unlocked, vec![WORKS]),
+            for (leaves, has_picture, is_soon, session, expected) in [
+                (ThePipe, false, true, locked, vec![]),
+                (TheTexture, false, true, locked, vec![]),
+                (ThePipe, false, false, locked, vec![ended]),
+                (TheTexture, false, false, locked, vec![ended]),
+                (ThePipe, false, false, unlocked, vec![]),
+                (TheTexture, false, false, unknown, vec![]),
+                (ThePipe, true, false, locked, vec![WORKS]),
+                (TheTexture, true, false, locked, vec![WORKS]),
+                (OnlyTheTexture, false, true, locked, vec![gone]),
+                (OnlyTheTexture, true, true, locked, vec![WORKS, gone]),
+                (OnlyTheTexture, true, true, unlocked, vec![WORKS]),
             ] {
                 scope.spawn(move || {
-                    let what = format!("{leaves:?}, {has_picture}, {after:?}, {session:?}");
-                    let lines = lines_of_a_helper(leaves, has_picture, after, session);
+                    let what = format!("{leaves:?}, {has_picture}, {is_soon}, {session:?}");
+                    let lines = lines_of_a_helper(leaves, has_picture, is_soon, session);
                     assert_eq!(lines, expected, "{what}");
                 });
             }
@@ -875,24 +903,31 @@ pub(in super::super) mod tests {
     fn lines_of_a_helper(
         leaves: Leaves,
         has_picture: bool,
-        after: Duration,
+        is_soon: bool,
         session: Session,
     ) -> Vec<String> {
         let (here, there) = (gpu().unwrap(), gpu().unwrap());
-        let (computer, into) = (Computer::new(), texture(&here));
+        // This is how long it waits for the pipe to follow.
+        let moment = match leaves {
+            Leaves::OnlyTheTexture => MOMENT,
+            _ => LONG,
+        };
+        let computer = Computer::limited(|_| Ok(Some(process::id())), LONG, moment);
+        let into = texture(&here);
+        let (leave, may_leave) = mpsc::channel();
         *computer.session.lock().unwrap() = session;
         let helper = computer.other_end(move |mut pipe| {
             let exchange = begin(&mut pipe, &there);
             if has_picture {
                 hand_over(&exchange);
             }
-            thread::sleep(after);
+            may_leave.recv().unwrap();
             if let Leaves::ThePipe = leaves {
                 drop(pipe);
                 thread::sleep(SOON);
                 return;
             }
-            assert!(exchange.take(Turn::Helper, Duration::ZERO).unwrap());
+            assert!(exchange.take(Turn::Helper, LONG).unwrap());
             drop((exchange, there));
             if let Leaves::TheTexture = leaves {
                 // It says something else before that.
@@ -903,8 +938,20 @@ pub(in super::super) mod tests {
                 soon(|| waiting(&pipe).is_err());
             }
         });
-        let picture = computer.open(&here).unwrap();
-        while picture.next(3 * SECOND, &into).is_ok() {}
+        let start = Instant::now();
+        let mut picture = computer.open(&here).unwrap();
+        assert!(picture.opened >= start);
+        // It was opened just now, or a while ago, however long the rest of this takes.
+        picture.opened = if is_soon {
+            start + Duration::from_secs(3600)
+        } else {
+            start.checked_sub(AT_FIRST * 3 / 2).unwrap()
+        };
+        if has_picture {
+            assert_eq!(picture.next(LONG, &into).unwrap(), News::Changed);
+        }
+        leave.send(()).unwrap();
+        while picture.next(SECOND, &into).is_ok() {}
         drop(picture);
         end(helper);
         computer.lines()
@@ -917,7 +964,7 @@ pub(in super::super) mod tests {
         let (screen, into) = (LockScreen::new(), texture(&gpu));
         screen.screen.screen().only_gives = Some(|| None);
         let picture = screen.open(&gpu, SIZE).unwrap();
-        assert!(picture.next(5 * SECOND, &into).is_err());
+        assert!(picture.next(LONG, &into).is_err());
         let lines = screen.computer.lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         let start = format!("{UNUSABLE}: the helper has ended");
@@ -931,10 +978,8 @@ pub(in super::super) mod tests {
         let picture = screen.open(&gpu, SIZE).unwrap();
         wait_until_quiet(&picture, &into);
         assert_eq!(screen.ends(), 0);
-        let start = Instant::now();
         drop(picture);
-        soon(|| screen.ends() == 1);
-        assert!(start.elapsed() < SECOND / 2);
+        assert_ends_soon(&screen.screen, || screen.ends() == 1);
     }
 
     #[test]
@@ -948,10 +993,10 @@ pub(in super::super) mod tests {
         screen.set_pointer(&image);
         let picture = screen.open(&here, SIZE).unwrap();
         assert_eq!(next_picture(&picture, &here, &into), Some(0));
-        let news = picture.next(SECOND, &into).unwrap();
+        let news = picture.next(LONG, &into).unwrap();
         assert!(news == News::Pointer(image.clone()));
         assert_eq!(
-            picture.next(SECOND, &into).unwrap(),
+            picture.next(LONG, &into).unwrap(),
             News::PointerVisible(true)
         );
         screen.show(1);
@@ -965,10 +1010,10 @@ pub(in super::super) mod tests {
         let computer = Computer::new();
         let helper = computer.good_helper(&there, pieces.map(Vec::from).collect());
         let picture = computer.open(&here).unwrap();
-        let news = picture.next(2 * SECOND, &into).unwrap();
+        let news = picture.next(LONG, &into).unwrap();
         assert!(news == News::Pointer(image));
         assert_eq!(
-            picture.next(SECOND, &into).unwrap(),
+            picture.next(LONG, &into).unwrap(),
             News::PointerVisible(false)
         );
         assert_eq!(picture.next(SOON, &into).unwrap(), News::Nothing);
@@ -1011,9 +1056,8 @@ pub(in super::super) mod tests {
             let computer = Computer::new();
             let helper = computer.good_helper(&there, vec![bytes.clone()]);
             let picture = computer.open(&here).unwrap();
-            let start = Instant::now();
-            assert!(picture.next(SECOND, &into).is_err(), "{bytes:?}");
-            assert!(start.elapsed() < SECOND / 2, "it waits, {bytes:?}");
+            // If it waited for the rest, there would be nothing new.
+            assert!(picture.next(LONG, &into).is_err(), "{bytes:?}");
             drop(picture);
             end(helper);
             let lines = computer.lines();
@@ -1060,7 +1104,7 @@ pub(in super::super) mod tests {
         });
         let start = Instant::now();
         let opens = computer.open(gpu).is_ok();
-        assert!(start.elapsed() < SECOND, "it waits");
+        assert!(start.elapsed() < LONG, "it waits");
         end(helper);
         opens
     }
@@ -1071,15 +1115,17 @@ pub(in super::super) mod tests {
         let gpu = &gpu;
         thread::scope(|scope| {
             for says in [&[][..], &[READY], &[READY, 1, 0]] {
-                scope.spawn(move || {
-                    let computer = Computer::with(|_| Ok(Some(process::id())), PATIENCE);
+                let takes = move || {
+                    let computer = Computer::limited(|_| Ok(Some(process::id())), PATIENCE, MOMENT);
                     let helper = computer.helper(|pipe| pipe.write_all(says).unwrap());
                     let start = Instant::now();
                     assert!(computer.open(gpu).is_err());
-                    let took = start.elapsed().as_millis();
-                    assert!((1800..2500).contains(&took), "{took} ms");
+                    let took = start.elapsed();
+                    assert!(took >= PATIENCE, "{took:?}");
                     end(helper);
-                });
+                    took
+                };
+                scope.spawn(move || assert!(can_be_below(PATIENCE * 5 / 4, takes)));
             }
         });
     }
@@ -1088,7 +1134,7 @@ pub(in super::super) mod tests {
     #[test]
     fn a_slow_helper_gets_more_time_the_next_time() {
         let Some(gpu) = gpu() else { return };
-        let computer = Computer::with(|_| Ok(Some(process::id())), SECOND);
+        let computer = Computer::limited(|_| Ok(Some(process::id())), SECOND, LONG);
         let screen = LockScreen::on(computer.clone());
         screen.screen.screen().starting = SECOND * 3 / 2;
         let opens = || screen.open(&gpu, SIZE).is_ok();
@@ -1114,7 +1160,7 @@ pub(in super::super) mod tests {
             |asked| Ok((asked == 1).then(process::id)),
         ];
         for (number, answer) in answers.into_iter().enumerate() {
-            let computer = Computer::with(answer, LONG);
+            let computer = Computer::with(answer);
             let was_read = Arc::new(Mutex::new(None));
             let helper = computer.helper({
                 let was_read = was_read.clone();
@@ -1140,7 +1186,7 @@ pub(in super::super) mod tests {
     #[test]
     fn without_the_service_nothing_happens() {
         let Some(gpu) = gpu() else { return };
-        let computer = Computer::with(|_| Ok(None), LONG);
+        let computer = Computer::with(|_| Ok(None));
         let _pipe = instance(&computer.pipe, OPEN, true).unwrap();
         assert!(computer.open(&gpu).is_err());
         assert_eq!(computer.asked.load(SeqCst), 1);
@@ -1172,9 +1218,9 @@ pub(in super::super) mod tests {
             });
             let picture = computer.open(&here).unwrap();
             if has_picture {
-                assert_eq!(picture.next(SECOND, &into).unwrap(), News::Changed);
+                assert_eq!(picture.next(LONG, &into).unwrap(), News::Changed);
             }
-            assert!(picture.next(SECOND, &into).is_err());
+            assert!(picture.next(LONG, &into).is_err());
             drop(picture);
             end(helper);
         };

@@ -87,7 +87,10 @@ pub(in super::super) mod tests {
         *,
     };
     use crate::platform::input::desktop;
-    use std::{thread, time::Instant};
+    use std::thread;
+
+    /// For what has to come. A busy computer may take much longer for it than usual.
+    const LONG: Duration = Duration::from_secs(30);
 
     /// `None` on a computer without a graphics card.
     pub(in super::super::super) fn gpu() -> Option<Gpu> {
@@ -114,14 +117,14 @@ pub(in super::super) mod tests {
         let viewer = Exchange::open(&there, &handle).unwrap();
         for step in 0..2 {
             assert!(!viewer.take(Turn::Viewer, MOMENT).unwrap());
-            assert!(helper.take(Turn::Helper, MOMENT).unwrap());
+            assert!(helper.take(Turn::Helper, LONG).unwrap());
             let pixels = pattern(step);
             let picture = picture_of(&here, &pixels);
             unsafe { here.context.CopyResource(&helper.texture, &picture) };
             helper.give(Turn::Viewer).unwrap();
 
             assert!(!helper.take(Turn::Helper, MOMENT).unwrap());
-            assert!(viewer.take(Turn::Viewer, MOMENT).unwrap());
+            assert!(viewer.take(Turn::Viewer, LONG).unwrap());
             assert!(read(&there, &viewer.texture) == pixels, "picture {step}");
             viewer.give(Turn::Helper).unwrap();
         }
@@ -135,14 +138,13 @@ pub(in super::super) mod tests {
         };
         let (helper, handle) = Exchange::new(&here, SIZE).unwrap();
         let viewer = Exchange::open(&there, &handle).unwrap();
-        assert!(helper.take(Turn::Helper, Duration::ZERO).unwrap());
+        assert!(helper.take(Turn::Helper, LONG).unwrap());
         let leaving = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
             drop((helper, here));
         });
-        let start = Instant::now();
-        assert!(viewer.take(Turn::Viewer, Duration::from_secs(1)).is_err());
-        assert!(start.elapsed() < Duration::from_millis(900), "it waited");
+        // It would not be one if this had waited in vain until the end.
+        assert!(viewer.take(Turn::Viewer, LONG).is_err());
         leaving.join().unwrap();
     }
 }

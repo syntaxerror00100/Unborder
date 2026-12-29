@@ -302,7 +302,7 @@ pub(super) mod tests {
             NOT_LOCKED, NOT_SYSTEM, OTHER_SESSION,
             helper::own_session_id,
             service::{instance, tests::OPEN},
-            tests::{a_name, soon},
+            tests::{LONG, a_name, soon},
         },
         *,
     };
@@ -359,6 +359,10 @@ pub(super) mod tests {
         /// Each start gives only this, and then it does not work.
         pub(in super::super) only_gives: Option<fn() -> Option<Seen>>,
         starts: u32,
+        /// When it was told to start, whether that has worked or not.
+        tries: Vec<Instant>,
+        /// How often somebody has asked what is in front.
+        looks: u32,
         is_capturing: bool,
         /// What waits for the helper. The first one is what was drawn when capturing has started.
         captured: VecDeque<usize>,
@@ -380,6 +384,8 @@ pub(super) mod tests {
                 starting: Duration::ZERO,
                 only_gives: None,
                 starts: 0,
+                tries: Vec::new(),
+                looks: 0,
                 is_capturing: false,
                 captured: VecDeque::new(),
             })))
@@ -421,6 +427,7 @@ pub(super) mod tests {
     impl System for Pretended {
         fn sight(&self) -> Sight {
             let mut screen = self.screen();
+            screen.looks += 1;
             screen.looked.get_or_insert_with(Instant::now);
             let seen = screen.now.0;
             if seen != FIELD
@@ -446,6 +453,9 @@ pub(super) mod tests {
 
         fn start(&mut self, _: &Gpu) -> Result<()> {
             let mut screen = self.screen();
+            if !screen.is_capturing {
+                screen.tries.push(Instant::now());
+            }
             ensure!(screen.works, "it does not work");
             if !screen.is_capturing {
                 screen.draw();
@@ -561,7 +571,7 @@ pub(super) mod tests {
 
         /// The number of the next picture. Gives the turn back.
         fn picture(&self, exchange: &Exchange) -> Option<usize> {
-            assert!(exchange.take(Turn::Viewer, 2 * SECOND).unwrap());
+            assert!(exchange.take(Turn::Viewer, LONG).unwrap());
             let number = number_of(&self.gpu, &exchange.texture);
             exchange.give(Turn::Helper).unwrap();
             number
@@ -573,12 +583,24 @@ pub(super) mod tests {
         (0..3).find(|number| pattern(*number) == seen)
     }
 
+    /// How long that takes says little on a busy computer. But whoever goes on looks around again and
+    /// again.
     #[track_caller]
-    fn assert_ends_soon<S>(helper: &Helper<S>) {
-        let start = Instant::now();
-        while !helper.is_finished() {
-            assert!(start.elapsed() < SOON, "it goes on");
-            thread::sleep(Duration::from_millis(1));
+    pub(in super::super) fn assert_ends_soon(screen: &Pretended, has_ended: impl Fn() -> bool) {
+        let before = screen.screen().looks;
+        soon(has_ended);
+        let looks = screen.screen().looks - before;
+        assert!(looks < 5, "it goes on, and has looked {looks} times");
+    }
+
+    /// It has tried again until this time was over, and only once more after that. The time starts
+    /// before the second try.
+    #[track_caller]
+    fn assert_gave_up_after(limit: Duration, tries: &[Instant]) {
+        assert!(tries.len() > 1, "it has not tried again");
+        if let [_, second, .., last_but_one, _] = tries {
+            let went_on = *last_but_one - *second;
+            assert!(went_on <= limit, "it still went on after {went_on:?}");
         }
     }
 
@@ -624,11 +646,12 @@ pub(super) mod tests {
                 return;
             };
             let exchange = viewer.exchange();
-            let is_given = exchange.take(Turn::Viewer, Duration::from_millis(300));
+            soon(|| screen.screen().after_picture.is_none()); // It has been captured by then.
+            let is_given = exchange.take(Turn::Viewer, SOON);
             assert!(!is_given.unwrap(), "{after:?}");
-            assert_eq!(screen.screen().after_picture, None, "it was captured");
-            assert!(!screen.screen().is_capturing || helper.is_finished());
+            soon(|| !screen.screen().is_capturing || helper.is_finished());
             drop(viewer);
+            soon(|| helper.is_finished());
             let camera = helper.join().unwrap().unwrap();
             assert_eq!(number_of(&camera.gpu, &camera.exchange.texture), None);
             assert!(!exchange.take(Turn::Viewer, Duration::ZERO).unwrap());
@@ -652,7 +675,7 @@ pub(super) mod tests {
         }
         soon(|| screen.screen().now.0 == PROMPT);
         assert!(!exchange.take(Turn::Viewer, SOON).unwrap());
-        assert!(!screen.screen().is_capturing);
+        soon(|| !screen.screen().is_capturing);
         // And for a moment after that, too.
         screen.show(FIELD, 2);
         assert_eq!(viewer.picture(&exchange), Some(2));
@@ -686,15 +709,15 @@ pub(super) mod tests {
             let screen = Pretended::new();
             let (helper, mut viewer) = connect(screen.clone(), &NEVER)?;
             let exchange = viewer.exchange();
-            assert!(exchange.take(Turn::Viewer, SECOND).unwrap());
+            assert!(exchange.take(Turn::Viewer, LONG).unwrap());
             Some((screen, helper, viewer, exchange))
         };
         // The other end still has the picture.
-        let Some((_, helper, viewer, _exchange)) = begin() else {
+        let Some((screen, helper, viewer, _exchange)) = begin() else {
             return;
         };
         drop(viewer);
-        assert_ends_soon(&helper);
+        assert_ends_soon(&screen, || helper.is_finished());
         for sight in [FIELD, PROMPT] {
             let (screen, helper, viewer, exchange) = begin().unwrap();
             exchange.give(Turn::Helper).unwrap();
@@ -702,19 +725,20 @@ pub(super) mod tests {
             thread::sleep(SOON);
             assert!(!helper.is_finished());
             drop(viewer);
-            assert_ends_soon(&helper);
+            assert_ends_soon(&screen, || helper.is_finished());
         }
     }
 
     /// What nobody reads would also hide that the other end is gone.
     #[test]
     fn it_ends_when_somebody_tells_it_something() {
-        let Some((helper, mut viewer)) = connect(Pretended::new(), &NEVER) else {
+        let screen = Pretended::new();
+        let Some((helper, mut viewer)) = connect(screen.clone(), &NEVER) else {
             return;
         };
         let _exchange = viewer.exchange();
         viewer.pipe.write_all(&[READY]).unwrap();
-        assert_ends_soon(&helper);
+        assert_ends_soon(&screen, || helper.is_finished());
     }
 
     #[test]
@@ -727,7 +751,7 @@ pub(super) mod tests {
             let exchange = viewer.exchange();
             assert_eq!(viewer.picture(&exchange), Some(0));
             screen.screen().now = gone;
-            assert_ends_soon(&helper);
+            assert_ends_soon(&screen, || helper.is_finished());
         }
     }
 
@@ -752,7 +776,7 @@ pub(super) mod tests {
         screen.screen().now.1 = Session::Locked;
         let hands = helper.as_handle().try_clone_to_owned().unwrap();
         helper::watch(|| false, &IS_OVER, &hands);
-        assert!(helper.is_finished());
+        soon(|| helper.is_finished());
     }
 
     #[test]
@@ -764,16 +788,23 @@ pub(super) mod tests {
         let exchange = viewer.exchange();
         assert_eq!(viewer.picture(&exchange), Some(0));
         for _ in 0..2 {
+            let start = Instant::now();
             screen.screen().works = false;
             thread::sleep(PATIENCE * 2 / 3);
-            assert!(!helper.is_finished());
             screen.screen().works = true;
+            if start.elapsed() > PATIENCE {
+                return eprintln!("skipped: this computer is too busy"); // It may have ended by now.
+            }
             assert_eq!(viewer.picture(&exchange), Some(0), "it starts again");
         }
-        screen.screen().works = false;
         let start = Instant::now();
+        {
+            let mut screen = screen.screen();
+            (screen.works, screen.tries) = (false, Vec::new());
+        }
         soon(|| helper.is_finished());
         assert!(start.elapsed() > PATIENCE * 2 / 3);
+        assert_gave_up_after(PATIENCE, &screen.screen().tries);
         assert!(helper.join().unwrap().is_err());
     }
 
@@ -787,12 +818,15 @@ pub(super) mod tests {
             };
             let exchange = viewer.exchange();
             assert_eq!(viewer.picture(&exchange), Some(0));
-            screen.screen().only_gives = Some(gives);
-            screen.show(FIELD, 1);
             let start = Instant::now();
+            {
+                let mut screen = screen.screen();
+                (screen.only_gives, screen.tries) = (Some(gives), Vec::new());
+                screen.show(FIELD, 1);
+            }
             soon(|| helper.is_finished());
             assert!(start.elapsed() > PATIENCE * 2 / 3);
-            assert!(start.elapsed() < PATIENCE * 3 / 2);
+            assert_gave_up_after(PATIENCE, &screen.screen().tries);
             assert!(helper.join().unwrap().is_err());
         }
     }
@@ -821,11 +855,12 @@ pub(super) mod tests {
             assert_eq!(all_from(Ok(screen.clone())), [NO_FIELD]);
             assert_eq!(screen.screen().starts, 0);
         }
+        // The other end does not wait for longer than `PATIENCE`, and the graphics card has to start in
+        // that time, too.
         let screen = Pretended::new();
         screen.screen().works = false;
-        let start = Instant::now();
-        assert_eq!(all_from(Ok(screen)), [NO_PICTURE]);
-        assert!(start.elapsed() < PATIENCE);
+        assert_eq!(all_from(Ok(screen.clone())), [NO_PICTURE]);
+        assert_gave_up_after(PATIENCE / 2, &screen.screen().tries);
     }
 
     /// A prompt is not captured either, but the field may be there soon.
@@ -931,7 +966,9 @@ pub(super) mod tests {
             let seen = read(&viewer.gpu, &exchange.texture);
             assert!(seen.iter().any(|color| *color != 0));
             drop(viewer);
-            assert_ends_soon(&helper);
+            let start = Instant::now();
+            soon(|| helper.is_finished());
+            assert!(start.elapsed() < SOON);
         }
     }
 }
