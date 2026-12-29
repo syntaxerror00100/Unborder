@@ -3,7 +3,7 @@
 use super::{
     super::wide,
     Source, Viewer,
-    codec::{Decoder, Encoder, PatientDecoder, Stuck},
+    codec::{Decoded, Decoder, Encoder, PatientDecoder, Stuck},
     gpu::{Converter, Direction, Gpu},
     libraries::Media,
     menu::Painter,
@@ -21,7 +21,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        mpsc::{Receiver, RecvTimeoutError, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
 
 pub(in super::super) const SIZE: Size = (1280, 720);
 
-fn gpu() -> Option<(Gpu, Media)> {
+pub(super) fn gpu() -> Option<(Gpu, Media)> {
     let media = Media::start().ok()?;
     let gpu = Gpu::for_screen(desktop().screens.first()?).ok()?;
     let works = Converter::new(&gpu, SIZE, SIZE, Direction::ToVideo).is_ok();
@@ -95,12 +95,23 @@ fn difference(a: &[u8], b: &[u8]) -> f64 {
     sum as f64 / (a.len() / 4 * 3) as f64
 }
 
+/// What a viewer of this size shows.
+pub(super) fn shown(gpu: &Gpu, decoded: &Decoded) -> Vec<u8> {
+    let screen = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let from = size_of_texture(&decoded.texture);
+    let to_screen = Converter::new(gpu, from, SIZE, Direction::ToScreen).unwrap();
+    let (slice, whole) = (decoded.slice, (0, 0, SIZE.0, SIZE.1));
+    to_screen
+        .convert(&decoded.texture, slice, SIZE, &screen, whole)
+        .unwrap();
+    read(gpu, &screen)
+}
+
 /// Sends moving pictures and checks that what comes out is what went in, right away.
 fn round_trip(gpu: &Gpu, mut encoder: Encoder) {
     let to_video = Converter::new(gpu, SIZE, SIZE, Direction::ToVideo).unwrap();
     let mut decoder = Decoder::new(&gpu.device, SIZE).unwrap();
     let screen = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-    let shown = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
     let whole = (0, 0, SIZE.0, SIZE.1);
     let mut times = vec![];
     let mut last = 0.0;
@@ -129,14 +140,7 @@ fn round_trip(gpu: &Gpu, mut encoder: Encoder) {
             times.push(start.elapsed());
         }
         let decoded = decoded.expect("a picture comes out for every one that goes in");
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { decoded.texture.GetDesc(&mut desc) };
-        let from = (desc.Width, desc.Height);
-        let to_screen = Converter::new(gpu, from, SIZE, Direction::ToScreen).unwrap();
-        to_screen
-            .convert(&decoded.texture, decoded.slice, SIZE, &shown, whole)
-            .unwrap();
-        last = difference(&pattern, &read(gpu, &shown));
+        last = difference(&pattern, &shown(gpu, &decoded));
         assert!(last < 6.0, "picture {step} differs by {last}");
     }
     times.sort();
@@ -658,8 +662,8 @@ fn several_devices_can_see_the_screen_at_the_same_time() {
 }
 
 /// Receives what `Source` sends, the way a viewer on another device would.
-struct Watcher {
-    source: Source,
+pub(super) struct Watcher {
+    pub(super) source: Source,
     incoming: Receiver<Video>,
     assembler: Assembler,
     /// How long pictures and the answers to them are on their way, together.
@@ -670,9 +674,13 @@ struct Watcher {
 
 impl Watcher {
     fn start() -> Self {
+        Self::of(|link| Source::start(link, || Ok(desktop().screens[0])))
+    }
+
+    pub(super) fn of(start: impl FnOnce(Sender<Video>) -> Source) -> Self {
         let (link, incoming) = channel();
         Self {
-            source: Source::start(link, || Ok(desktop().screens[0])),
+            source: start(link),
             incoming,
             assembler: Assembler::default(),
             delay: Duration::ZERO,
@@ -680,7 +688,7 @@ impl Watcher {
         }
     }
 
-    fn next(&mut self, wait: Duration) -> Option<Item> {
+    pub(super) fn next(&mut self, wait: Duration) -> Option<Item> {
         let end = Instant::now() + wait;
         loop {
             let now = Instant::now();

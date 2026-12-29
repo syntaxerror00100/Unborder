@@ -162,7 +162,9 @@ pub(super) fn show_to_other() {
     }
     stay_awake();
     if display() != Display::On {
-        input::nudge(); // Staying awake does not turn it on, but input does.
+        // Staying awake does not turn it on, but input does. This may wait for `HANDS`. Neither
+        // whoever holds that nor our own hooks ever need `ASKED`.
+        input::nudge();
     }
     *asked = Some(Instant::now());
 }
@@ -184,7 +186,7 @@ fn is_on_for_itself(asked: Option<Duration>, idle: Duration) -> bool {
 }
 
 /// If the system does not tell, it may be locked.
-pub(super) fn is_unlocked() -> bool {
+fn is_unlocked() -> bool {
     lock::own_session() == Session::Unlocked
 }
 

@@ -399,7 +399,7 @@ fn pointer_image(duplication: &IDXGIOutputDuplication, size: u32) -> Option<Poin
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         super::{
             super::lock::picture::tests::{LockScreen, pointer},
@@ -450,6 +450,16 @@ mod tests {
             screen: screen.cloned(),
             asked: Cell::default(),
         }
+    }
+
+    /// As if Windows had refused, and this was the field for the PIN.
+    pub(in super::super) fn look_at(
+        screen: &LockScreen,
+        gpu: &Arc<Gpu>,
+        size: Size,
+    ) -> Result<Capture> {
+        let system = refused(E_ACCESSDENIED, Session::Locked, Some(screen));
+        Capture::start_with(&system, gpu, size)
     }
 
     fn code_of<T>(result: Result<T>) -> Option<HRESULT> {

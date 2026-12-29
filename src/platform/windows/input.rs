@@ -3,7 +3,7 @@
 use super::lock;
 use crate::{
     geometry::{Desktop, Screen},
-    lock::Hands,
+    lock::{Hands, Session},
     platform::Handler,
     proto::{Button, Input, Key},
     router::{Event, Pointer},
@@ -360,13 +360,24 @@ pub fn raise_thread_priority() {
 /// system waits for our own hooks then. So they must never need it.
 pub(super) static HANDS: Mutex<Hands> = Mutex::new(Hands::new());
 
+/// Where another device has moved the pointer the last time, and when. Only for those who hold
+/// `HANDS`.
+static MOVED: Mutex<Option<(Instant, (i32, i32))>> = Mutex::new(None);
+
 /// Does what another device says. While the computer is locked, only the helper can.
 pub fn inject(input: Input) {
-    let mut hands = HANDS.lock().unwrap();
+    put(&mut HANDS.lock().unwrap(), input);
+}
+
+fn put(hands: &mut Hands, input: Input) {
+    let now = Instant::now();
+    if let Input::Move { x, y } = input {
+        *MOVED.lock().unwrap() = Some((now, (x, y)));
+    }
     let here = |input| {
         press(input);
     };
-    hands.put(input, lock::own_session, Instant::now(), here);
+    hands.put(input, lock::own_session, now, here);
 }
 
 /// The same, but always here. False if it has not arrived, for example because this thread is not
@@ -460,8 +471,51 @@ fn mouse_record(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
 
 /// Moves the pointer by one pixel and back, so that the system notices somebody.
 pub(super) fn nudge() {
-    let moves = [1, -1].map(|by| mouse_record(by, 0, 0, MOUSEEVENTF_MOVE));
-    unsafe { SendInput(2, moves.as_ptr(), size_of::<INPUT>() as i32) };
+    if lock::own_session() != Session::Locked {
+        send(&[1, -1].map(|by| mouse_record(by, 0, 0, MOUSEEVENTF_MOVE)));
+        return;
+    }
+    // Only the helper gets to the field for the PIN, and it has to know the place.
+    let desktop = desktop();
+    // Held until the end. Otherwise this could undo what another device does meanwhile.
+    let mut hands = HANDS.lock().unwrap();
+    let moved = MOVED.lock().unwrap().map(|(at, to)| (at.elapsed(), to));
+    let mut p = POINT { x: 0, y: 0 };
+    let told = (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y));
+    let place = place_of_pointer(moved, idle(), told, &desktop);
+    for input in there_and_back(place, &desktop) {
+        put(&mut hands, input);
+    }
+}
+
+/// Where the pointer is on a locked computer. While the field for the PIN is there, the system does
+/// not tell, or only where it was before. `moved` is how long ago another device has moved it, and
+/// where to.
+fn place_of_pointer(
+    moved: Option<(Duration, (i32, i32))>,
+    idle: Duration,
+    told: Option<(i32, i32)>,
+    desktop: &Desktop,
+) -> (i32, i32) {
+    match moved {
+        // Nobody has touched anything since then. The helper may even be about to do it.
+        Some((ago, to)) if ago <= idle + Duration::from_secs(1) => to,
+        // If nobody knows, it goes where it does no harm: on the lock screen, moving does nothing,
+        // and another device that uses it has moved it before.
+        _ => told.or(moved.map(|(_, to)| to)).unwrap_or_else(|| {
+            let (x, y) = desktop.center();
+            (x as i32, y as i32)
+        }),
+    }
+}
+
+/// The system would not move the pointer off the screens, so it goes to a pixel that is there.
+fn there_and_back((x, y): (i32, i32), desktop: &Desktop) -> [Input; 2] {
+    let (x, y) = desktop.clamp((x as f64, y as f64));
+    let is_there = |x| desktop.screens.iter().any(|s| s.contains((x, y)));
+    let beside = if is_there(x + 1.0) { x + 1.0 } else { x - 1.0 };
+    let y = y as i32;
+    [beside, x].map(|x| Input::Move { x: x as i32, y })
 }
 
 /// With no mouse plugged in, the system hides the pointer even when it is moved by us.
@@ -492,5 +546,65 @@ pub fn show_pointer_without_mouse(show: bool) {
         }
         SystemParametersInfoW(SPI_SETMOUSEKEYS, size, (&raw mut keys).cast(), 0);
         CHANGED.store(show, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HERE: (i32, i32) = (300, 400);
+    const THERE: (i32, i32) = (700, 200);
+
+    /// Two screens, and the second one is a bit lower.
+    fn two_screens() -> Desktop {
+        let screen = |x, y| Screen {
+            x,
+            y,
+            w: 1920,
+            h: 1080,
+            scale: 1.0,
+        };
+        let screens = vec![screen(0, 0), screen(1920, 100)];
+        Desktop { screens }
+    }
+
+    #[test]
+    fn the_pointer_of_a_locked_computer_is_found() {
+        let place = |moved: Option<u64>, idle: u64, told| {
+            let moved = moved.map(|ago| (Duration::from_millis(ago), THERE));
+            place_of_pointer(moved, Duration::from_millis(idle), told, &two_screens())
+        };
+        // Nobody has touched anything since another device has moved it. If that was just now, it
+        // may not have arrived yet, and what the system tells is old.
+        assert_eq!(place(Some(60_000), 60_000, Some(HERE)), THERE);
+        assert_eq!(place(Some(60_010), 60_000, Some(HERE)), THERE);
+        assert_eq!(place(Some(5), 0, Some(HERE)), THERE);
+        assert_eq!(place(Some(5), 90_000, Some(HERE)), THERE);
+        // Somebody has used the computer itself after that.
+        assert_eq!(place(Some(60_000), 20_000, Some(HERE)), HERE);
+        assert_eq!(place(None, 0, Some(HERE)), HERE);
+        // The field for the PIN is there, and the system tells nothing.
+        assert_eq!(place(Some(60_000), 20_000, None), THERE);
+        assert_eq!(place(None, 0, None), (960, 540), "nothing is there");
+    }
+
+    #[test]
+    fn a_nudge_ends_where_it_starts() {
+        let desktop = two_screens();
+        let nudge = |at| {
+            there_and_back(at, &desktop).map(|input| match input {
+                Input::Move { x, y } => (x, y),
+                _ => panic!("it does more than move"),
+            })
+        };
+        assert_eq!(nudge((0, 0)), [(1, 0), (0, 0)]);
+        assert_eq!(nudge((1919, 500)), [(1920, 500), (1919, 500)]);
+        // The system would not move it off the screens.
+        assert_eq!(nudge((1919, 50)), [(1918, 50), (1919, 50)]);
+        assert_eq!(nudge((3839, 500)), [(3838, 500), (3839, 500)]);
+        // It comes from another device, and the screens may have changed since then.
+        assert_eq!(nudge((i32::MAX, 500)), [(3838, 500), (3839, 500)]);
+        assert_eq!(nudge((-5, i32::MIN)), [(1, 0), (0, 0)]);
     }
 }
