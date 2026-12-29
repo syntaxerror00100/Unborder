@@ -18,7 +18,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -40,6 +40,37 @@ pub(super) fn gpu() -> Option<(Gpu, Media)> {
         eprintln!("skipped: this graphics card does not support video");
     }
     works.then_some((gpu, media))
+}
+
+/// Runs an ignored test in a program of its own, because it may crash.
+#[track_caller]
+pub(super) fn passes_alone(test: &str) {
+    let test = format!("platform::windows::screen::{test}");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--show-output", &test])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("it does not come to an end");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ended = child.wait_with_output().unwrap();
+    let (code, said) = (ended.status.code(), String::from_utf8_lossy(&ended.stdout));
+    let is_fine = ended.status.success() && said.contains("1 passed");
+    assert!(is_fine, "exit code {:#x}: {said}", code.unwrap_or(-1));
+    println!("{said}"); // It may have been skipped.
+}
+
+/// For a test in a program of its own. There is no `Media` there any more.
+pub(super) fn gpu_alone() -> Option<Gpu> {
+    // A crash is only for the other program, and not for the reports of Windows.
+    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+    Some(gpu()?.0)
 }
 
 /// Gray lines like those of text, colored areas, and a box that moves.
@@ -198,21 +229,13 @@ fn nobody_waits_forever_for_a_decoder() {
 /// the program crashes. So this needs a program of its own, where nothing else can keep it loaded.
 #[test]
 fn a_decoder_is_not_unloaded_while_it_is_in_use() {
-    let test = "platform::windows::screen::tests::many_screens_are_no_longer_shown";
-    let mut child = Command::new(std::env::current_exe().unwrap());
-    let ended = child.args(["--ignored", "--exact", test]).output().unwrap();
-    let (code, said) = (ended.status.code(), String::from_utf8_lossy(&ended.stdout));
-    let is_fine = ended.status.success() && said.contains("1 passed");
-    assert!(is_fine, "exit code {:#x}: {said}", code.unwrap_or(-1));
+    passes_alone("tests::many_screens_are_no_longer_shown");
 }
 
 #[test]
 #[ignore = "only runs in a process that the test above has started"]
 fn many_screens_are_no_longer_shown() {
-    // A crash is only for the test above, and not for the reports of Windows.
-    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
-    let Some((gpu, media)) = gpu() else { return };
-    drop(media);
+    let Some(gpu) = gpu_alone() else { return };
     for _ in 0..50 {
         // What the viewer has, and lets go of in this order.
         let media = Media::start().unwrap();
