@@ -1,7 +1,7 @@
 //! Keeps this device awake while it is used together with others.
 
-use super::input;
-use crate::log;
+use super::{input, lock};
+use crate::{lock::Session, log};
 use std::{
     ffi::c_void,
     ptr::null_mut,
@@ -18,10 +18,6 @@ use windows_sys::Win32::{
             DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
             ES_SYSTEM_REQUIRED, POWERBROADCAST_SETTING, PowerSettingRegisterNotification,
             SetThreadExecutionState,
-        },
-        RemoteDesktop::{
-            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSFreeMemory, WTSINFOEXW,
-            WTSQuerySessionInformationW, WTSSessionInfoEx,
         },
         SystemServices::GUID_CONSOLE_DISPLAY_STATE,
     },
@@ -104,23 +100,7 @@ fn is_on_for_itself(asked: Option<Duration>, idle: Duration) -> bool {
 
 /// If the system does not tell, it may be locked.
 pub(super) fn is_unlocked() -> bool {
-    let (mut info, mut size) = (null_mut(), 0);
-    let (session, what) = (WTS_CURRENT_SESSION, WTSSessionInfoEx);
-    unsafe {
-        if WTSQuerySessionInformationW(null_mut(), session, what, &mut info, &mut size) == 0 {
-            return false;
-        }
-        let is_complete = size as usize >= size_of::<WTSINFOEXW>();
-        let is_unlocked = is_complete && {
-            let info = info.cast::<WTSINFOEXW>().read_unaligned();
-            let state = info.Data.WTSInfoExLevel1;
-            info.Level == 1
-                && state.SessionState == WTSActive
-                && state.SessionFlags as u32 == WTS_SESSIONSTATE_UNLOCK
-        };
-        WTSFreeMemory(info.cast());
-        is_unlocked
-    }
+    lock::own_session() == Session::Unlocked
 }
 
 /// Whether the monitors of this device are on, also if they are about to turn off.

@@ -1,7 +1,7 @@
 //! The notification area icon, notifications, and other small things the desktop provides.
 
-use super::{copy_wide, is_elevated, wide, with_normal_rights};
-use crate::platform::Handler;
+use super::{copy_wide, input, is_elevated, lock, wide, with_normal_rights};
+use crate::{lock::Session, platform::Handler};
 use std::{
     os::windows::process::CommandExt,
     path::Path,
@@ -83,6 +83,8 @@ pub fn run(handler: Arc<dyn Handler>) {
             null_mut(),
         );
         WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        // Only now, so that the message about unlocking cannot be missed.
+        follow_lock();
         notify_icon(NIM_ADD, |_| {});
 
         let mut msg = std::mem::zeroed();
@@ -148,16 +150,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         },
         WM_DISPLAYCHANGE | WM_DPICHANGED => handler.screens_changed(),
         WM_WTSSESSION_CHANGE => match w as u32 {
-            WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => handler.locked(),
-            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => super::input::rehook(),
+            WTS_SESSION_LOCK => {
+                // First, because until then input from other devices still goes to the desktop.
+                lock::locked();
+                handler.locked();
+            }
+            WTS_CONSOLE_DISCONNECT => handler.locked(),
+            WTS_SESSION_UNLOCK => {
+                input::rehook();
+                lock::unlocked();
+            }
+            WTS_CONSOLE_CONNECT => {
+                input::rehook();
+                follow_lock();
+            }
             _ => {}
         },
-        WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => super::input::rehook(),
+        WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => input::rehook(),
         WM_CLOSE => unsafe { PostQuitMessage(0) },
         _ if msg == TASKBAR_CREATED.load(Relaxed) => notify_icon(NIM_ADD, |_| {}),
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
     0
+}
+
+/// For when there is no message about it, because the computer was locked before.
+fn follow_lock() {
+    if lock::own_session() == Session::Locked {
+        lock::locked();
+    }
 }
 
 fn show_menu(hwnd: HWND) {

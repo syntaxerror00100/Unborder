@@ -34,6 +34,10 @@ impl Held {
             Self::Key(key) => Input::Key { key, down: false },
         }
     }
+
+    fn is_modifier(self) -> bool {
+        matches!(self, Self::Key(key) if is_modifier(key))
+    }
 }
 
 /// What this presses or lets go of, and which of the two.
@@ -94,8 +98,11 @@ pub struct Hands {
     /// through is not certain: the helper may end, and the system may say too early that the
     /// computer is unlocked. So it is sent again and again. Nothing is owed while unlocked.
     owed: Vec<Input>,
-    /// What was just let go of on the desktop while unlocked, and when. The computer may have been
-    /// locked by then, and the desktop may not have got it.
+    /// Modifiers and the left button that were just let go of on the desktop while unlocked, and
+    /// when. The computer may have been locked by then, and the desktop may not have got it.
+    ///
+    /// Nothing else, because this is sent again. Letting go of the right button once more can open
+    /// a menu, and a digit may have been typed after the lock, but before the message about it.
     released: Vec<(Held, Instant)>,
 }
 
@@ -258,13 +265,13 @@ impl Hands {
             self.give(input);
         }
         if press.here {
-            if self.state == State::Unlocked {
+            if self.state != State::Unlocked {
+                self.owed.push(input);
+            } else if what.is_modifier() || what == Held::Button(Button::Left) {
                 // Only the latest time of each, and only for a while, so that this never grows.
                 self.released
                     .retain(|&(other, at)| other != what && now.duration_since(at) <= LOCK_NEWS);
                 self.released.push((what, now));
-            } else {
-                self.owed.push(input);
             }
             if !is_locked {
                 here(input);
@@ -939,14 +946,14 @@ mod tests {
 
         let mut computer = let_go_and_locked(300);
         let helper = computer.helper();
-        assert_eq!(got(&helper), [up(L), up(WIN)]);
+        assert_eq!(got(&helper), [up(WIN)]);
         computer.set_session(500, Session::Unlocked);
-        assert_eq!(computer.here(), [up(L), up(WIN)]);
+        assert_eq!(computer.here(), [up(WIN)]);
 
         // No helper comes.
         let mut computer = let_go_and_locked(300);
         computer.set_session(500, Session::Unlocked);
-        assert_eq!(computer.here(), [up(L), up(WIN)]);
+        assert_eq!(computer.here(), [up(WIN)]);
 
         // Long enough before.
         let mut computer = let_go_and_locked(2100);
@@ -954,6 +961,32 @@ mod tests {
         assert_eq!(got(&helper), []);
         computer.set_session(3000, Session::Unlocked);
         assert_eq!(computer.here(), []);
+    }
+
+    /// Letting go of the right button once more can open a menu. And a digit may have been typed
+    /// after the lock, but before the message about it.
+    #[test]
+    fn only_what_does_harm_while_it_is_down_is_let_go_of_again() {
+        let button = |button, down| Input::Button { button, down };
+        let mut computer = Computer::new();
+        let others = [Button::Right, Button::Middle, Button::Back, Button::Forward];
+        for other in others {
+            computer.put_unasked(0, button(other, true));
+            computer.put_unasked(0, button(other, false));
+        }
+        for vk in [FIVE, L].into_iter().chain(MODIFIERS) {
+            computer.put_unasked(0, down(vk));
+            computer.put_unasked(0, up(vk));
+        }
+        computer.put_unasked(0, CLICK);
+        computer.put_unasked(0, UNCLICK);
+        computer.here();
+        computer.set_session(100, Session::Locked);
+        let helper = computer.helper();
+        let expected: Vec<_> = MODIFIERS.into_iter().map(up).chain([UNCLICK]).collect();
+        assert_eq!(got(&helper), expected);
+        computer.set_session(200, Session::Unlocked);
+        assert_eq!(computer.here(), expected);
     }
 
     #[test]
@@ -1018,7 +1051,7 @@ mod tests {
     #[test]
     fn what_is_remembered_does_not_grow() {
         let mut computer = Computer::new();
-        for (ms, vk) in [(0, A), (1000, L), (3500, FIVE), (3600, FIVE)] {
+        for (ms, vk) in [(0, WIN), (1000, CTRL), (3500, SHIFT), (3600, SHIFT)] {
             computer.put_unasked(ms, down(vk));
             computer.put_unasked(ms, up(vk));
         }

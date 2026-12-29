@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod drag;
 mod guard;
 pub mod input;
+pub mod lock;
 pub mod power;
 mod rights;
 pub mod screen;

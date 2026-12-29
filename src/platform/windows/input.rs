@@ -1,7 +1,9 @@
 //! Capturing and replaying mouse and keyboard input.
 
+use super::lock;
 use crate::{
     geometry::{Desktop, Screen},
+    lock::Hands,
     platform::Handler,
     proto::{Button, Input, Key},
     router::{Event, Pointer},
@@ -9,11 +11,11 @@ use crate::{
 use std::{
     ptr::{null, null_mut},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::Relaxed},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM},
@@ -354,8 +356,33 @@ pub fn raise_thread_priority() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 }
 
+/// Knows whether the computer is locked. It is held while the system presses something, and the
+/// system waits for our own hooks then. So they must never need it.
+pub(super) static HANDS: Mutex<Hands> = Mutex::new(Hands::new());
+
+/// Does what another device says. While the computer is locked, only the helper can.
 pub fn inject(input: Input) {
-    let record = match input {
+    let mut hands = HANDS.lock().unwrap();
+    hands.put(input, lock::own_session, Instant::now(), press);
+}
+
+/// The same, but always here.
+pub(super) fn press(input: Input) {
+    send(&[record(input)]);
+}
+
+/// Presses a key and lets go of it in one step, so that nothing can come in between.
+pub fn tap(key: Key) {
+    send(&[true, false].map(|down| record(Input::Key { key, down })));
+}
+
+fn send(records: &[INPUT]) {
+    let (count, size) = (records.len() as u32, size_of::<INPUT>() as i32);
+    unsafe { SendInput(count, records.as_ptr(), size) };
+}
+
+fn record(input: Input) -> INPUT {
+    match input {
         Input::Move { x, y } => unsafe {
             // Positions run from 0 to 65536 across all monitors. Rounding up makes the
             // system's own division land on exactly the pixel we asked for.
@@ -408,8 +435,7 @@ pub fn inject(input: Input) {
                 },
             }
         }
-    };
-    unsafe { SendInput(1, &record, size_of::<INPUT>() as i32) };
+    }
 }
 
 fn mouse_record(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {

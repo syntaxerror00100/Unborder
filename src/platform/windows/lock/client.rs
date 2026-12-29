@@ -1,0 +1,975 @@
+//! The end of the pipe in the background process. As long as the computer is locked, a thread keeps
+//! up the connection to the helper, and `HANDS` gives it the input.
+
+use super::{
+    super::{input, wide},
+    READY, check, waiting, write_input,
+};
+use crate::{
+    lock::{Hands, Session},
+    proto::Input,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    cell::RefCell,
+    fs::File,
+    io::{self, ErrorKind, Read, Write},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    ptr::null,
+    sync::{
+        Condvar, Mutex, MutexGuard,
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::ERROR_SERVICE_DOES_NOT_EXIST,
+    Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
+    System::{
+        Pipes::{GetNamedPipeServerProcessId, PIPE_NOWAIT, SetNamedPipeHandleState},
+        Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE,
+            SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+            SERVICE_STATUS_PROCESS,
+        },
+    },
+};
+
+/// So often it tries again after a second. From then on it waits for longer.
+const QUICK_TRIES: u32 = 5;
+
+static CLIENT: Client<Windows> = Client::new(Windows);
+
+/// The computer was locked. Connects, and tries again as long as it is locked.
+pub fn locked() {
+    CLIENT.locked();
+}
+
+pub fn unlocked() {
+    CLIENT.unlocked();
+}
+
+/// What this needs from the computer. The one in the tests is not real, so that nothing is pressed
+/// there and no real service is asked.
+trait System: Sync + 'static {
+    /// All times are multiples of this.
+    const SECOND: Duration;
+
+    fn pipe(&self) -> &str;
+    fn hands(&self) -> &Mutex<Hands>;
+    fn press(&self, input: Input);
+    fn session(&self) -> Session;
+    /// The process that the system runs for the service. `None` if there is no such service, and an
+    /// error if it does not run.
+    fn service(&self) -> Result<Option<u32>>;
+    fn log(&self, line: &str);
+}
+
+struct Windows;
+
+impl System for Windows {
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn pipe(&self) -> &str {
+        super::PIPE
+    }
+
+    fn hands(&self) -> &Mutex<Hands> {
+        &input::HANDS
+    }
+
+    fn press(&self, input: Input) {
+        input::press(input);
+    }
+
+    fn session(&self) -> Session {
+        super::own_session()
+    }
+
+    fn service(&self) -> Result<Option<u32>> {
+        process_of(super::SERVICE)
+    }
+
+    fn log(&self, line: &str) {
+        crate::log!("{line}");
+    }
+}
+
+struct Client<S> {
+    system: S,
+    /// Held while `HANDS` is changed, so that a thread cannot do that once its lock is over.
+    lock: Mutex<Lock>,
+    changed: Condvar,
+}
+
+/// The latest time that the computer was locked.
+struct Lock {
+    /// Each has a thread of its own. The one from the time before may still be about to end.
+    number: u64,
+    /// The computer has not been unlocked since then, as far as is known.
+    lasts: bool,
+}
+
+impl<S: System> Client<S> {
+    const fn new(system: S) -> Self {
+        Self {
+            system,
+            lock: Mutex::new(Lock {
+                number: 0,
+                lasts: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn locked(&'static self) {
+        let mut lock = self.lock.lock().unwrap();
+        self.confirm_lock(&mut self.system.hands().lock().unwrap());
+        if lock.lasts {
+            return;
+        }
+        *lock = Lock {
+            number: lock.number + 1,
+            lasts: true,
+        };
+        let watch = Watch {
+            client: self,
+            number: lock.number,
+            asked: None,
+            has_worked: None,
+        };
+        let run = || {
+            input::raise_thread_priority();
+            watch.run();
+        };
+        let started = thread::Builder::new().name("lock-screen".into()).spawn(run);
+        if let Err(e) = started {
+            self.system.log(&format!("starting a thread: {e}"));
+        }
+    }
+
+    fn unlocked(&self) {
+        self.end(self.lock.lock().unwrap());
+    }
+
+    fn end(&self, mut lock: MutexGuard<Lock>) {
+        lock.lasts = false;
+        let owed = RefCell::new(Vec::new());
+        {
+            let mut hands = self.system.hands().lock().unwrap();
+            let later = |input| owed.borrow_mut().push(input);
+            hands.set_session(Session::Unlocked, Instant::now(), later);
+            hands.set_helper(None);
+        }
+        drop(lock);
+        self.changed.notify_all();
+        // This can be the thread of the window. While it presses, the system may already give it the
+        // next message about the lock, and that would wait forever for what is held here.
+        for input in owed.into_inner() {
+            self.system.press(input);
+        }
+    }
+
+    fn confirm_lock(&self, hands: &mut Hands) {
+        let press = |input| self.system.press(input);
+        hands.set_session(Session::Locked, Instant::now(), press);
+    }
+}
+
+/// Looks after one lock, on a thread of its own.
+struct Watch<S: System> {
+    client: &'static Client<S>,
+    number: u64,
+    /// When the system was asked the last time whether the computer is locked.
+    asked: Option<Instant>,
+    /// What the log says about this lock.
+    has_worked: Option<bool>,
+}
+
+impl<S: System> Watch<S> {
+    fn run(mut self) {
+        let system = &self.client.system;
+        for attempt in 1.. {
+            let is_early = attempt <= QUICK_TRIES;
+            // The message about unlocking must have got lost. Before that, this answer may just come
+            // late: right after locking, the system can still say that it is unlocked.
+            if !is_early && system.session() == Session::Unlocked {
+                let lock = self.client.lock.lock().unwrap();
+                if self.is_about(&lock) {
+                    self.client.end(lock);
+                }
+                return;
+            }
+            let Err(error) = self.serve() else { return };
+            if !self.change_hands(|hands| hands.set_helper(None)) {
+                return;
+            }
+            // Once it has worked, this is as usual: the helper ends when the computer is unlocked.
+            if self.has_worked.is_none() {
+                let what = "the lock screen cannot be used from other devices";
+                system.log(&format!("{what}: {error:#}"));
+                self.has_worked = Some(false);
+            }
+            if !self.wait(S::SECOND * if is_early { 1 } else { 30 }) {
+                return;
+            }
+        }
+    }
+
+    /// Without an error, there is nothing more to do: the computer was unlocked, or there is no
+    /// such service.
+    fn serve(&mut self) -> Result<()> {
+        let Some(mut pipe) = self.connect()? else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        while waiting(&pipe.file).context("the service has hung up")? == 0 {
+            ensure!(start.elapsed() < 5 * S::SECOND, "the helper does not start");
+            if !self.wait(S::SECOND / 50) {
+                return Ok(());
+            }
+        }
+        let mut answer = [0];
+        pipe.file.read_exact(&mut answer)?;
+        ensure!(answer == [READY], "the helper says something else");
+
+        let (sender, receiver) = channel();
+        if !self.change_hands(|hands| hands.set_helper(Some(sender))) {
+            return Ok(());
+        }
+        if self.has_worked != Some(true) {
+            let line = "the lock screen can be used from other devices";
+            self.client.system.log(line);
+            self.has_worked = Some(true);
+        }
+        loop {
+            let next = receiver.recv_timeout(S::SECOND / 10);
+            if !self.goes_on() {
+                return Ok(());
+            }
+            match next {
+                Ok(input) => write_input(&mut pipe, input)?,
+                // As long as there is something to read, this does not tell that it is closed.
+                Err(RecvTimeoutError::Timeout) => {
+                    ensure!(waiting(&pipe.file)? == 0, "the helper says something else");
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    /// `None` if there is nothing to connect to, or no reason to do so any more.
+    fn connect(&mut self) -> Result<Option<Pipe>> {
+        let system = &self.client.system;
+        let Some(service) = system.service()? else {
+            return Ok(None);
+        };
+        // A connection for a lock that is over would end the helper of the next one.
+        if !self.goes_on() {
+            return Ok(None);
+        }
+        let pipe = Pipe::open(system.pipe(), 2 * S::SECOND).context("opening the pipe")?;
+        // The service may have ended before that, and another program may have made a pipe with this
+        // name. It can even have got the same number for its process. But as long as its pipe is
+        // open, the service cannot make one, and does not run.
+        ensure!(
+            pipe.server()? == service && system.service()? == Some(service),
+            "the pipe belongs to another program"
+        );
+        Ok(Some(pipe))
+    }
+
+    /// Whether this lock lasts. `HANDS` believes the system each time that it says something else,
+    /// also if it is wrong. So it hears about once a second that the computer is still locked.
+    fn goes_on(&mut self) -> bool {
+        if self.asked.is_none_or(|at| at.elapsed() >= S::SECOND) {
+            self.asked = Some(Instant::now());
+            if self.client.system.session() == Session::Locked {
+                return self.change_hands(|hands| self.client.confirm_lock(hands));
+            }
+        }
+        self.is_about(&self.client.lock.lock().unwrap())
+    }
+
+    /// False as soon as this lock is over.
+    fn wait(&mut self, time: Duration) -> bool {
+        let start = Instant::now();
+        while self.goes_on() {
+            let left = time.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return true;
+            }
+            let lock = self.client.lock.lock().unwrap();
+            let is_same = |lock: &mut Lock| self.is_about(lock);
+            let (changed, left) = (&self.client.changed, left.min(S::SECOND));
+            let _ = changed.wait_timeout_while(lock, left, is_same);
+        }
+        false
+    }
+
+    /// Does nothing and says false if this lock is over. There may be a new one already.
+    fn change_hands(&self, change: impl FnOnce(&mut Hands)) -> bool {
+        let lock = self.client.lock.lock().unwrap();
+        let lasts = self.is_about(&lock);
+        if lasts {
+            change(&mut self.client.system.hands().lock().unwrap());
+        }
+        lasts
+    }
+
+    fn is_about(&self, lock: &Lock) -> bool {
+        lock.lasts && lock.number == self.number
+    }
+}
+
+/// Neither reading nor writing ever waits for long, whatever is at the other end.
+struct Pipe {
+    file: File,
+    /// How long it may be full.
+    patience: Duration,
+}
+
+impl Pipe {
+    fn open(name: &str, patience: Duration) -> io::Result<Self> {
+        // The other end can find out who this is, but not act in our name.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(name)?;
+        let (handle, mode) = (file.as_raw_handle(), PIPE_NOWAIT);
+        check(unsafe { SetNamedPipeHandleState(handle, &mode, null(), null()) })?;
+        Ok(Self { file, patience })
+    }
+
+    /// The process that has made it.
+    fn server(&self) -> io::Result<u32> {
+        let mut id = 0;
+        check(unsafe { GetNamedPipeServerProcessId(self.file.as_raw_handle(), &mut id) })?;
+        Ok(id)
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let start = Instant::now();
+        loop {
+            match self.file.write(bytes)? {
+                0 if start.elapsed() > self.patience => return Err(ErrorKind::TimedOut.into()),
+                0 => thread::sleep(self.patience / 100), // It is full.
+                count => return Ok(count),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// For `System::service`.
+fn process_of(service: &str) -> Result<Option<u32>> {
+    let (local, usual) = (null(), null());
+    let manager = unsafe { OpenSCManagerW(local, usual, SC_MANAGER_CONNECT) };
+    let manager = Handle::new(manager).context("asking for the service")?;
+    let name = wide(service);
+    let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
+    let service = match Handle::new(service) {
+        Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => return Ok(None),
+        service => service.context("asking for the service")?,
+    };
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let (into, room, mut size) = ((&raw mut status).cast(), size_of_val(&status) as u32, 0);
+    let what = SC_STATUS_PROCESS_INFO;
+    check(unsafe { QueryServiceStatusEx(service.0, what, into, room, &mut size) })
+        .context("asking for the service")?;
+    process_in(&status).map(Some)
+}
+
+/// While it starts, it may not have its pipe yet, and somebody else could have one with that name.
+fn process_in(status: &SERVICE_STATUS_PROCESS) -> Result<u32> {
+    let is_running = status.dwCurrentState == SERVICE_RUNNING;
+    ensure!(is_running, "the service is not running");
+    Ok(status.dwProcessId)
+}
+
+/// Of the service manager or a service.
+struct Handle(SC_HANDLE);
+
+impl Handle {
+    fn new(handle: SC_HANDLE) -> io::Result<Self> {
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::read_input, *};
+    use crate::{
+        id::random_u64,
+        proto::{Button, Key},
+    };
+    use anyhow::bail;
+    use std::{
+        cell::Cell,
+        os::windows::io::FromRawHandle,
+        process,
+        ptr::null_mut,
+        sync::atomic::{AtomicU32, Ordering::SeqCst},
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, ERROR_NO_DATA, ERROR_PIPE_LISTENING, GetLastError, INVALID_HANDLE_VALUE,
+        },
+        Security::{
+            GetTokenInformation, RevertToSelf, SecurityIdentification, TOKEN_QUERY,
+            TokenImpersonationLevel,
+        },
+        Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+        System::{
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES,
+            },
+            Services::{SERVICE_START_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED},
+            Threading::{GetCurrentThread, OpenThreadToken},
+        },
+    };
+
+    const SECOND: Duration = Pretended::SECOND;
+    const NOT_RUNNING: &str =
+        "the lock screen cannot be used from other devices: the service is not running";
+    const WORKS: &str = "the lock screen can be used from other devices";
+
+    const WIN: u16 = 0x5B;
+    const FIVE: u16 = 0x35;
+    const MOVE: Input = Input::Move { x: 3, y: 4 };
+    const WHEEL: Input = Input::Wheel { dx: 0, dy: 120 };
+
+    const fn key(vk: u16, down: bool) -> Input {
+        let (scan, extended) = (vk, false);
+        Input::Key {
+            key: Key { vk, scan, extended },
+            down,
+        }
+    }
+
+    /// What `System::service` says.
+    type Answer = Result<Option<u32>>;
+
+    /// A computer that is not real.
+    struct Pretended {
+        pipe: String,
+        hands: Mutex<Hands>,
+        /// What has got to the desktop.
+        desktop: Mutex<Vec<Input>>,
+        session: Mutex<Session>,
+        /// Says what it knows about the service. Gets how often it was asked.
+        service: Box<dyn Fn(u32) -> Answer + Send + Sync>,
+        asked: AtomicU32,
+        lines: Mutex<Vec<String>>,
+    }
+
+    impl System for Pretended {
+        const SECOND: Duration = Duration::from_millis(100);
+
+        fn pipe(&self) -> &str {
+            &self.pipe
+        }
+
+        fn hands(&self) -> &Mutex<Hands> {
+            &self.hands
+        }
+
+        fn press(&self, input: Input) {
+            // The real one can lead to the next message for the window.
+            assert!(self.hands.try_lock().is_ok(), "it would wait for itself");
+            self.desktop.lock().unwrap().push(input);
+        }
+
+        fn session(&self) -> Session {
+            *self.session.lock().unwrap()
+        }
+
+        fn service(&self) -> Answer {
+            (self.service)(self.asked.fetch_add(1, SeqCst) + 1)
+        }
+
+        fn log(&self, line: &str) {
+            self.lines.lock().unwrap().push(line.into());
+        }
+    }
+
+    type Computer = &'static Client<Pretended>;
+
+    fn computer(service: impl Fn(u32) -> Answer + Send + Sync + 'static) -> Computer {
+        Box::leak(Box::new(Client::new(Pretended {
+            pipe: format!(r"\\.\pipe\unborder-test-{:x}", random_u64()),
+            hands: Mutex::new(Hands::new()),
+            desktop: Mutex::default(),
+            session: Mutex::new(Session::Locked),
+            service: Box::new(service),
+            asked: AtomicU32::new(0),
+            lines: Mutex::default(),
+        })))
+    }
+
+    /// Its service is this process.
+    fn computer_with_service() -> Computer {
+        computer(|_| Ok(Some(process::id())))
+    }
+
+    impl Client<Pretended> {
+        /// From another device, while the system says this about the session.
+        fn put(&self, input: Input, session: Session) {
+            let here = |input| self.system.desktop.lock().unwrap().push(input);
+            let mut hands = self.system.hands.lock().unwrap();
+            hands.put(input, || session, Instant::now(), here);
+        }
+
+        fn type_five(&self) {
+            self.put(key(FIVE, true), Session::Locked);
+            self.put(key(FIVE, false), Session::Locked);
+        }
+
+        /// What has got to the desktop since the last time.
+        fn here(&self) -> Vec<Input> {
+            std::mem::take(&mut *self.system.desktop.lock().unwrap())
+        }
+
+        /// Without one, the pointer is moved here.
+        fn has_helper(&self) -> bool {
+            let is_here = Cell::new(false);
+            let mut hands = self.system.hands.lock().unwrap();
+            let asked = || panic!("asked");
+            hands.put(MOVE, asked, Instant::now(), |_| is_here.set(true));
+            !is_here.get()
+        }
+
+        fn is_locked(&self) -> bool {
+            is_locked(&mut self.system.hands.lock().unwrap())
+        }
+
+        fn asked(&self) -> u32 {
+            self.system.asked.load(SeqCst)
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.system.lines.lock().unwrap().clone()
+        }
+    }
+
+    /// Whether `Hands` believes that. If not, the wheel gets here after such a long rest.
+    fn is_locked(hands: &mut Hands) -> bool {
+        let is_here = Cell::new(false);
+        let later = Instant::now() + Duration::from_secs(3600);
+        hands.put(WHEEL, || Session::Unknown, later, |_| is_here.set(true));
+        !is_here.get()
+    }
+
+    #[track_caller]
+    fn soon(what: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !what() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "it takes too long"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The service and its helper. It never waits for the other end, so that no test hangs.
+    struct Server(File);
+
+    impl Server {
+        fn new(computer: Computer) -> Self {
+            let (name, how) = (wide(&computer.system.pipe), PIPE_ACCESS_DUPLEX);
+            let mode = PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS;
+            let (many, room) = (PIPE_UNLIMITED_INSTANCES, 4096);
+            unsafe {
+                let pipe = CreateNamedPipeW(name.as_ptr(), how, mode, many, room, room, 0, null());
+                assert_ne!(pipe, INVALID_HANDLE_VALUE);
+                Self(File::from_raw_handle(pipe))
+            }
+        }
+
+        /// Has a helper right after the computer was locked.
+        fn ready(computer: Computer) -> Self {
+            let mut server = Self::new(computer);
+            computer.locked();
+            soon(|| server.was_used());
+            server.say(READY);
+            soon(|| computer.has_helper());
+            // What this has asked with. Nothing else is on its way after that.
+            soon(|| waiting(&server.0).unwrap() > 0);
+            assert_eq!(read_input(&mut server.0).unwrap(), MOVE);
+            server
+        }
+
+        fn state(&self) -> u32 {
+            unsafe {
+                assert_eq!(ConnectNamedPipe(self.0.as_raw_handle(), null_mut()), 0);
+                GetLastError()
+            }
+        }
+
+        fn was_used(&self) -> bool {
+            self.state() != ERROR_PIPE_LISTENING
+        }
+
+        /// The other end was there and is gone.
+        fn is_left(&self) -> bool {
+            self.state() == ERROR_NO_DATA
+        }
+
+        /// The other end may be gone already.
+        fn say(&mut self, byte: u8) {
+            let _ = self.0.write(&[byte]);
+        }
+
+        fn bytes(&mut self) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let _ = self.0.read_to_end(&mut bytes);
+            bytes
+        }
+
+        /// The next input that does not come from `has_helper`.
+        fn next(&mut self) -> Input {
+            loop {
+                soon(|| waiting(&self.0).unwrap() > 0);
+                let input = read_input(&mut self.0).unwrap();
+                if input != MOVE {
+                    return input;
+                }
+            }
+        }
+
+        /// Somebody types until the other end has gone. Nothing of it may arrive.
+        #[track_caller]
+        fn assert_gets_nothing(&mut self, computer: Computer) {
+            let start = Instant::now();
+            while !self.is_left() && start.elapsed() < 20 * SECOND {
+                computer.type_five();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(self.bytes().is_empty());
+            assert!(self.is_left());
+            assert!(!computer.has_helper());
+            assert_eq!(computer.here(), []);
+        }
+    }
+
+    #[test]
+    fn a_pipe_of_another_program_gets_nothing() {
+        let answers: [fn(u32) -> Answer; 4] = [
+            |_| Ok(Some(process::id() + 1)),
+            // The service was there, but has ended before the pipe was opened. Another program has
+            // taken its name, and even its number.
+            |asked| Ok(Some(process::id() + asked - 1)),
+            |asked| match asked {
+                1 => Ok(Some(process::id())),
+                _ => bail!("the service is not running"),
+            },
+            |asked| Ok((asked == 1).then(process::id)),
+        ];
+        for answer in answers {
+            let computer = computer(answer);
+            let mut server = Server::new(computer);
+            computer.locked();
+            soon(|| server.was_used());
+            server.say(READY);
+            server.assert_gets_nothing(computer);
+            computer.unlocked();
+        }
+    }
+
+    #[test]
+    fn the_right_pipe_gets_the_input() {
+        let computer = computer_with_service();
+        let mut server = Server::new(computer);
+        computer.locked();
+        soon(|| server.was_used());
+        computer.type_five();
+        thread::sleep(SECOND);
+        assert!(!computer.has_helper(), "it is not ready");
+        assert!(server.bytes().is_empty());
+
+        server.say(READY);
+        soon(|| computer.has_helper());
+        let click = |down| Input::Button {
+            button: Button::Left,
+            down,
+        };
+        let digits = (0x30..0x3A).flat_map(|vk| [key(vk, true), key(vk, false)]);
+        let sent: Vec<_> = digits.chain([click(true), click(false), WHEEL]).collect();
+        for &input in &sent {
+            computer.put(input, Session::Locked);
+        }
+        for &input in &sent {
+            assert_eq!(server.next(), input);
+        }
+        assert_eq!(computer.here(), []);
+
+        computer.unlocked();
+        soon(|| server.is_left());
+        assert!(!computer.has_helper());
+    }
+
+    /// Nobody could, because it gets nothing, but it would be the way to administrator rights.
+    #[test]
+    fn the_other_end_cannot_act_in_our_name() {
+        let computer = computer_with_service();
+        let mut server = Server::ready(computer);
+        computer.type_five();
+        server.next();
+        let (mut token, mut level, mut size) = (null_mut(), -1, 0);
+        unsafe {
+            assert_ne!(ImpersonateNamedPipeClient(server.0.as_raw_handle()), 0);
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+            assert_ne!(RevertToSelf(), 0);
+            assert_ne!(opened, 0);
+            let (what, into) = (TokenImpersonationLevel, (&raw mut level).cast());
+            let room = size_of_val(&level) as u32;
+            assert_ne!(GetTokenInformation(token, what, into, room, &mut size), 0);
+            CloseHandle(token);
+        }
+        assert_eq!(level, SecurityIdentification);
+        computer.unlocked();
+    }
+
+    #[test]
+    fn a_closed_pipe_is_noticed() {
+        // What nobody has read would hide that it is closed.
+        for has_more_to_say in [false, true] {
+            let computer = computer_with_service();
+            let mut server = Server::ready(computer);
+            if has_more_to_say {
+                server.say(READY);
+            }
+            drop(server);
+            // Asking whether there is a helper sends something, and that would be noticed, too.
+            thread::sleep(Duration::from_secs(1));
+            assert!(!computer.has_helper());
+            computer.unlocked();
+        }
+    }
+
+    #[test]
+    fn a_helper_that_is_not_ready_gets_nothing() {
+        for answer in [None, Some(READY + 1)] {
+            let computer = computer_with_service();
+            let mut server = Server::new(computer);
+            computer.locked();
+            soon(|| server.was_used());
+            if let Some(answer) = answer {
+                server.say(answer);
+            }
+            server.assert_gets_nothing(computer);
+            computer.unlocked();
+        }
+    }
+
+    #[test]
+    fn a_service_that_does_not_run_is_left_alone() {
+        let computer = computer(|_| bail!("the service is not running"));
+        let server = Server::new(computer);
+        computer.locked();
+        soon(|| computer.asked() >= 3);
+        assert!(!server.was_used());
+        assert_eq!(computer.lines(), [NOT_RUNNING]);
+        computer.unlocked();
+    }
+
+    #[test]
+    fn without_the_service_nothing_happens() {
+        let computer = computer(|_| Ok(None));
+        let server = Server::new(computer);
+        computer.locked();
+        assert!(computer.is_locked());
+        soon(|| computer.asked() == 1);
+        computer.locked();
+        thread::sleep(3 * SECOND);
+        assert_eq!(computer.asked(), 1);
+        assert!(!server.was_used());
+        assert!(computer.lines().is_empty());
+        assert!(computer.is_locked());
+        // The next lock is a new chance.
+        computer.unlocked();
+        computer.locked();
+        soon(|| computer.asked() == 2);
+        computer.unlocked();
+    }
+
+    #[test]
+    fn unlocking_lets_go_of_what_is_owed() {
+        let computer = computer_with_service();
+        computer.put(key(WIN, true), Session::Unlocked);
+        let mut server = Server::ready(computer);
+        computer.put(key(WIN, false), Session::Locked);
+        assert_eq!(server.next(), key(WIN, false));
+        assert_eq!(computer.here(), [key(WIN, true)]);
+        computer.unlocked();
+        assert_eq!(computer.here(), [key(WIN, false)]);
+    }
+
+    /// The message about unlocking has got lost. Before that, it may only be a late answer.
+    #[test]
+    fn the_system_is_believed_from_the_sixth_try_on() {
+        let computer = computer(|_| bail!("the service is not running"));
+        computer.put(key(WIN, true), Session::Unlocked);
+        computer.locked();
+        computer.put(key(WIN, false), Session::Locked);
+        assert_eq!(computer.here(), [key(WIN, true)]);
+        *computer.system.session.lock().unwrap() = Session::Unlocked;
+        soon(|| !computer.system.desktop.lock().unwrap().is_empty());
+        assert_eq!(computer.here(), [key(WIN, false)]);
+        assert_eq!(computer.asked(), 5);
+        thread::sleep(2 * SECOND);
+        assert_eq!(computer.asked(), 5, "it has ended");
+        computer.locked();
+        soon(|| computer.asked() > 5);
+        computer.unlocked();
+    }
+
+    #[test]
+    fn a_wrong_answer_does_not_last() {
+        let with_helper = computer_with_service();
+        let _server = Server::ready(with_helper);
+        let without = computer(|_| bail!("the service is not running"));
+        without.locked();
+        // It waits for longer from now on.
+        soon(|| without.asked() == 6);
+        for computer in [with_helper, without] {
+            let start = Instant::now();
+            {
+                let mut hands = computer.system.hands.lock().unwrap();
+                hands.put(WHEEL, || Session::Unlocked, start, |_| {});
+                assert!(!is_locked(&mut hands));
+            }
+            soon(|| computer.is_locked());
+            assert!(start.elapsed() < 15 * SECOND);
+            computer.unlocked();
+        }
+    }
+
+    #[test]
+    fn locking_again_right_away_works() {
+        let computer = computer_with_service();
+        let first = Server::ready(computer);
+        computer.unlocked();
+        computer.locked();
+        assert!(!computer.has_helper(), "it is for the lock before");
+        let mut second = Server::ready(computer);
+        soon(|| first.is_left());
+        // Being told twice makes no second connection.
+        let third = Server::new(computer);
+        computer.locked();
+        thread::sleep(2 * SECOND);
+        assert!(!third.was_used());
+        computer.type_five();
+        assert_eq!(second.next(), key(FIVE, true));
+        assert_eq!(second.next(), key(FIVE, false));
+        computer.unlocked();
+    }
+
+    #[test]
+    fn an_old_thread_leaves_the_next_lock_alone() {
+        for is_running in [false, true] {
+            let (go, wait) = channel::<()>();
+            let wait = Mutex::new(wait);
+            let computer = computer(move |asked| {
+                if asked == 1 {
+                    let _ = wait.lock().unwrap().recv(); // Until the other end is dropped.
+                    ensure!(is_running, "the service is not running");
+                }
+                Ok(Some(process::id()))
+            });
+            computer.locked();
+            soon(|| computer.asked() == 1);
+            computer.unlocked();
+            let mut server = Server::ready(computer);
+            // A new connection would end the helper from before.
+            let unused = Server::new(computer);
+            drop(go);
+            thread::sleep(3 * SECOND);
+            assert!(!unused.was_used());
+            assert!(computer.has_helper());
+            computer.type_five();
+            assert_eq!(server.next(), key(FIVE, true));
+            assert_eq!(computer.lines(), [WORKS]);
+            computer.unlocked();
+        }
+    }
+
+    /// The helper hangs.
+    #[test]
+    fn a_full_pipe_keeps_nobody_waiting() {
+        let computer = computer_with_service();
+        let server = Server::ready(computer);
+        let start = Instant::now();
+        for _ in 0..2000 {
+            computer.put(WHEEL, Session::Locked);
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
+        soon(|| server.is_left());
+        soon(|| !computer.has_helper());
+        computer.unlocked();
+        drop(server);
+        let mut next = Server::ready(computer);
+        computer.type_five();
+        assert_eq!(next.next(), key(FIVE, true));
+        computer.unlocked();
+    }
+
+    #[test]
+    fn the_log_tells_once_whether_it_works() {
+        let computer = computer(|asked| match asked {
+            1 | 2 => bail!("the service is not running"),
+            _ => Ok(Some(process::id())),
+        });
+        let server = Server::ready(computer);
+        computer.type_five();
+        soon(|| computer.lines() == [NOT_RUNNING, WORKS]);
+        // The helper also ends when the computer is unlocked, so there is nothing to say.
+        drop(server);
+        let asked = computer.asked();
+        soon(|| computer.asked() > asked + 1);
+        assert_eq!(computer.lines(), [NOT_RUNNING, WORKS]);
+        computer.unlocked();
+        let _server = Server::ready(computer);
+        soon(|| computer.lines() == [NOT_RUNNING, WORKS, WORKS]);
+        computer.unlocked();
+    }
+
+    /// This one runs on every computer.
+    #[test]
+    fn the_system_knows_the_process_of_a_service() {
+        assert!(process_of("RpcSs").unwrap().is_some_and(|id| id != 0));
+        let name = format!("UnborderTest{:x}", random_u64());
+        assert_eq!(process_of(&name).unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_service_that_runs_counts() {
+        let answer = |state| {
+            let mut status = SERVICE_STATUS_PROCESS::default();
+            (status.dwCurrentState, status.dwProcessId) = (state, 7);
+            process_in(&status).ok()
+        };
+        assert_eq!(answer(SERVICE_RUNNING), Some(7));
+        for state in [SERVICE_START_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED] {
+            assert_eq!(answer(state), None, "{state}");
+        }
+    }
+}
