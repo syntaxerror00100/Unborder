@@ -4,6 +4,8 @@
 
 #define Exe "..\target\release\unborder.exe"
 #define Version GetStringFileInfo(Exe, "ProductVersion")
+; The code also finds its row in the list of tasks by this text.
+#define LockScreenText "Let connected devices use the lock screen"
 
 [Setup]
 AppId={{8B0D8B7E-5B0B-4C39-9B5C-2F6B3D0B7A41}
@@ -41,14 +43,13 @@ FinishedLabel=Open Unborder on your other computers too. They find each other by
 
 [Tasks]
 Name: desktopicon; Description: "Put an icon on the desktop"; Flags: unchecked
-; checkablealone, because it can be chosen without the one below it.
-Name: administrator; Description: "Let connected devices also control programs that run as administrator"; Flags: checkablealone
-; Off at first, also when the one above is checked. It is cleared together with that one.
-Name: administrator\lockscreen; Description: "Let connected devices use the lock screen"; Flags: unchecked dontinheritcheck
+Name: administrator; Description: "Let connected devices also control programs that run as administrator"
+; Can only be chosen together with the one above.
+Name: lockscreen; Description: "{#LockScreenText}"; Flags: unchecked
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\unborder-lock.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: administrator\lockscreen
+Source: "..\target\release\unborder-lock.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: administrator and lockscreen
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "License.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; DestName: "Third-party licenses.txt"; Flags: ignoreversion
 
@@ -75,6 +76,10 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 const
   WM_CLOSE = $0010;
   LockService = 'UnborderLock';
+
+var
+  { What a click in the list of tasks did before. }
+  ClickedBefore: TNotifyEvent;
 
 { Asks a running copy to quit, which also tells the other devices, and then makes sure. }
 procedure StopRunningCopies;
@@ -127,6 +132,13 @@ begin
   Sc('delete ' + LockService);
 end;
 
+{ /DIR= can put the program into a folder that every user can change. Then every user could
+  replace what runs with system rights. }
+function IsBelowProgramFolder(FileName: String): Boolean;
+begin
+  Result := Pos(Lowercase(AddBackslash(ExpandConstant('{autopf}'))), Lowercase(ExpandFileName(FileName))) = 1;
+end;
+
 procedure CreateLockService;
 var
   FileName: String;
@@ -134,11 +146,12 @@ begin
   FileName := ExpandConstant('{app}\unborder-lock.exe');
   { The path keeps quotes of its own, because of its space. Without them, Windows would try
     C:\Program.exe. }
-  if Sc('create ' + LockService + ' binPath= "\"' + FileName + '\"" start= auto obj= LocalSystem DisplayName= "Unborder Lock Screen"') then begin
-    Sc('description ' + LockService + ' "Lets connected devices use the lock screen of this computer."');
-    if Sc('start ' + LockService) then
-      Exit;
-  end;
+  if IsBelowProgramFolder(FileName) then
+    if Sc('create ' + LockService + ' binPath= "\"' + FileName + '\"" start= auto obj= LocalSystem DisplayName= "Unborder Lock Screen"') then begin
+      Sc('description ' + LockService + ' "Lets connected devices use the lock screen of this computer."');
+      if Sc('start ' + LockService) then
+        Exit;
+    end;
   SuppressibleMsgBox('Unborder is installed, but connected devices cannot use the lock screen, because its service could not be set up.', mbError, MB_OK, IDOK);
 end;
 
@@ -173,10 +186,39 @@ begin
   Task.Run(Unassigned);
 end;
 
+{ The lock screen can only be chosen while administrator rights are. }
+procedure TieLockScreen;
+var
+  Row: Integer;
+begin
+  Row := 0;
+  while WizardForm.TasksList.ItemCaption[Row] <> '{#LockScreenText}' do
+    Row := Row + 1;
+  if not WizardIsTaskSelected('administrator') then
+    WizardForm.TasksList.Checked[Row] := False;
+  WizardForm.TasksList.ItemEnabled[Row] := WizardIsTaskSelected('administrator');
+end;
+
+procedure TaskClicked(Sender: TObject);
+begin
+  if ClickedBefore <> nil then
+    ClickedBefore(Sender);
+  TieLockScreen;
+end;
+
+procedure InitializeWizard;
+begin
+  ClickedBefore := WizardForm.TasksList.OnClickCheck;
+  WizardForm.TasksList.OnClickCheck := @TaskClicked;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if CurPageID = wpSelectTasks then
+  if CurPageID = wpSelectTasks then begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+    { For what is chosen already, by an earlier installation for example. }
+    TieLockScreen;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -194,8 +236,9 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
-    { Before Unborder starts, so that the service is there when Unborder looks for it. }
-    if WizardIsTaskSelected('administrator\lockscreen') then
+    { Before Unborder starts, so that the service is there when Unborder looks for it. Both tasks,
+      because /TASKS= can choose the lock screen alone. }
+    if WizardIsTaskSelected('administrator and lockscreen') then
       CreateLockService;
     try
       CreateSignInTask;
