@@ -38,7 +38,7 @@ computers as they do today, so there is nothing new to say, and `VERSION` stays 
 - Ctrl+Alt+Del. Computers that ask for it have to be unlocked by hand.
 - Waking a computer that already sleeps.
 - Users without administrator rights there. Unborder never runs as administrator for them, so the service
-  does not accept it.
+  does not accept it. For them, everything is as without the service.
 
 ## What would make it a failure
 
@@ -121,11 +121,13 @@ It never writes down which keys it gets. Its messages have no `Debug` output.
 | Not locked | `SendInput`, as today |
 | Locked, and there is a helper | The helper |
 | Locked, without one | Nowhere |
-| Locked, and the service is not installed | `SendInput`, as today |
+| Locked, and the service is not installed, or Unborder does not run as administrator | `SendInput`, as today |
 | Just unlocked | Nowhere, until the user rests |
 
 Without the service, nothing is different from before: whoever has not turned this on does not lose any keys
-after unlocking either.
+after unlocking either. The same goes for a user without administrator rights, who can never open the pipe.
+Only the rights of Unborder itself decide this. A pipe that refuses may be one of another program, and then the
+PIN would go to the desktop.
 
 From locking until the user has rested, the system is asked for every key, because its message about unlocking
 comes later than the end of the helper. If it does not say for certain, the state stays what it was. While the

@@ -2,7 +2,7 @@
 //! up the connection to the helper, and `HANDS` gives it the input.
 
 use super::{
-    super::{input, power, wide},
+    super::{input, is_elevated, power, wide},
     READY, check, waiting, write_input,
 };
 use crate::{
@@ -62,6 +62,8 @@ trait System: Sync + 'static {
     fn session(&self) -> Session;
     /// Runs this on a thread of its own.
     fn start(&self, thread: impl FnOnce() + Send + 'static) -> io::Result<()>;
+    /// Whether this program has administrator rights.
+    fn is_elevated(&self) -> bool;
     /// The process that the system runs for the service. `None` if there is no such service, and an
     /// error if it does not run.
     fn service(&self) -> Result<Option<u32>>;
@@ -102,6 +104,10 @@ impl System for Windows {
         Ok(())
     }
 
+    fn is_elevated(&self) -> bool {
+        is_elevated()
+    }
+
     fn service(&self) -> Result<Option<u32>> {
         process_of(super::SERVICE)
     }
@@ -127,7 +133,7 @@ struct Lock {
     /// Each has a thread of its own. The one from the time before may still be about to end.
     number: u64,
     /// It still has that thread: as far as is known, the computer has not been unlocked since then,
-    /// and there is a service.
+    /// and there is a service for this user.
     lasts: bool,
 }
 
@@ -247,7 +253,7 @@ impl<S: System> Watch<S> {
     }
 
     /// Without an error, there is nothing more to do: the computer was unlocked, or there is no
-    /// such service.
+    /// such service for this user.
     fn serve(&mut self) -> Result<()> {
         let Some(mut pipe) = self.connect()? else {
             return Ok(());
@@ -300,8 +306,15 @@ impl<S: System> Watch<S> {
     /// `None` if there is nothing to connect to, or no reason to do so any more.
     fn connect(&mut self) -> Result<Option<Pipe>> {
         let system = &self.client.system;
-        let Some(service) = system.service()? else {
-            // Nobody has turned this on here, so nobody may notice anything of it.
+        // Only administrators can ever open the pipe. This goes by our own rights and never by a
+        // pipe that refuses: any program can make one, and a PIN would go to the desktop then.
+        let service = if system.is_elevated() {
+            system.service()?
+        } else {
+            None
+        };
+        let Some(service) = service else {
+            // Nobody has turned this on for this user, so nobody may notice anything of it.
             self.end(|hands, press| hands.forget_lock(press));
             return Ok(None);
         };
@@ -541,6 +554,7 @@ mod tests {
         wishes: Mutex<Vec<Box<dyn Fn() -> bool + Send>>>,
         lines: Mutex<Vec<String>>,
         has_threads: AtomicBool,
+        is_elevated: AtomicBool,
     }
 
     impl System for Pretended {
@@ -570,6 +584,10 @@ mod tests {
             }
             thread::spawn(thread);
             Ok(())
+        }
+
+        fn is_elevated(&self) -> bool {
+            self.is_elevated.load(SeqCst)
         }
 
         fn service(&self) -> Answer {
@@ -607,6 +625,7 @@ mod tests {
             wishes: Mutex::default(),
             lines: Mutex::default(),
             has_threads: AtomicBool::new(true),
+            is_elevated: AtomicBool::new(true),
         })))
     }
 
@@ -974,6 +993,53 @@ mod tests {
         let mut server = Server::ready(computer);
         computer.type_five();
         assert_eq!(server.next(), key(FIVE, true));
+        assert_eq!(computer.here(), []);
+        computer.unlocked();
+    }
+
+    /// They can never open the pipe. So for them it is as if there was no service.
+    #[test]
+    fn without_administrator_rights_everything_is_as_before() {
+        let computer = computer_with_service();
+        computer.system.is_elevated.store(false, SeqCst);
+        let server = Server::new(computer);
+        computer.put(key(WIN, true), Session::Unlocked);
+        computer.locked();
+        soon(|| !computer.is_locked());
+        let sent = [
+            key(WIN, false),
+            key(FIVE, true),
+            key(FIVE, false),
+            WHEEL,
+            MOVE,
+        ];
+        let assert_all_arrive = || {
+            for input in sent {
+                computer.put_unasked(input);
+            }
+            assert_eq!(computer.here(), sent);
+        };
+        assert_eq!(computer.here(), [key(WIN, true)]);
+        assert_all_arrive();
+        thread::sleep(2 * SECOND);
+        computer.unlocked();
+        assert_all_arrive();
+        assert_eq!(computer.asked(), 0);
+        assert!(!server.was_used());
+        assert!(computer.lines().is_empty());
+        assert_eq!(computer.wishes(), 0);
+    }
+
+    /// Another program can make a pipe that nobody may open. If that counted as having no rights,
+    /// it would see the PIN on the desktop.
+    #[test]
+    fn a_pipe_that_refuses_changes_nothing() {
+        let computer = computer_with_service();
+        let _pipe = service::instance(&computer.system.pipe, "D:P", true).unwrap();
+        computer.locked();
+        soon(|| computer.asked() >= 3);
+        assert!(computer.is_locked());
+        computer.type_five();
         assert_eq!(computer.here(), []);
         computer.unlocked();
     }

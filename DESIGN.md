@@ -182,7 +182,8 @@ sooner, because one that was meant for the lock screen can come late when a face
 computer.
 
 Whoever has not turned this on must not notice any of it. Without the service, input goes the same
-way as before, also after unlocking.
+way as before, also after unlocking. So it does while Unborder runs with normal rights, because it can
+never open the pipe then.
 
 A computer that sleeps cannot be reached. So with the lock screen turned on, it stays awake while
 it is locked and plugged in, for up to four hours, but its screen may turn off. On battery it
