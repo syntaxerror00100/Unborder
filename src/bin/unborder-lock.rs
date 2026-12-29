@@ -14,6 +14,5 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     platform::lock::prepare()?;
-    platform::init();
     platform::run_lock_program()
 }

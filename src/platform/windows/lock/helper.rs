@@ -2,7 +2,7 @@
 //! screen what may be pressed there. PINs pass through here, so it never writes anything down.
 
 use super::{
-    super::{input, rights::user_of_program},
+    super::{input, rights::user_of_program, use_real_pixels},
     NO_DESKTOP, NO_FOLDER, NO_THREAD, NOT_LOCKED, NOT_SYSTEM, OTHER_SESSION, READY, check,
     interrupt, read_input, reason, session,
 };
@@ -55,6 +55,7 @@ pub fn run(session: &str) -> Result<()> {
     let handle = io::stdin().as_raw_handle();
     let is_pipe = unsafe { GetFileType(handle) } == FILE_TYPE_PIPE;
     ensure!(is_pipe, "there is no connection");
+    use_real_pixels();
     serve(unsafe { File::from_raw_handle(handle) }, session)
 }
 

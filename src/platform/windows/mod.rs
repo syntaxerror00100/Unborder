@@ -39,8 +39,13 @@ use windows_sys::{
 
 /// Must run before anything asks about screens or the pointer, so that every coordinate is
 /// in real pixels.
-pub fn init() {
+fn use_real_pixels() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Must run first.
+pub fn init() {
+    use_real_pixels();
     // The system answers a moment later, so it is asked before anybody needs to know.
     power::is_screen_on();
 }
