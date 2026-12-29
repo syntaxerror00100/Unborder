@@ -23,7 +23,8 @@ installer also allows Unborder through the firewall.
 When you open the window, Unborder asks GitHub whether there is a newer version. If there is, the
 top of the window says so, and **Download** opens its page. Run the installer from there on each
 computer, over the old version. Your settings are kept. Your connected computers are, too, but after
-an update from 0.3.0 or earlier you may have to [connect them again once](#connect-two-computers).
+an update from 0.3.0 or earlier you [connect them again once](#connect-two-computers), unless the
+administrator option is off.
 
 Nothing is downloaded or installed by itself, and Unborder does not use the internet for anything
 else. GitHub sees your IP address, like any website you visit, and the name of the program. To turn
@@ -125,23 +126,27 @@ Turn it on once:
 1. Run the installer on the laptop.
 2. Turn on **Let connected devices use the lock screen**. It is off at first, and can only be
    chosen together with **Let connected devices also control programs that run as
-   administrator**. To turn it on later, run the installer again.
+   administrator**. To turn it on or off later, run the installer again.
 
 All computers you have connected can then use the laptop's lock screen. They still need your PIN.
+It goes over the same encrypted connection as everything else you type, and Unborder does not write
+it down.
 
 When the laptop is locked:
 
 1. Push the pointer past the edge that leads to it, as usual.
 2. Press a key, such as <kbd>Space</kbd>, or click. As on the laptop's own keyboard, this only
-   opens the field for the PIN.
+   opens the field for the PIN. <kbd>Shift</kbd>, <kbd>Ctrl</kbd>, <kbd>Alt</kbd> and the Windows
+   key alone do not open it.
 3. Once the field is there, type your PIN or password.
 
 The lock screen cannot be shown on another computer yet, only used. So look at the laptop's own
 screen. If you have [pinned](#keep-it-there) it, the monitor is yours again while it is locked.
 
 So that you can reach it, a locked laptop that is plugged in stays awake for up to four hours. Its
-screen may still turn off. On battery it sleeps as usual. Closing the lid or pressing the power
-button still puts it to sleep.
+screen may still turn off. On battery it sleeps as usual, and Unborder cannot wake a computer that
+already sleeps. Closing the lid or pressing the power button does what Windows is set to do, which
+is usually sleep.
 
 Also good to know:
 
@@ -183,10 +188,11 @@ Also good to know:
   on both computers. Unborder tells you so the first time you move the pointer there. If it is
   on, open the window: it shows a message if the laptop does not allow it or cannot do it. The
   mouse and keyboard work there in any case.
-- **The lock screen does not react.** Run the installer on the locked computer again and check
-  that both options are on. Then lock it, unlock it there and look at its log (see below). It says
-  that the lock screen can be used from other devices, or why it cannot. Restarting that computer
-  and signing in can help, too.
+- **The lock screen of a computer does not react.** Lock that computer, wait ten seconds, unlock it
+  at its own keyboard and look at its log (see below). It should say that the lock screen can be
+  used from other devices, or why it cannot. If it says nothing about the lock screen, the option
+  was not set up: run the installer again with both options on, and look out for a message.
+  Restarting the computer and signing in can help, too.
 - **Anything else.** The log is `%LOCALAPPDATA%\Unborder\unborder.log`. The settings are next
   to it, in `config.json`. Set `save_to` there to receive files in another folder.
 

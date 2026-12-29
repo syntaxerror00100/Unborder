@@ -41,7 +41,7 @@ whatever is registered for it, and every program can change that, too.
 | `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
-| `platform/windows/lock/` | The way of that input to the lock screen. |
+| `platform/windows/lock/` | The way of input to the lock screen. |
 | `unborder-lock.exe` | The service for the lock screen and its helper, a program of its own. |
 | `ui/` | The window. |
 | `update.rs` | Finds out whether there is a newer version. |
@@ -146,25 +146,28 @@ That is not a setting, because any program of the user can change those.
 
 A service runs in a session of its own and cannot reach the screen of the user from there. So it
 starts a helper in that session, and gives it the connection from the background process. What is
-typed goes straight to the helper, and the service reads none of it. PINs pass through here, so
-nothing writes down a key.
+typed goes straight to the helper, and the service reads none of it. The helper ends when the
+computer is unlocked. PINs pass through here, so nothing writes down a key.
 
-Each end makes sure who is at the other one. Only the system and administrators may open the pipe,
-other computers are turned away, and the service only serves the session that is at the screen and
-locked. While the service does not run, any program can make a pipe with its name, to get the PIN.
-So before it sends anything, the background process makes sure that the process at the other end
-is the one that Windows runs for the service. It does not let that one act in its name.
+Each end makes sure who is at the other one. Only the system and administrators may open the pipe.
+So programs with normal rights cannot use it, and the background process only while it runs as
+administrator. That is why the lock screen needs that option. Other computers are turned away, and
+the service only serves the session that is at the screen and locked. While the service does not
+run, any program can make a pipe with its name, to get the PIN. So before it sends anything, the
+background process makes sure that the process at the other end is the one that Windows runs for
+the service. It does not let that one act in its name.
 
 The clock of the lock screen is on the desktop of the user, and the field for the PIN on a desktop
 of its own. A thread can only see and press on the desktop that it is on, so the helper follows the
 one that gets the input. Keys and clicks only go to `LockApp.exe`, the clock, or `LogonUI.exe`, the
-field, from the Windows folder. A permission prompt is neither.
+field, from the Windows folder. A permission prompt is neither. The helper also only presses while
+the system says for certain that the computer is locked, and asks that last, right before pressing.
 
 Other programs of the user can see each key that is pressed where the clock is. So nothing that
-could be part of a PIN is pressed there: any key becomes a tap of Space, which opens the field, and
-Shift, Ctrl, Alt and Windows become nothing. In the field, letting go of a key also tells which one
-it was, and Windows can unlock between the two. So all other keys are pressed and let go of in one
-step.
+could be part of a PIN is pressed there: Shift, Ctrl, Alt and Windows do nothing, and any other key
+becomes a tap of Space, which opens the field. In the field, Shift, Ctrl, Alt and Windows stay down
+as long as they are held, for capital letters. Every other key is pressed and let go of in one
+step, because letting go also tells which key it was, and Windows can unlock between the two.
 
 In the background process, letting go goes where the press went. The last digit of a PIN usually
 comes up only after Windows has unlocked, and programs there must not see which one it was. What was
@@ -180,8 +183,9 @@ computer.
 Whoever has not turned this on must not notice any of it. Without the service, input goes the same
 way as before, also after unlocking.
 
-A computer that sleeps cannot be reached. So while it is locked and plugged in, it stays awake for
-up to four hours, but its screen may turn off. On battery it sleeps as usual.
+A computer that sleeps cannot be reached. So with the lock screen turned on, it stays awake while
+it is locked and plugged in, for up to four hours, but its screen may turn off. On battery it
+sleeps as usual.
 
 None of this protects from a program with administrator rights on the same computer. It can use the
 pipe, too, but it could do all of this without Unborder.
