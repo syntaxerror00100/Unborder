@@ -130,10 +130,28 @@ begin
 end;
 
 { /DIR= can put the program into a folder that every user can change. Then every user could
-  replace what runs with system rights. }
+  replace what runs with system or administrator rights. }
 function IsBelowProgramFolder(FileName: String): Boolean;
 begin
   Result := Pos(Lowercase(AddBackslash(ExpandConstant('{autopf}'))), Lowercase(ExpandFileName(FileName))) = 1;
+end;
+
+{ Whether Unborder starts with administrator rights: if that was chosen, and the folder is safe
+  for it. }
+function RunsAsAdministrator: Boolean;
+begin
+  Result := WizardIsTaskSelected('administrator') and IsBelowProgramFolder(ExpandConstant('{app}\unborder.exe'));
+end;
+
+{ Says why connected devices get less than was chosen, if the folder is the reason. }
+procedure ReportUnsafeFolder;
+var
+  LockScreen: String;
+begin
+  LockScreen := '';
+  if WizardIsTaskSelected('administrator and lockscreen') then
+    LockScreen := ' or use the lock screen';
+  SuppressibleMsgBox('Unborder is installed, but connected devices cannot control programs that run as administrator' + LockScreen + '. Other programs could change Unborder in this folder.', mbError, MB_OK, IDOK);
 end;
 
 procedure CreateLockService;
@@ -175,7 +193,7 @@ begin
   Task := Service.NewTask(0);
   Task.RegistrationInfo.Description := 'Connects this computer to your other devices when you sign in.';
   Task.Principal.GroupId := 'S-1-5-32-545'; { every user of this computer }
-  if WizardIsTaskSelected('administrator') then
+  if RunsAsAdministrator then
     Task.Principal.RunLevel := 1
   else
     Task.Principal.RunLevel := 0;
@@ -243,8 +261,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
     { Before Unborder starts, so that the service is there when Unborder looks for it. Both tasks,
-      because /TASKS= can choose the lock screen alone. }
-    if WizardIsTaskSelected('administrator and lockscreen') then
+      because /TASKS= can choose the lock screen alone. Without administrator rights, the service
+      would be of no use. }
+    if WizardIsTaskSelected('administrator') and not RunsAsAdministrator then
+      ReportUnsafeFolder
+    else if WizardIsTaskSelected('administrator and lockscreen') then
       CreateLockService;
     try
       CreateSignInTask;
