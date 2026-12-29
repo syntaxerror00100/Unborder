@@ -369,8 +369,8 @@ impl Decoder {
             transform.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)?;
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             // It takes pictures as fast as they come, whatever it is told here.
-            let input = video_type(MFVideoFormat_H264, size, USUAL_RATE)?;
-            transform.SetInputType(0, &input, 0)?;
+            transform.SetInputType(0, &video_type(MFVideoFormat_H264, size, USUAL_RATE)?, 0)?;
+            // From here on, this is all there is. So nothing outlives `_media` if something fails.
             let decoder = Self {
                 transform,
                 _manager: manager,
