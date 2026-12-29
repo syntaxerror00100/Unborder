@@ -122,10 +122,11 @@ begin
   Sc('stop ' + LockService);
   { sc.exe does not wait until the service and its helper have ended. }
   DeleteOnceUnused(FileName);
+  { Before it is ended by force. Windows takes that for an error and would start it again. }
+  Sc('delete ' + LockService);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im unborder-lock.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   { What had to be ended by force may need a moment for that. }
   DeleteOnceUnused(FileName);
-  Sc('delete ' + LockService);
 end;
 
 { /DIR= can put the program into a folder that every user can change. Then every user could
@@ -138,13 +139,25 @@ end;
 procedure CreateLockService;
 var
   FileName: String;
+  Tries: Integer;
 begin
   FileName := ExpandConstant('{app}\unborder-lock.exe');
+  { A service that was deleted before it had ended keeps its name until Windows has noticed that it
+    has. This waits about ten seconds at most. }
+  for Tries := 1 to 40 do begin
+    if not Sc('query ' + LockService) then
+      Break;
+    Sleep(200);
+  end;
   { The path keeps quotes of its own, because of its space. Without them, Windows would try
     C:\Program.exe. }
   if IsBelowProgramFolder(FileName) then
     if Sc('create ' + LockService + ' binPath= "\"' + FileName + '\"" start= auto obj= LocalSystem DisplayName= "Unborder Lock Screen"') then begin
       Sc('description ' + LockService + ' "Lets connected devices use the lock screen of this computer."');
+      { After an error, Windows starts it again a minute later, each time. The second line is for
+        errors that it reports itself when it ends. Being stopped is none. }
+      Sc('failure ' + LockService + ' reset= 0 actions= restart/60000');
+      Sc('failureflag ' + LockService + ' 1');
       if Sc('start ' + LockService) then
         Exit;
     end;

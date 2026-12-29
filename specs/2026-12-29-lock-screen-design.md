@@ -184,6 +184,11 @@ A checkbox in the installer, off at first: **Let connected devices use the lock 
 connected devices also control programs that run as administrator**. The installer adds the service if it is
 on and removes it if not. The uninstaller removes it.
 
+If the service ends with an error, Windows starts it again a minute later, each time. Nobody would notice
+before they stand in front of a lock screen that does not react. If somebody stops it, it stays stopped. For
+an update, the installer deletes the service before it ends anything by force. Otherwise Windows could start
+it again while its file is being replaced.
+
 It could be a switch in the settings, but any program of the user can use those.
 
 It applies to all connected devices. They still need the PIN. Unborder does not count attempts *(my

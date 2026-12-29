@@ -142,7 +142,8 @@ cursor. If the program ends unexpectedly, that window disappears and the pointer
 Only the system can press anything on the lock screen, and Unborder runs as the user. So there is
 a service, `unborder-lock.exe`, without network, window or settings. What has the rights of the
 system should only be there for those who want it, so the installer adds it if they turn it on.
-That is not a setting, because any program of the user can change those.
+That is not a setting, because any program of the user can change those. If the service ends with an
+error, Windows starts it again a minute later, because nobody would notice before they need it.
 
 A service runs in a session of its own and cannot reach the screen of the user from there. So it
 starts a helper in that session, and gives it the connection from the background process. What is
