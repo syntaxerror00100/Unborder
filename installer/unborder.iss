@@ -13,6 +13,7 @@ AppPublisher=syntaxerror00100
 AppPublisherURL=https://github.com/syntaxerror00100/Unborder
 VersionInfoVersion={#Version}
 DefaultDirName={autopf}\Unborder
+; No page for the folder: the service for the lock screen runs from it with system rights.
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
@@ -40,10 +41,14 @@ FinishedLabel=Open Unborder on your other computers too. They find each other by
 
 [Tasks]
 Name: desktopicon; Description: "Put an icon on the desktop"; Flags: unchecked
-Name: administrator; Description: "Let connected devices also control programs that run as administrator"
+; checkablealone, because it can be chosen without the one below it.
+Name: administrator; Description: "Let connected devices also control programs that run as administrator"; Flags: checkablealone
+; Off at first, also when the one above is checked. It is cleared together with that one.
+Name: administrator\lockscreen; Description: "Let connected devices use the lock screen"; Flags: unchecked dontinheritcheck
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\unborder-lock.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: administrator\lockscreen
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "License.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; DestName: "Third-party licenses.txt"; Flags: ignoreversion
 
@@ -69,6 +74,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 [Code]
 const
   WM_CLOSE = $0010;
+  LockService = 'UnborderLock';
 
 { Asks a running copy to quit, which also tells the other devices, and then makes sure. }
 procedure StopRunningCopies;
@@ -82,6 +88,58 @@ begin
     Sleep(1000);
   end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im unborder.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+{ Runs sc.exe, which looks after services, and says whether that has worked. }
+function Sc(Parameters: String): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\sc.exe'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ Deletes a program, waiting about ten seconds at most until no process runs from it any more. It
+  cannot be deleted before. }
+procedure DeleteOnceUnused(FileName: String);
+var
+  Tries: Integer;
+begin
+  for Tries := 1 to 100 do begin
+    if DeleteFile(FileName) or not FileExists(FileName) then
+      Break;
+    Sleep(100);
+  end;
+end;
+
+{ Removes the service for the lock screen and its program, if they are there. }
+procedure RemoveLockService;
+var
+  Code: Integer;
+  FileName: String;
+begin
+  FileName := ExpandConstant('{app}\unborder-lock.exe');
+  Sc('stop ' + LockService);
+  { sc.exe does not wait until the service and its helper have ended. }
+  DeleteOnceUnused(FileName);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im unborder-lock.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  { What had to be ended by force may need a moment for that. }
+  DeleteOnceUnused(FileName);
+  Sc('delete ' + LockService);
+end;
+
+procedure CreateLockService;
+var
+  FileName: String;
+begin
+  FileName := ExpandConstant('{app}\unborder-lock.exe');
+  { The path keeps quotes of its own, because of its space. Without them, Windows would try
+    C:\Program.exe. }
+  if Sc('create ' + LockService + ' binPath= "\"' + FileName + '\"" start= auto obj= LocalSystem DisplayName= "Unborder Lock Screen"') then begin
+    Sc('description ' + LockService + ' "Lets connected devices use the lock screen of this computer."');
+    if Sc('start ' + LockService) then
+      Exit;
+  end;
+  SuppressibleMsgBox('Unborder is installed, but connected devices cannot use the lock screen, because its service could not be set up.', mbError, MB_OK, IDOK);
 end;
 
 { Starts Unborder now, and whenever somebody signs in. The task scheduler can also start it with
@@ -126,6 +184,8 @@ var
   Code: Integer;
 begin
   StopRunningCopies;
+  { Also if the lock screen stays chosen: the file of a running service cannot be replaced. }
+  RemoveLockService;
   { Remove the rules of an earlier version, so that they do not pile up. }
   Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name=Unborder', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Result := '';
@@ -133,16 +193,22 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssPostInstall then begin
+    { Before Unborder starts, so that the service is there when Unborder looks for it. }
+    if WizardIsTaskSelected('administrator\lockscreen') then
+      CreateLockService;
     try
       CreateSignInTask;
     except
       SuppressibleMsgBox('Unborder is installed, but it cannot start by itself when you sign in.' + #13#10#13#10 + GetExceptionMessage, mbError, MB_OK, IDOK);
     end;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
     StopRunningCopies;
+    RemoveLockService;
+  end;
 end;
