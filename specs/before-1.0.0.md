@@ -45,7 +45,9 @@ If the field was not shown, it says why.
 
 ## 2. To decide before the release
 
-- The website says "This is an early version". Does that still fit 1.0.0?
+- Decided on 2026-12-30: the website no longer says "This is an early version", and the version is 1.0.0 from now on.
+  If anything changes before the release, install that again by hand on the test computers: they already have a 1.0.0
+  then, and no update is offered to them.
 - Without a certificate, Windows shows "Unknown publisher" and SmartScreen warns. A name there needs a certificate
   that costs money.
 - The program should be compiled once with Rust 1.89, the oldest version it promises to support. That installs a
