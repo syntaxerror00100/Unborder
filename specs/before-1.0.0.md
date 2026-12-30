@@ -5,6 +5,9 @@ and stays as it is.
 
 ## 1. To try on the laptop
 
+**2026-12-30:** the user has installed 0.5.0 on both computers and says "it works!". Which of these points they have
+tried is not known.
+
 Install the test version (0.5.0) on both computers and connect them again once. On the laptop, turn on
 **Administrator rights** and **Use the lock screen** in the installer. Do it once with the laptop's screen pinned on the
 desktop PC, and once without.
@@ -48,6 +51,9 @@ If the field was not shown, it says why.
 - The program should be compiled once with Rust 1.89, the oldest version it promises to support. That installs a
   second version of Rust.
 - The website and the README may only go public together with the release.
+- The branch `steady-picture`: 60 even pictures per second while the graphics card of the laptop is too busy for more.
+  It gets into 1.0.0 only if the user notices the difference with the laptop at 165 Hz. Their first test of it (0.5.1)
+  was at 60 Hz, where it changes nothing. See `specs/2026-12-30-steady-picture.md` there.
 
 ## 3. Decided along the way
 
