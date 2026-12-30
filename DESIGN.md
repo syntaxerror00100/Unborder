@@ -107,7 +107,9 @@ file. So two things are different:
   click, so that a stranger on the network cannot make it appear.
 - The devices that the user has agreed to are also in the registry, below `HKLM\SOFTWARE\Unborder`,
   where only administrators can write. A device that is only in the settings file is removed at the
-  start, and the window says so.
+  start, and the window says so. The other way round, a device that is only in the registry was
+  removed while Unborder ran with normal rights. It is taken out there at the start, so that nobody can
+  bring it back by changing the settings file later.
 
 Versions up to 0.3.0 did not have that list, so after the update all devices have to be connected
 again once. The first start must not take them over from the settings file: another program could have
@@ -302,8 +304,9 @@ to the other device, so it stops being part of this one:
 - If the screen disappears while the user is typing, the rest could end up in some window here, and
   it may be a password. So keys do nothing until the mouse is used or nothing is typed for 30
   seconds. That starts when the screen disappears, because people pause before they type a PIN. Two
-  seconds without a key are enough if a device is suddenly gone whose screen is not pinned, or if
-  another device's pointer comes here, because a pinned screen stays then.
+  seconds without a key are enough if a device is suddenly gone whose screen is not pinned, if
+  another device's pointer comes here, because a pinned screen stays then, or if the user has unpinned
+  the screen, because they know about that.
 
 This only applies while there is something to see, which the viewer reports. When the other device
 is gone, cannot be captured, or does not allow it any more, the monitor belongs to this device again,

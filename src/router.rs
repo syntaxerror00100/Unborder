@@ -202,16 +202,23 @@ impl Router {
     /// that is not pinned any more if its screen `is_shown` no longer, or if no edge leads back.
     #[must_use]
     pub fn set_pins(&mut self, pins: Pins, is_shown: impl Fn(DeviceId) -> bool) -> Option<Pointer> {
-        self.pins = pins;
+        // Without those whose monitor is gone.
+        let before = std::mem::replace(&mut self.pins, pins);
         self.share_monitors();
         let id = self.focus()?;
         if self.pins.contains_key(&id) {
             self.on_pinned = true;
             return None;
         }
+        let is_shown = is_shown(id);
         let has_way_back = self.switch_at_edges && self.layout.side_of(id, self.me).is_some();
-        if self.on_pinned && !(is_shown(id) && has_way_back) {
-            self.release()
+        if self.on_pinned && !(is_shown && has_way_back) {
+            let pointer = self.release();
+            if is_shown && before.contains_key(&id) {
+                // The user has unpinned it, so nothing has disappeared.
+                self.pinned_gone = None;
+            }
+            pointer
         } else {
             self.on_pinned = false;
             None
@@ -1286,8 +1293,10 @@ mod tests {
             |router| router.set_pins(Pins::new(), |_| false),
             |router| router.remove_peer(B),
             |router| {
+                // The screen is shown on another monitor for a moment, but no edge leads back.
                 router.switch_at_edges = false;
-                router.set_pins(Pins::new(), |_| true) // It was unpinned.
+                router.set_monitors(desktop(1920, 1080, 1.0));
+                router.set_pins(Pins::new(), |_| true)
             },
             |router| {
                 router.set_monitors(desktop(1920, 1080, 1.0));
@@ -1370,6 +1379,30 @@ mod tests {
         assert_eq!(r.key(0x32, true), PASS);
 
         let mut r = visited(Some(0));
+        assert_eq!(r.key(0x32, true), SWALLOW, "they are still typing");
+        assert_eq!(r.key(0x32, false), SWALLOW);
+        r.wait(3);
+        assert_eq!(r.key(0x32, true), PASS);
+    }
+
+    #[test]
+    fn typing_goes_on_here_soon_after_the_user_has_unpinned_a_screen() {
+        let unpinned = |was_typing: bool| {
+            let mut r = pinned_rig();
+            r.router.switch_at_edges = false;
+            r.go((1919, 540), (1950, 540));
+            if was_typing {
+                assert_eq!(r.key(0x31, true), SWALLOW);
+                assert_eq!(r.key(0x31, false), SWALLOW);
+            }
+            let pointer = r.router.set_pins(Pins::new(), |_| true);
+            assert_eq!(pointer, Some(Pointer::ShowAt(1919, 540)));
+            r
+        };
+        let mut r = unpinned(false);
+        assert_eq!(r.key(0x32, true), PASS, "nothing was typed there");
+
+        let mut r = unpinned(true);
         assert_eq!(r.key(0x32, true), SWALLOW, "they are still typing");
         assert_eq!(r.key(0x32, false), SWALLOW);
         r.wait(3);

@@ -168,17 +168,31 @@ Each line says what was decided, and what it costs if that was wrong. Those that
 - P34. That explanation says that the computer stays on while its screen is shown. Really it is a pinned screen, or a
   moving pointer, that keeps it on. Cost: somebody expects it to stay on for longer than it does.
 
+### After the review on 2026-12-30
+
+The user started a review of the whole branch. It had eight findings; they chose to have these two fixed before 1.0.0.
+The others are in section 4.
+
+- P35. A computer that was removed while Unborder ran with normal rights is taken out of the protected list at the next
+  start with administrator rights. Cost: whoever loses the settings file and restores it later connects again once.
+- P36. After the user has unpinned a screen, a pause of two seconds is enough to type here, not 30. The 30 seconds stay for
+  a screen that disappears by itself. Cost: the end of something typed there could go to a program here if they unpin
+  in the middle of it and pause.
+
 ## 4. Known, and left as it is
 
 **Could be noticed, but rarely**
 
 - A permission prompt that covers the field leaves the old picture of the field there until the prompt is gone.
 - A second computer that starts to look right after the lock may see nothing until something changes, for up to a
-  minute.
+  minute. If it has the laptop pinned, the pinned screen can disappear there after two seconds.
 - Whoever comes back while the display is still dark sees nothing instead of black until the display is on.
 - A key that is held while a screen disappears loses its next press once. So does one on the lock screen if NumLock or
   Shift changed in between.
-- Right-click, Back and Forward that are held during the lock can be let go of more than once.
+- Right-click, Back and Forward that are held during the lock can be let go of more than once. A menu can open after
+  unlocking because of that.
+- If Windows cannot store the approval of a new computer, only the other one lists the two as connected. Removing it
+  there repairs that.
 - The same digit held on two keyboards while it is unlocked counts as one.
 - Switching back to a user who is still locked can take 30 seconds until the lock screen can be used.
 - A helper that hangs and has to be ended can leave Shift, Ctrl or Alt down.
@@ -213,7 +227,10 @@ Each line says what was decided, and what it costs if that was wrong. Those that
 - An earlier failure still counts after a quiet time, so the next one ends the helper at once. It is started again.
 - While the display is dark, Unborder asks ten times a second whether the lock screen can be shown.
 - There can only be one question about connecting at a time.
-- If the encoder skips the last picture, letting go of it takes half a second, and it stays in memory.
+- If the encoder skips the last picture, letting go of it takes half a second, and it stays in memory. Some graphics
+  cards only allow a few encoders, so after several times the picture could be encoded by the processor, or fail.
+- A program that puts a removed computer back into the settings before Unborder runs as administrator again still gets
+  it trusted. With normal rights, Unborder has no place to write that the program could not change, too.
 - If an encoder cannot be started, a part of it stays in memory.
 
 **Tests**
