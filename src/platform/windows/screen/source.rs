@@ -2,7 +2,7 @@
 
 use super::{
     super::{input, lock, power},
-    camera::Capture,
+    camera::{Capture, OtherCard},
     codec::{Encoder, MAX_PENDING},
     gpu::{Converter, Direction, Gpu},
     libraries::Media,
@@ -245,7 +245,7 @@ impl Shared {
                 item: if will_pass(&error) {
                     Item::Interrupted
                 } else {
-                    Item::Failed(format!("{error:#}"))
+                    Item::Failed(reason(&error))
                 },
                 is_locked: session != Session::Unlocked,
                 // If nobody looks, there is no picture that could stay, and no other try.
@@ -333,6 +333,15 @@ impl Shared {
             // If the link is gone, this will be closed any moment.
             item.send(&self.link);
         }
+    }
+}
+
+/// What the other device tells its user. The log here says everything.
+fn reason(error: &anyhow::Error) -> String {
+    if error.is::<OtherCard>() {
+        error.to_string()
+    } else {
+        format!("{error:#}")
     }
 }
 
@@ -1533,6 +1542,22 @@ mod tests {
         // It could not even start.
         studio.is_waiting = true;
         assert!(studio.is_fine(&Error::from(E_ACCESSDENIED).into(), false));
+    }
+
+    /// The number of the error would not help them, and the other device only takes so much text.
+    #[test]
+    fn the_user_is_told_what_to_do_about_the_other_graphics_card() {
+        let error = || anyhow::Error::from(Error::from(DXGI_ERROR_UNSUPPORTED));
+        let told = reason(&error().context(OtherCard));
+        assert!(told.contains("“Let Windows decide”"), "{told}");
+        assert!(!told.contains("0x"), "{told}");
+        assert!(told.chars().count() <= 200, "{told}");
+        let told = reason(&error().context("the screen cannot be captured"));
+        assert!(
+            told.starts_with("the screen cannot be captured: "),
+            "{told}"
+        );
+        assert!(told.contains("0x887A0004"), "{told}");
     }
 
     /// Nobody looks yet, so there is no other try.

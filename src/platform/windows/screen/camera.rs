@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    mem,
+    fmt, mem,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -367,7 +367,7 @@ pub fn duplicate(gpu: &Gpu) -> Result<IDXGIOutputDuplication> {
     let duplication = match unsafe { output.DuplicateOutput(&gpu.device) } {
         // There is still an older one here, which is just about to end.
         Err(e) if e.code() == E_INVALIDARG => Err(lost()),
-        result => result.context("the screen cannot be captured"),
+        result => result.map_err(|e| refusal(e, gpu.cards())),
     }?;
     // Pictures of rotated screens arrive unrotated.
     let rotation = unsafe { duplication.GetDesc() }.Rotation;
@@ -377,6 +377,30 @@ pub fn duplicate(gpu: &Gpu) -> Result<IDXGIOutputDuplication> {
         "rotated screens are not supported yet"
     );
     Ok(duplication)
+}
+
+/// The settings of Windows make this program use another graphics card than the one that the screen
+/// is connected to, and Windows does not let it capture the screen then.
+#[derive(Debug)]
+pub struct OtherCard;
+
+impl fmt::Display for OtherCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Windows is set to run Unborder on another graphics card. In the graphics settings \
+             there, choose “Let Windows decide” for Unborder, and start it again"
+        )
+    }
+}
+
+/// Why the screen cannot be captured, on a computer with this many graphics cards.
+fn refusal(error: Error, cards: usize) -> anyhow::Error {
+    if error.code() == DXGI_ERROR_UNSUPPORTED && cards > 1 {
+        anyhow::Error::from(error).context(OtherCard)
+    } else {
+        anyhow::Error::from(error).context("the screen cannot be captured")
+    }
 }
 
 /// Everything has to be made again.
@@ -597,6 +621,24 @@ pub(super) mod tests {
         // They still have the old one when they start again.
         let _third = Capture::start_with(&system, &gpu, SIZE);
         assert_eq!(system.asked.get(), (2, 2));
+    }
+
+    /// The user can only do something about it if there is another graphics card.
+    #[test]
+    fn another_graphics_card_is_a_reason_of_its_own() {
+        let error = |code, cards| refusal(Error::from(code), cards);
+        let other = error(DXGI_ERROR_UNSUPPORTED, 2);
+        assert!(other.is::<OtherCard>());
+        assert_eq!(code_of::<()>(Err(other)), Some(DXGI_ERROR_UNSUPPORTED));
+        for (code, cards) in [
+            (DXGI_ERROR_UNSUPPORTED, 1),
+            (E_ACCESSDENIED, 2),
+            (DXGI_ERROR_SESSION_DISCONNECTED, 2),
+        ] {
+            let error = error(code, cards);
+            assert_eq!(error.to_string(), "the screen cannot be captured");
+            assert_eq!(code_of::<()>(Err(error)), Some(code));
+        }
     }
 
     #[test]

@@ -12,7 +12,9 @@ use windows::{
         Foundation::{LUID, POINT, RECT},
         Graphics::{
             Direct3D11::*,
-            Dxgi::{Common::*, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1},
+            Dxgi::{
+                Common::*, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1,
+            },
             Gdi::{
                 DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR,
                 MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
@@ -108,6 +110,18 @@ impl Gpu {
                 adapter: adapter.GetDesc1()?.AdapterLuid,
             })
         }
+    }
+
+    /// How many graphics cards there are. What Windows does without one does not count.
+    pub fn cards(&self) -> usize {
+        let is_real = |adapter: &IDXGIAdapter1| {
+            let software = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+            unsafe { adapter.GetDesc1() }.is_ok_and(|desc| desc.Flags & software == 0)
+        };
+        (0..)
+            .map_while(|i| unsafe { self.factory.EnumAdapters1(i) }.ok())
+            .filter(is_real)
+            .count()
     }
 
     pub fn adapter(&self) -> [u8; 8] {

@@ -199,6 +199,10 @@ Also good to know:
   on both computers. Unborder tells you so the first time you move the pointer there. If it is
   on, open the window: it shows a message if the laptop does not allow it or cannot do it. The
   mouse and keyboard work there in any case.
+- **Unborder says that Windows is set to run it on another graphics card.** Windows only lets a program
+  capture a screen with the graphics card that the screen is connected to. On the laptop, open
+  **Settings > System > Display > Graphics**, choose **Let Windows decide** for Unborder or remove it
+  from the list, and start Unborder there again.
 - **The lock screen of a computer does not react.** Lock that computer, wait ten seconds, unlock it
   at its own keyboard and look at its log (see below). It should say
   `the lock screen can be used from other devices`, or why not. If it says nothing about that, you
