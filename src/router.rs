@@ -138,6 +138,9 @@ pub struct Router {
     /// When that was, if a pinned screen has disappeared. It only means something while there is
     /// `surprised`, because it stays when the wait is over.
     pinned_gone: Option<Instant>,
+    /// The device whose screen the user is unpinning right now. That a screen is not pinned any more
+    /// can have other reasons, too, and then the user does not expect it.
+    pub unpinning: Option<DeviceId>,
     /// The screen of the device that the pointer is on is pinned, or was when it got there.
     on_pinned: bool,
     pub switch_at_edges: bool,
@@ -162,6 +165,7 @@ impl Router {
             typed: None,
             surprised: None,
             pinned_gone: None,
+            unpinning: None,
             on_pinned: false,
             switch_at_edges,
         }
@@ -202,8 +206,7 @@ impl Router {
     /// that is not pinned any more if its screen `is_shown` no longer, or if no edge leads back.
     #[must_use]
     pub fn set_pins(&mut self, pins: Pins, is_shown: impl Fn(DeviceId) -> bool) -> Option<Pointer> {
-        // Without those whose monitor is gone.
-        let before = std::mem::replace(&mut self.pins, pins);
+        self.pins = pins;
         self.share_monitors();
         let id = self.focus()?;
         if self.pins.contains_key(&id) {
@@ -214,9 +217,8 @@ impl Router {
         let has_way_back = self.switch_at_edges && self.layout.side_of(id, self.me).is_some();
         if self.on_pinned && !(is_shown && has_way_back) {
             let pointer = self.release();
-            if is_shown && before.contains_key(&id) {
-                // The user has unpinned it, so nothing has disappeared.
-                self.pinned_gone = None;
+            if is_shown && self.unpinning == Some(id) {
+                self.pinned_gone = None; // It has not disappeared.
             }
             pointer
         } else {
@@ -1289,14 +1291,19 @@ mod tests {
     fn a_pin_does_not_end_up_here_after_a_pinned_screen_is_gone() {
         const DIGITS: [u16; 3] = [0x31, 0x32, 0x33];
         // Whatever the reason is.
-        let ways: [fn(&mut Router) -> Option<Pointer>; 4] = [
+        let ways: [fn(&mut Router) -> Option<Pointer>; 5] = [
             |router| router.set_pins(Pins::new(), |_| false),
             |router| router.remove_peer(B),
             |router| {
-                // The screen is shown on another monitor for a moment, but no edge leads back.
+                // It is not pinned any more, but the user has only unpinned another one.
                 router.switch_at_edges = false;
-                router.set_monitors(desktop(1920, 1080, 1.0));
+                router.unpinning = Some(C);
                 router.set_pins(Pins::new(), |_| true)
+            },
+            |router| {
+                // It was disappearing already when the user unpinned it.
+                router.unpinning = Some(B);
+                router.set_pins(Pins::new(), |_| false)
             },
             |router| {
                 router.set_monitors(desktop(1920, 1080, 1.0));
@@ -1395,8 +1402,10 @@ mod tests {
                 assert_eq!(r.key(0x31, true), SWALLOW);
                 assert_eq!(r.key(0x31, false), SWALLOW);
             }
+            r.router.unpinning = Some(B);
             let pointer = r.router.set_pins(Pins::new(), |_| true);
             assert_eq!(pointer, Some(Pointer::ShowAt(1919, 540)));
+            r.router.unpinning = None;
             r
         };
         let mut r = unpinned(false);

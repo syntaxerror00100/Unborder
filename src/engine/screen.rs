@@ -240,6 +240,7 @@ impl Engine {
 
     /// Whether and where to show the screen of a device.
     pub(super) fn set_show(self: &Arc<Self>, id: DeviceId, show: Option<Show>) {
+        let is_pinned = show.as_ref().is_some_and(|show| show.pinned);
         {
             let mut config = self.config();
             let (me, monitors) = (self.identity.id, self.monitors.lock().unwrap());
@@ -247,7 +248,6 @@ impl Engine {
             let Some(paired) = config.paired.get_mut(&id) else {
                 return;
             };
-            let is_pinned = show.as_ref().is_some_and(|show| show.pinned);
             paired.show = show;
             paired.show_offered = true;
             if is_pinned {
@@ -259,7 +259,9 @@ impl Engine {
             }
             config.save();
         }
+        self.router.lock().unwrap().unpinning = (!is_pinned).then_some(id);
         self.update_viewers();
+        self.router.lock().unwrap().unpinning = None;
         self.refresh();
     }
 
