@@ -161,6 +161,17 @@ impl Engine {
         let approved = approved.context("reading which devices are approved")?;
         let (mut config, identity) = Config::load(dir, approved.as_ref())?;
         let unapproved = config.unapproved.join(", ");
+        if let (Some(guard), Some(mut devices)) = (&guard, approved) {
+            // Whoever was removed while this could not write there would be trusted again if another
+            // program put them back into the settings.
+            let count = devices.len();
+            devices.retain(|id| config.paired.contains_key(id));
+            if devices.len() < count
+                && let Err(e) = guard.set_approved(&devices)
+            {
+                log!("removed devices are still approved: {e:#}");
+            }
+        }
         let monitors = platform::screen::monitors();
         if pins::fix_places(&mut config, identity.id, &monitors) {
             config.save();

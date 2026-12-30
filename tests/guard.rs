@@ -138,14 +138,28 @@ fn devices_that_are_only_in_the_file_are_removed() {
         let person = Person::who_has_approved(approved.clone());
         let a = Device::start_paired_and_guarded("alpha", intruder, person.clone());
         assert!(a.engine.view().devices.is_empty());
-        assert_eq!(person.approved().unwrap(), approved);
+        assert!(!person.approved().unwrap().contains(&intruder));
         assert!(person.questions().is_empty());
         let notice = a.engine.view().notice.unwrap();
         assert!(notice.contains("other"), "{notice}");
     }
 
     let person = Person::who_has_approved([friend].into());
-    let a = Device::start_paired_and_guarded("alpha", friend, person);
+    let a = Device::start_paired_and_guarded("alpha", friend, person.clone());
     assert_eq!(a.other().id, friend);
     assert_eq!(a.engine.view().notice, None);
+    assert_eq!(person.approved().unwrap(), [friend].into());
+}
+
+#[test]
+fn a_device_that_was_removed_with_normal_rights_is_not_approved_any_more() {
+    let (friend, removed) = (DeviceId([9; 32]), DeviceId([66; 32]));
+    let person = Person::who_has_approved([friend, removed].into());
+    let a = Device::start_paired_and_guarded("alpha", friend, person.clone());
+    assert_eq!(person.approved().unwrap(), [friend].into());
+    assert_eq!(a.engine.view().notice, None, "nothing is wrong");
+
+    // So it is of no use to put it back into the file.
+    let a = Device::start_paired_and_guarded("alpha", removed, person);
+    assert!(a.engine.view().devices.is_empty());
 }
