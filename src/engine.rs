@@ -171,9 +171,15 @@ impl std::error::Error for Refused {}
 #[derive(Default)]
 struct Telling {
     is_on: bool,
-    /// Who has done it since, and how the arrangement was after each change. It may have been
-    /// changed back.
-    next: Option<(DeviceId, BTreeSet<String>)>,
+    next: Option<Changes>,
+}
+
+#[derive(Default)]
+struct Changes {
+    by: BTreeSet<DeviceId>,
+    /// How the arrangement was after each of them. It may have been changed back.
+    seen: BTreeSet<String>,
+    has_more: bool,
 }
 
 /// A device that announces itself. Anybody can announce any device, so each address could be that of
@@ -961,10 +967,12 @@ impl Engine {
         {
             let now = self.places();
             let mut telling = self.telling.lock().unwrap();
-            let (who, seen) = telling.next.get_or_insert((by, BTreeSet::new()));
-            *who = by;
-            if seen.len() < 8 {
-                seen.insert(now);
+            let changes = telling.next.get_or_insert_default();
+            changes.by.insert(by);
+            if changes.seen.len() < 8 {
+                changes.seen.insert(now);
+            } else {
+                changes.has_more |= !changes.seen.contains(&now);
             }
             if std::mem::replace(&mut telling.is_on, true) {
                 return; // The user needs the time to read what they have just been told.
@@ -977,8 +985,8 @@ impl Engine {
                     telling.is_on = telling.next.is_some();
                     telling.next.take()
                 };
-                let Some((by, seen)) = next else { return };
-                e.show_arrangement(by, seen);
+                let Some(changes) = next else { return };
+                e.show_arrangement(changes);
                 thread::sleep(TELL_EVERY);
             }
         });
@@ -1017,14 +1025,22 @@ impl Engine {
         sides.join(" ")
     }
 
-    fn show_arrangement(&self, by: DeviceId, mut seen: BTreeSet<String>) {
-        let (by, now) = (self.name_of(by), self.places());
-        seen.remove(&now);
-        let meanwhile = seen.iter().map(|places| format!(" Before that: {places}"));
-        let text = format!(
-            "{now}{} “{by}” has changed this. If that was not you, remove “{by}”.",
-            meanwhile.collect::<String>(),
-        );
+    fn show_arrangement(&self, mut changes: Changes) {
+        let by = changes
+            .by
+            .iter()
+            .map(|id| format!("“{}”", self.name_of(*id)));
+        let (by, now) = (by.collect::<Vec<_>>().join(" and "), self.places());
+        // The system cuts off long messages, so what matters most comes first.
+        let mut text =
+            format!("This came from {by}. If it was not you, remove that computer. Now: {now}");
+        changes.seen.remove(&now);
+        for places in changes.seen {
+            text += &format!(" Before that: {places}");
+        }
+        if changes.has_more {
+            text += " There were even more changes.";
+        }
         let title = "Your computers were rearranged";
         platform::notify(title, &text, |h| h.open_window());
         self.notice(text);

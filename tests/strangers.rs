@@ -454,6 +454,7 @@ fn nobody_takes_the_place_of_another_device_unnoticed() {
     let (below, right) = (Identity::generate(), Identity::generate());
     let (device, peer, _right) = device_between(&below, &right);
     let arrange = |cells: [(DeviceId, (i32, i32)); 3]| {
+        thread::sleep(Duration::from_millis(5)); // Each one has to be newer.
         let (rev, cells) = (now_ms(), cells.into());
         let layout = Layout { rev, cells };
         peer.control.send(Msg::Layout(layout)).unwrap();
@@ -464,25 +465,46 @@ fn nobody_takes_the_place_of_another_device_unnoticed() {
     arrange([(me, (5, 5)), (below.id, (5, 6)), (right.id, (6, 5))]);
     assert_eq!(device.engine.view().notice, None);
 
-    thread::sleep(Duration::from_millis(5)); // The second one has to be newer.
     // It cannot hide behind the name of the other one either.
     peer.control.send(Msg::Name("right".into())).unwrap();
     arrange([(me, (0, 0)), (below.id, (1, 0)), (right.id, (2, 0))]);
     assert_eq!(push_over_the_right_edge(&device), Some(below.id));
     let notice = device.until("a warning", |v| v.notice);
-    let now = "On the right: “right (2)”, “right”.";
-    assert!(notice.starts_with(now), "{notice}");
+    let from = "This came from “right (2)”. If it was not you, remove that computer. Now: ";
+    let before = "On the right: “right (2)”, “right”.";
+    assert_eq!(notice, format!("{from}{before}"));
 
-    // Changing it back before the user has read this is no way out.
-    thread::sleep(Duration::from_millis(5));
-    arrange([(me, (0, 0)), (below.id, (0, -1)), (right.id, (1, 0))]);
-    thread::sleep(Duration::from_millis(5));
-    arrange([(me, (0, 0)), (below.id, (0, 1)), (right.id, (1, 0))]);
-    let now =
-        "On the right: “right”. Below: “right (2)”. Before that: On the right: “right”. Above: ";
-    device.until("another warning", |v| {
-        v.notice?.starts_with(now).then_some(())
+    // Changing it back before the user has read this is no way out, and neither is doing it more
+    // often than a message can tell.
+    let (left, right_side, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
+    for (below_at, right_at) in [
+        (up, right_side),
+        (up, left),
+        (up, down),
+        (down, left),
+        (down, up),
+        (left, up),
+        (left, down),
+        (left, right_side),
+        (right_side, up),
+        (down, right_side),
+    ] {
+        arrange([(me, (0, 0)), (below.id, below_at), (right.id, right_at)]);
+    }
+    let now = "On the right: “right”. Below: “right (2)”.";
+    let notice = device.until("another warning", |v| {
+        v.notice
+            .filter(|notice| *notice != format!("{from}{before}"))
     });
+    assert!(
+        notice.starts_with(&format!("{from}{now} Before that: ")),
+        "{notice}"
+    );
+    assert_eq!(notice.matches("Before that").count(), 8, "{notice}");
+    assert!(
+        notice.ends_with(" There were even more changes."),
+        "{notice}"
+    );
 }
 
 /// Somebody may have removed the other device there, but not here.

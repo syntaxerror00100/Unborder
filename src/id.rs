@@ -79,11 +79,16 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
+/// Messages put names in these. With them, one name could look like several, or like the rest of the
+/// message.
+const QUOTATION_MARKS: &str = "\"“”„‟«»″‶〝〞〟＂";
+
 /// Names arrive from the network and are shown to people, so keep them short and printable.
 pub fn clean_name(name: &str) -> String {
     let name: String = name
         .chars()
         .filter(|c| c.is_whitespace() || !(c.is_control() || is_invisible(*c)))
+        .map(|c| if QUOTATION_MARKS.contains(c) { '\'' } else { c })
         .collect();
     // Different kinds and numbers of spaces look the same, too.
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -114,6 +119,8 @@ mod tests {
         assert_eq!(clean_name("\n"), "Unnamed device");
         assert_eq!(clean_name("\u{202E}La\u{200B}ptop\u{FEFF}"), "Laptop");
         assert_eq!(clean_name("My\u{A0}\u{3000} PC\u{2028}"), "My PC");
+        // Messages put names in quotation marks.
+        assert_eq!(clean_name("a”, “b\" „c‟ «d»"), "a', 'b' 'c' 'd'");
         assert_eq!(clean_name("Büro – 事務所"), "Büro – 事務所");
         assert_eq!(clean_name(&"x".repeat(100)).len(), 40);
     }
