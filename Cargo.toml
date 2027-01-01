@@ -2,7 +2,7 @@
 name = "unborder"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "One mouse, one keyboard and one clipboard across all your computers."
 license = "MIT"
 repository = "https://github.com/syntaxerror00100/Unborder"

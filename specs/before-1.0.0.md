@@ -50,8 +50,8 @@ If the field was not shown, it says why.
   then, and no update is offered to them.
 - Without a certificate, Windows shows "Unknown publisher" and SmartScreen warns. A name there needs a certificate
   that costs money.
-- The program should be compiled once with Rust 1.89, the oldest version it promises to support. That installs a
-  second version of Rust.
+- Checked on 2027-01-01: the oldest version of Rust is 1.95, because egui 0.38 needs that, and not 1.89 as Unborder has
+  said since 0.1.0. It was built and tested with 1.101, which the user has installed. Nobody has tried 1.95 itself.
 - The website and the README may only go public together with the release.
 - The branch `steady-picture`: 60 even pictures per second while the graphics card of the laptop is too busy for more.
   It gets into 1.0.0 only if the user notices the difference with the laptop at 165 Hz. Their first test of it (0.5.1)

@@ -224,7 +224,7 @@ Also good to know:
 
 ## Build
 
-You need [Rust](https://rustup.rs) 1.89 or later.
+You need [Rust](https://rustup.rs) 1.95 or later.
 
 ```
 cargo build --release
