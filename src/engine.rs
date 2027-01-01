@@ -1450,7 +1450,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Versions before 1.0.1 do not check whether somebody is in between.
+    /// Older versions do not check whether somebody is in between.
     #[test]
     fn an_address_is_only_stored_if_the_device_itself_is_there() {
         let friend = Identity::generate();

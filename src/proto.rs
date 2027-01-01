@@ -22,8 +22,8 @@ pub struct Hello {
 }
 
 /// Comes right after `Hello` in the same message: where the sender has looked for the other device.
-/// That one knows whether it is there, or somebody in between who passes everything on. Versions
-/// before 1.0.1 do not send it, and do not see it.
+/// That one knows whether it is there, or somebody in between who passes everything on. Older versions
+/// do not send it, and do not see it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dialled {
     pub at: IpAddr,
@@ -32,7 +32,7 @@ pub struct Dialled {
 }
 
 /// Comes right after `Reply::Welcome` in the same message: whether the sender is where the other one
-/// has looked for it. Versions before 1.0.1 do not send it, and do not see it.
+/// has looked for it. Older versions do not send it, and do not see it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Checked(pub bool);
 

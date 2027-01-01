@@ -148,8 +148,9 @@ router, and then there is no other way. But somebody could also have taken over 
 device had before. So that one is only used without this condition after ten seconds of refusals, and
 if the device is not announced anywhere else: in the same network, it would be heard by then. After
 that, it is used right away until the program ends or the device is announced elsewhere. An address is
-stored only if the device has confirmed that it is there itself. Versions before 1.0.1 know nothing of
-all this, so the protection begins when both have a later one.
+stored only if the device has confirmed that it is there itself. Older versions know nothing of all
+this, so the protection begins when both have this one. They are 0.3.0 and before, and a 1.0.0 that was
+withdrawn on the day of its release, 1 January 2027.
 
 Two things are left. Where announcements do not arrive, whoever takes over the old address is in
 between after ten seconds. And somebody who keeps announcing a device that is behind a router keeps it

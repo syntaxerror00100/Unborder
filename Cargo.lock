@@ -3129,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "unborder"
-version = "1.0.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake2",

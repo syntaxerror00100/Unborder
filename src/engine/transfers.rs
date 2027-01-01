@@ -81,7 +81,7 @@ impl Engine {
     // Clipboard
 
     /// Another device copied something. That is not passed on: a third one may be connected to this
-    /// device, but not, or no longer, to the one where it was copied. Versions before 1.0.1 do.
+    /// device, but not, or no longer, to the one where it was copied. Older versions do.
     pub(super) fn offered(&self, from: DeviceId, offer: ClipOffer) {
         if !self.config().settings.share_clipboard {
             return;

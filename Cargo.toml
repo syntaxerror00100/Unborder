@@ -1,6 +1,6 @@
 [package]
 name = "unborder"
-version = "1.0.1"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "One mouse, one keyboard and one clipboard across all your computers."
