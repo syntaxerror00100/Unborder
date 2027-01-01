@@ -146,9 +146,14 @@ they could cut it off whenever they like. So the device that connects says where
 the other one refuses if that is not its own address. The user may have typed in the address of a
 router, and then there is no other way. But somebody could also have taken over the address that the
 device had before. So that one is only used without this condition after ten seconds of refusals, and
-if the device is not announced anywhere else: it would be heard by then. An address is stored only if
-the device has confirmed that it is there itself. Versions before 1.0.1 know nothing of all this, so
-the protection begins when both have a later one.
+if the device is not announced anywhere else: in the same network, it would be heard by then. After
+that, it is used right away until the program ends or the device is announced elsewhere. An address is
+stored only if the device has confirmed that it is there itself. Versions before 1.0.1 know nothing of
+all this, so the protection begins when both have a later one.
+
+Two things are left. Where announcements do not arrive, whoever takes over the old address is in
+between after ten seconds. And somebody who keeps announcing a device that is behind a router keeps it
+from connecting. They could do so anyway, by disturbing the network.
 
 Every device has the same arrangement, and the latest edit wins. An edit is later than the one
 before it even if the clock of another device is ahead. A device only keeps the places of those it

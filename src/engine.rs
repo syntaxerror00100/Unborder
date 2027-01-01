@@ -75,6 +75,9 @@ pub struct Engine {
     router: Mutex<Router>,
     peers: Mutex<HashMap<DeviceId, Peer>>,
     redial: Mutex<HashMap<DeviceId, Redial>>,
+    /// Those that could only be reached through somebody in between, since the program was started.
+    /// It takes a while to find that out.
+    behind_router: Mutex<HashSet<DeviceId>>,
     nearby: Mutex<HashMap<DeviceId, Nearby>>,
     pairing: Mutex<pairing::Pairings>,
     transfers: Mutex<Vec<transfers::Transfer>>,
@@ -260,6 +263,7 @@ impl Engine {
             dir: dir.to_owned(),
             peers: Default::default(),
             redial: Default::default(),
+            behind_router: Default::default(),
             nearby: Default::default(),
             pairing: Default::default(),
             transfers: Default::default(),
@@ -538,7 +542,10 @@ impl Engine {
         let mut is_passed_on = false;
         for address in saved.into_iter().chain(others) {
             match self.dial_at(id, address, true) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.behind_router.lock().unwrap().remove(&id);
+                    return Ok(());
+                }
                 Err(_) if self.is_connected(id) => return Ok(()), // The other one was faster.
                 Err(e) => {
                     is_passed_on |= Some(address) == saved && e.is::<Refused>();
@@ -552,26 +559,36 @@ impl Engine {
 
         // The user may have typed in the address of a router that passes this on. But it can also be
         // somebody who has taken over that address. Then the device announces another one.
-        let is_only_way = {
+        let is_long = {
             let mut redial = self.redial.lock().unwrap();
             let since = &mut redial.entry(id).or_default().passed_on_since;
             *since = is_passed_on.then(|| since.unwrap_or_else(Instant::now));
             since.is_some_and(|since| since.elapsed() >= NO_OTHER_WAY)
         };
-        match saved.filter(|_| is_only_way) {
-            Some(saved) if announced().iter().all(|a| a.ip() == saved.ip()) => {
-                self.dial_at(id, saved, false)
-            }
-            _ => Err(last),
+        let Some(saved) = saved.filter(|_| is_passed_on) else {
+            return Err(last);
+        };
+        if announced().iter().any(|a| a.ip() != saved.ip()) {
+            self.behind_router.lock().unwrap().remove(&id);
+            return Err(last);
         }
+        if !is_long && !self.behind_router.lock().unwrap().contains(&id) {
+            return Err(last);
+        }
+        self.dial_at(id, saved, false)?;
+        self.behind_router.lock().unwrap().insert(id);
+        Ok(())
     }
 
     fn dial_at(self: &Arc<Self>, id: DeviceId, address: SocketAddr, directly: bool) -> Result<()> {
         let session = random_u64();
         let purpose = Purpose::Control { session };
-        let (control, reply, is_there) = self.open(address, directly, Some(id), purpose)?;
+        let (control, reply, checked) = self.open(address, directly, Some(id), purpose)?;
         match reply {
-            Reply::Welcome { name } => self.remember(id, &name, is_there.then_some(address)),
+            Reply::Welcome { name } => {
+                let is_there = checked == Some(Checked(true));
+                self.remember(id, &name, is_there.then_some(address));
+            }
             Reply::NotPaired => {
                 // It has proven its identity, so this really is the device that forgot us.
                 let name = self.name_of(id);
@@ -611,14 +628,14 @@ impl Engine {
     }
 
     /// Connects and introduces this device.
-    /// `directly` if nobody may be in between. See `Dialled`. Returns whether that is certain, too.
+    /// `directly` if nobody may be in between. See `Dialled`.
     fn open(
         &self,
         address: SocketAddr,
         directly: bool,
         expected: Option<DeviceId>,
         purpose: Purpose,
-    ) -> Result<(Link, Reply, bool)> {
+    ) -> Result<(Link, Reply, Option<Checked>)> {
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
         let mut link = Link::connect(stream, &self.identity, Instant::now() + GREET_FOR)?;
         ensure!(
@@ -637,8 +654,8 @@ impl Engine {
         };
         let at = address.ip();
         link.tx.send(&(hello, Dialled { at, directly }))?;
-        let (reply, checked) = link.rx.recv_with::<Reply, Checked>()?;
-        Ok((link, reply, checked == Some(Checked(true))))
+        let (reply, checked) = link.rx.recv_with()?;
+        Ok((link, reply, checked))
     }
 
     /// Nothing if there are too many already.
@@ -1483,6 +1500,11 @@ mod tests {
         // The user was faster.
         assert!(!engine.call_window(ToWindow::Appear));
         assert!(!engine.call_window(ToWindow::Focus));
+        assert!(matches!(first(&engine), Some(ToWindow::View(_))));
+        // It was closed before it could be told.
+        let window = engine.window_opened().unwrap();
+        assert!(engine.call_window(ToWindow::Appear));
+        engine.window_closed(window);
         assert!(matches!(first(&engine), Some(ToWindow::View(_))));
         std::fs::remove_dir_all(dir).unwrap();
     }

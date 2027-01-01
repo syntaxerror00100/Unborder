@@ -89,6 +89,7 @@ impl Engine {
             let mut state = self.window.state.lock().unwrap();
             if state.open == Some(window) {
                 state.open = None;
+                state.call = None; // That was for this one.
             }
             self.window.changed.notify_all();
         }

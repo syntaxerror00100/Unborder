@@ -47,7 +47,10 @@ fn run_background(dir: &Path, at_sign_in: bool) -> Result<()> {
         return Ok(());
     }
     let engine = Engine::start(dir, platform::input::desktop(), platform::guard()?)?;
-    ipc::serve(engine.clone(), dir)?;
+    // The mouse and keyboard matter more than the window.
+    if let Err(e) = ipc::serve(engine.clone(), dir) {
+        unborder::log!("the window cannot be used: {e:#}");
+    }
     let handler: Arc<dyn platform::Handler> = Arc::new(engine);
     platform::clipboard::start(handler.clone());
     platform::input::capture(handler.clone());

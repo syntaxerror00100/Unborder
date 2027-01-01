@@ -227,13 +227,17 @@ impl Engine {
                     log!("pairing: {error:#}");
                     anyhow!("It could not be reached.")
                 });
-            let result = result.and_then(|(mut link, reply, is_there)| match reply {
+            let result = result.and_then(|(mut link, reply, checked)| match reply {
                 Reply::Welcome { name } => {
                     let is_wanted = e.pairing.lock().unwrap().get(id).is_some();
                     ensure!(is_wanted, "cancelled"); // Do not bother anybody over there.
                     let code = ask_for_code(&mut link)?;
                     // What is announced can be wrong, and what was typed in is up to the user.
-                    let address = (is_there || to.is_none()).then_some(address);
+                    let is_certain = checked == Some(Checked(true)) || to.is_none();
+                    let address = is_certain.then_some(address);
+                    if checked == Some(Checked(false)) {
+                        e.behind_router.lock().unwrap().insert(link.peer);
+                    }
                     e.pair(id, link, code, &clean_name(&name), address, false)
                 }
                 Reply::WrongVersion => bail!("It uses a different version of Unborder."),
