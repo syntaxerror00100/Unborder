@@ -67,11 +67,23 @@ pub fn random_u64() -> u64 {
     u64::from_le_bytes(random())
 }
 
+/// Characters that nobody sees, and those that turn around the direction of a text. With them, two
+/// names could look the same, and one could look like something else.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// Names arrive from the network and are shown to people, so keep them short and printable.
 pub fn clean_name(name: &str) -> String {
     let name: String = name
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(40)
         .collect::<String>()
         .trim()
@@ -99,6 +111,8 @@ mod tests {
     fn names_are_cleaned() {
         assert_eq!(clean_name(" Desk\n\u{7} "), "Desk");
         assert_eq!(clean_name("\n"), "Unnamed device");
+        assert_eq!(clean_name("\u{202E}La\u{200B}ptop\u{FEFF}"), "Laptop");
+        assert_eq!(clean_name("Büro – 事務所"), "Büro – 事務所");
         assert_eq!(clean_name(&"x".repeat(100)).len(), 40);
     }
 }

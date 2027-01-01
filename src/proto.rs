@@ -6,6 +6,7 @@ use crate::{
     screen::Size,
 };
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// Bump when a change would confuse an older version.
 pub const VERSION: u16 = 2;
@@ -19,6 +20,11 @@ pub struct Hello {
     pub port: u16,
     pub purpose: Purpose,
 }
+
+/// Comes right after `Hello` in the same message, if only an announcement says where the other device
+/// is. That one knows whether it is there. Versions before 1.0.1 do not send it, and do not see it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnnouncedAt(pub IpAddr);
 
 /// Input, bulk data and pictures of screens use separate connections, so that neither a large
 /// file nor a busy screen delays the pointer.

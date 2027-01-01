@@ -214,7 +214,25 @@ impl Sender {
 }
 
 impl Receiver {
+    /// Whatever comes after it in the same message is left out. So newer versions can add something
+    /// that older ones do not know.
     pub fn recv<T: DeserializeOwned>(&mut self) -> Result<T> {
+        let n = self.recv_plain()?;
+        Ok(postcard::from_bytes(&self.plain[..n])?)
+    }
+
+    /// The same with something that may come after it.
+    pub fn recv_with<T: DeserializeOwned, M: DeserializeOwned>(
+        &mut self,
+    ) -> Result<(T, Option<M>)> {
+        let n = self.recv_plain()?;
+        let (message, rest) = postcard::take_from_bytes(&self.plain[..n])?;
+        let more = (!rest.is_empty()).then(|| postcard::from_bytes(rest));
+        Ok((message, more.transpose()?))
+    }
+
+    /// Returns how long it is.
+    fn recv_plain(&mut self) -> Result<usize> {
         let mut len = [0; 2];
         self.stream.read_exact(&mut len)?;
         let len = u16::from_le_bytes(len) as usize;
@@ -228,7 +246,7 @@ impl Receiver {
             .noise
             .read_message(self.nonce, &self.frame, &mut self.plain)?;
         self.nonce += 1;
-        Ok(postcard::from_bytes(&self.plain[..n])?)
+        Ok(n)
     }
 
     /// How long the other end may be silent from now on. There is no deadline after this.
@@ -293,6 +311,20 @@ mod tests {
         });
         let client = Link::connect(TcpStream::connect(addr).unwrap(), &a, soon()).unwrap();
         (client, t.join().unwrap(), a, b)
+    }
+
+    /// This is how newer versions can say more without confusing older ones.
+    #[test]
+    fn something_may_come_after_a_message() {
+        let (mut client, mut server, ..) = pair();
+        client.tx.send(&("old", 5_u32)).unwrap();
+        assert_eq!(server.rx.recv::<String>().unwrap(), "old");
+        client.tx.send(&("old", 5_u32)).unwrap();
+        let (old, more) = server.rx.recv_with::<String, u32>().unwrap();
+        assert_eq!((old.as_str(), more), ("old", Some(5)));
+        client.tx.send(&"old").unwrap();
+        let (old, more) = server.rx.recv_with::<String, u32>().unwrap();
+        assert_eq!((old.as_str(), more), ("old", None));
     }
 
     #[test]

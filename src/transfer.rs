@@ -312,7 +312,8 @@ impl Incoming {
         self.finish_file_if_complete()
     }
 
-    pub fn finish(mut self) -> Result<Received> {
+    /// If it ends too early, `has_files` still tells whether some are there.
+    pub fn finish(&mut self) -> Result<Received> {
         ensure!(self.open.is_none(), "ended in the middle of a file");
         if self.tops.is_empty() {
             return Ok(Received::Bytes(std::mem::take(&mut self.memory)));

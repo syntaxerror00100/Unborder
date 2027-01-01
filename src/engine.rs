@@ -10,7 +10,7 @@ mod view;
 use crate::{
     config::{Config, Paired},
     discovery::{self, Beacon},
-    geometry::Desktop,
+    geometry::{Desktop, Side},
     guard::Guard,
     id::{DeviceId, clean_name, random_u64},
     log,
@@ -18,7 +18,8 @@ use crate::{
     outbox::{Next, Outbox},
     pins, platform,
     proto::{
-        Bulk, Button, ClipKind, ClipOffer, Hello, Input, Key, Msg, Purpose, Reply, VERSION, Video,
+        AnnouncedAt, Bulk, Button, ClipKind, ClipOffer, Hello, Input, Key, Msg, Purpose, Reply,
+        VERSION, Video,
     },
     router::{Event, Outcome, Pointer, Router},
     screen::Monitor,
@@ -47,6 +48,10 @@ const SILENCE: Duration = Duration::from_secs(4);
 /// A device that was removed has this long to receive the message about it and hang up.
 const GOODBYE: Duration = Duration::from_secs(2);
 const MAX_NEARBY: usize = 64;
+/// How many addresses are kept for each of them.
+const MAX_ADDRESSES: usize = 4;
+/// How long the user has to read what has happened to the arrangement before they are told more.
+const TELL_EVERY: Duration = Duration::from_secs(10);
 /// How often to answer devices that ask who is there. Every device hears each answer.
 const ANSWER_EVERY: Duration = Duration::from_millis(500);
 /// Anyone on the network can connect, so limit how many are talked to at once, and for how long.
@@ -90,6 +95,7 @@ pub struct Engine {
     /// The monitors that other devices know about. Held while they are told, so that the latest
     /// ones arrive last.
     told_screens: Mutex<Desktop>,
+    telling: Mutex<Telling>,
     window: view::Window,
     /// Set to make `maintain` look for devices right away.
     look: (Mutex<bool>, Condvar),
@@ -128,9 +134,8 @@ struct Peer {
     video: Option<VideoLink>,
     /// How to open that link, on the device that opened the others.
     video_dial: Option<(SocketAddr, Redial)>,
-    /// The control link, and the others except for video.
     control: TcpStream,
-    streams: Vec<TcpStream>,
+    bulk_stream: Option<TcpStream>,
     latency: Arc<AtomicU32>,
 }
 
@@ -149,10 +154,35 @@ struct Redial {
     next: Option<Instant>,
 }
 
+/// Whether the user is being told that another device has changed the arrangement.
+#[derive(Default)]
+struct Telling {
+    is_on: bool,
+    /// Who has done it since.
+    next: Option<DeviceId>,
+}
+
+/// A device that announces itself. Anybody can announce any device, so each address could be that of
+/// somebody else, and none of them makes the others be forgotten.
 struct Nearby {
+    /// What it has said last.
     beacon: Beacon,
-    address: SocketAddr,
-    seen: Instant,
+    /// Where it has done so, and when. The last address is the newest one.
+    addresses: Vec<(SocketAddr, Instant)>,
+}
+
+impl Nearby {
+    fn address(&self) -> SocketAddr {
+        self.addresses.last().expect("there is always one").0
+    }
+
+    fn heard_at(&mut self, address: SocketAddr) {
+        self.addresses.retain(|(old, _)| old.ip() != address.ip());
+        if self.addresses.len() >= MAX_ADDRESSES {
+            self.addresses.remove(0);
+        }
+        self.addresses.push((address, Instant::now()));
+    }
 }
 
 impl Engine {
@@ -193,6 +223,7 @@ impl Engine {
         let engine = Arc::new(Self {
             port: listener.local_addr()?.port(),
             told_screens: Mutex::new(desktop.clone()),
+            telling: Default::default(),
             router: Mutex::new(Router::new(
                 identity.id,
                 desktop,
@@ -371,14 +402,13 @@ impl Engine {
                 return;
             }
             let address = SocketAddr::new(ip, beacon.port);
-            nearby.insert(
-                id,
-                Nearby {
-                    beacon,
-                    address,
-                    seen: Instant::now(),
-                },
-            );
+            let new = Nearby {
+                beacon: beacon.clone(),
+                addresses: vec![],
+            };
+            let nearby = nearby.entry(id).or_insert(new);
+            nearby.beacon = beacon;
+            nearby.heard_at(address);
             !known
         };
         if appeared {
@@ -425,7 +455,10 @@ impl Engine {
         let removed = {
             let mut nearby = self.nearby.lock().unwrap();
             let before = nearby.len();
-            nearby.retain(|_, n| n.seen.elapsed() < NEARBY_FOR);
+            nearby.retain(|_, n| {
+                n.addresses.retain(|(_, seen)| seen.elapsed() < NEARBY_FOR);
+                !n.addresses.is_empty()
+            });
             nearby.len() != before
         };
         if removed {
@@ -463,7 +496,11 @@ impl Engine {
     }
 
     fn dial(self: &Arc<Self>, id: DeviceId) -> Result<()> {
-        let announced = self.nearby.lock().unwrap().get(&id).map(|n| n.address);
+        let announced: Vec<_> = {
+            let nearby = self.nearby.lock().unwrap();
+            let addresses = nearby.get(&id).into_iter().flat_map(|n| &n.addresses);
+            addresses.map(|(address, _)| *address).collect()
+        };
         let saved = self
             .config()
             .paired
@@ -472,24 +509,32 @@ impl Engine {
             .address;
         // Anybody can announce any device. Where it was last time comes first, because there it has
         // proven who it is.
-        let mut addresses: Vec<_> = saved.into_iter().chain(announced).collect();
-        addresses.dedup();
+        let announced = announced.into_iter().filter(|a| Some(*a) != saved);
+        let announced = announced.map(|address| (address, true));
+        let addresses = saved.map(|address| (address, false)).into_iter();
 
         let mut last = anyhow!("no known address");
-        for address in addresses {
-            match self.dial_at(id, address) {
+        for (address, is_announced) in addresses.chain(announced) {
+            match self.dial_at(id, address, is_announced) {
                 Ok(()) => return Ok(()),
+                Err(_) if self.is_connected(id) => return Ok(()), // The other one was faster.
                 Err(e) => last = e,
             }
         }
         Err(last)
     }
 
-    fn dial_at(self: &Arc<Self>, id: DeviceId, address: SocketAddr) -> Result<()> {
+    fn dial_at(
+        self: &Arc<Self>,
+        id: DeviceId,
+        address: SocketAddr,
+        is_announced: bool,
+    ) -> Result<()> {
         let session = random_u64();
-        let (control, reply) = self.open(address, Some(id), Purpose::Control { session })?;
+        let purpose = Purpose::Control { session };
+        let (control, reply) = self.open(address, is_announced, Some(id), purpose)?;
         match reply {
-            Reply::Welcome { name } => self.remember(id, &name, address),
+            Reply::Welcome { name } => self.remember(id, &name, Some(address)),
             Reply::NotPaired => {
                 // It has proven its identity, so this really is the device that forgot us.
                 let name = self.name_of(id);
@@ -509,7 +554,7 @@ impl Engine {
         self.add_peer(control, session, None)?;
 
         let bulk = self
-            .open(address, Some(id), Purpose::Bulk { session })
+            .open(address, false, Some(id), Purpose::Bulk { session })
             .and_then(|(link, reply)| {
                 ensure!(matches!(reply, Reply::Welcome { .. }), "refused: {reply:?}");
                 self.add_bulk(link, session, None)
@@ -529,9 +574,11 @@ impl Engine {
     }
 
     /// Connects and introduces this device.
+    /// `is_announced` if only an announcement says that it is there.
     fn open(
         &self,
         address: SocketAddr,
+        is_announced: bool,
         expected: Option<DeviceId>,
         purpose: Purpose,
     ) -> Result<(Link, Reply)> {
@@ -541,13 +588,21 @@ impl Engine {
             expected.is_none_or(|id| id == link.peer),
             "another device answered"
         );
+        // The newest connection wins, and this one may have been held up by somebody in between.
+        let is_late = matches!(purpose, Purpose::Control { .. }) && self.is_connected(link.peer);
+        ensure!(!is_late, "it is connected already");
         let name = self.config().name.clone();
-        link.tx.send(&Hello {
+        let hello = Hello {
             version: VERSION,
             name,
             port: self.port,
             purpose,
-        })?;
+        };
+        if is_announced {
+            link.tx.send(&(hello, AnnouncedAt(address.ip())))?;
+        } else {
+            link.tx.send(&hello)?;
+        }
         let reply = link.rx.recv()?;
         Ok((link, reply))
     }
@@ -593,9 +648,16 @@ impl Engine {
     fn greet(self: &Arc<Self>, stream: TcpStream, greeting: Greeting) -> Result<()> {
         let ip = stream.peer_addr()?.ip();
         let mut link = Link::accept(stream, &self.identity, Instant::now() + GREET_FOR)?;
-        let hello: Hello = link.rx.recv()?;
+        let (hello, announced) = link.rx.recv_with::<Hello, AnnouncedAt>()?;
         if hello.version != VERSION {
             return link.tx.send(&Reply::WrongVersion);
+        }
+        let here = link.stream().local_addr()?.ip();
+        if announced.is_some_and(|AnnouncedAt(ip)| ip.to_canonical() != here.to_canonical()) {
+            // Somebody else has announced this device, and passes everything on to it. They cannot
+            // read it, but could cut it off at any time, and both would look there again.
+            link.tx.send(&Reply::Refused)?;
+            bail!("somebody is in between");
         }
         let id = link.peer;
         let name = clean_name(&hello.name);
@@ -608,7 +670,7 @@ impl Engine {
             Purpose::Pair => self.accept_pairing(link, welcome, name, address, greeting),
             _ if !paired => link.tx.send(&Reply::NotPaired),
             Purpose::Control { session } => {
-                self.remember(id, &name, address);
+                self.remember(id, &name, Some(address));
                 self.add_peer(link, session, Some(welcome))
             }
             Purpose::Bulk { session } => self.add_bulk(link, session, Some(welcome)),
@@ -616,12 +678,14 @@ impl Engine {
         }
     }
 
-    fn remember(&self, id: DeviceId, name: &str, address: SocketAddr) {
+    /// `address` is where it is, if that is certain enough to look there first the next time.
+    fn remember(&self, id: DeviceId, name: &str, address: Option<SocketAddr>) {
         let mut config = self.config();
+        let name = config.name_for(id, name);
         if let Some(paired) = config.paired.get_mut(&id) {
             let new = Paired {
-                name: clean_name(name),
-                address: Some(address),
+                name,
+                address: address.or(paired.address),
                 ..paired.clone()
             };
             if *paired != new {
@@ -685,7 +749,7 @@ impl Engine {
             video: None,
             video_dial: None,
             control: link.stream().try_clone()?,
-            streams: vec![],
+            bulk_stream: None,
             latency: latency.clone(),
         };
         {
@@ -779,6 +843,7 @@ impl Engine {
     ) -> Result<()> {
         match message {
             Msg::Input(input) => {
+                self.come_home_from(id);
                 held.track(input);
                 platform::input::inject(input);
                 self.stay_awake();
@@ -816,23 +881,32 @@ impl Engine {
             // because the next thing the other device sends is the same again.
             Msg::Layout(layout) if !layout.is_valid() => log!("{id:?} sent an invalid layout"),
             Msg::Layout(layout) => {
-                let layout = {
+                let me = self.identity.id;
+                let (layout, is_different) = {
                     let mut config = self.config();
                     ensure!(config.paired.contains_key(&id), "no longer paired");
                     if !config.layout.is_replaced_by(&layout) {
                         return Ok(());
                     }
-                    config.layout.adopt(self.identity.id, layout);
-                    config.tidy_layout(self.identity.id);
+                    let before = config.layout.seen_from(me);
+                    config.layout.adopt(me, layout);
+                    config.tidy_layout(me);
                     config.save();
-                    config.layout.clone()
+                    // With only one other device, there is none that it could take the place of.
+                    let is_different =
+                        config.paired.len() > 1 && config.layout.seen_from(me) != before;
+                    (config.layout.clone(), is_different)
                 };
                 self.router.lock().unwrap().set_layout(layout);
                 self.update_viewers();
                 self.refresh();
+                if is_different {
+                    self.tell_arrangement(id);
+                }
             }
             Msg::Clipboard(offer) => self.offered(id, offer),
             Msg::Drag { token, x, y } => {
+                self.come_home_from(id);
                 *self.drag_source.lock().unwrap() = Some((token, id));
                 if platform::drag::begin(token, (x, y)) {
                     let press = Input::Button {
@@ -851,8 +925,9 @@ impl Engine {
             }
             Msg::Name(name) => {
                 let mut config = self.config();
+                let name = config.name_for(id, &name);
                 if let Some(paired) = config.paired.get_mut(&id) {
-                    paired.name = clean_name(&name);
+                    paired.name = name;
                     config.save();
                 }
                 drop(config);
@@ -860,6 +935,73 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The user does not see that the keyboard leads to another device now than it did before, and
+    /// could type a password there. So they are told, whoever has changed it.
+    fn tell_arrangement(self: &Arc<Self>, by: DeviceId) {
+        {
+            let mut telling = self.telling.lock().unwrap();
+            telling.next = Some(by);
+            if std::mem::replace(&mut telling.is_on, true) {
+                return; // The user needs the time to read what they have just been told.
+            }
+        }
+        self.spawn("arrangement", move |e| {
+            loop {
+                let next = {
+                    let mut telling = e.telling.lock().unwrap();
+                    telling.is_on = telling.next.is_some();
+                    telling.next.take()
+                };
+                let Some(by) = next else { return };
+                e.show_arrangement(by);
+                thread::sleep(TELL_EVERY);
+            }
+        });
+    }
+
+    fn show_arrangement(&self, by: DeviceId) {
+        let text = {
+            let (config, me) = (self.config(), self.identity.id);
+            let name = |id: DeviceId| config.paired.get(&id).map(|paired| paired.name.as_str());
+            let sides = [
+                (Side::Left, "on the left"),
+                (Side::Right, "on the right"),
+                (Side::Up, "above"),
+                (Side::Down, "below"),
+            ];
+            let next = sides.iter().filter_map(|(side, place)| {
+                let next = name(config.layout.neighbor(me, *side, |_| true)?)?;
+                Some(format!("“{next}” is {place}"))
+            });
+            let next: Vec<_> = next.collect();
+            let next = if next.is_empty() {
+                "nothing is next to this one".into()
+            } else {
+                next.join(", ")
+            };
+            let by = name(by).unwrap_or("A computer");
+            format!(
+                "“{by}” has rearranged your computers. Now {next}. If that was not you, remove “{by}”."
+            )
+        };
+        let title = "The pointer leads somewhere else now";
+        platform::notify(title, &text, |h| h.open_window());
+        self.notice(text);
+    }
+
+    /// Brings the pointer and the keyboard back if they are on this device. What it gets from here
+    /// must not come back as its own input, or it could read along without anybody noticing.
+    fn come_home_from(&self, id: DeviceId) {
+        let pointer = {
+            let mut router = self.router.lock().unwrap();
+            if router.focus() != Some(id) {
+                return;
+            }
+            router.release()
+        };
+        self.set_pointer(pointer);
     }
 
     /// Sends to every connected device except the given one.
@@ -997,7 +1139,11 @@ impl Peer {
     /// Returns that link, which has to be shut down later.
     fn dismiss(self) -> TcpStream {
         self.outbox.close();
-        for stream in self.streams.into_iter().chain(self.video.map(|v| v.stream)) {
+        for stream in self
+            .bulk_stream
+            .into_iter()
+            .chain(self.video.map(|v| v.stream))
+        {
             let _ = stream.shutdown(Shutdown::Both);
         }
         self.control
@@ -1101,6 +1247,92 @@ mod tests {
             engine.heard(beacon, address.ip());
         }
         assert!(engine.nearby.lock().unwrap().len() <= MAX_NEARBY);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Paired with a device that is part of the test, and of which it knows no address.
+    fn paired_with(friend: DeviceId) -> (Arc<Engine>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = platform::protect(&Identity::generate().to_bytes()).unwrap();
+        let config = serde_json::json!({
+            "name": "alpha", "listen_on": "127.0.0.1", "port": 0, "key": encode_hex(&key),
+            "paired": { friend.to_string(): { "name": "beta", "address": null } },
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let engine = Engine::start(&dir, platform::input::desktop(), None).unwrap();
+        (engine, dir)
+    }
+
+    fn announce(engine: &Arc<Engine>, id: DeviceId, at: &TcpListener) {
+        let address = at.local_addr().unwrap();
+        let beacon = Beacon {
+            id,
+            name: "beta".into(),
+            port: address.port(),
+            query: false,
+            open: true,
+        };
+        engine.heard(beacon, address.ip());
+    }
+
+    fn accept_within(listener: &TcpListener, limit: Duration) -> Option<TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                return Some(stream);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn a_made_up_address_does_not_replace_the_real_one() {
+        let friend = DeviceId([0; 32]);
+        let (engine, dir) = paired_with(friend);
+        let real = TcpListener::bind("127.0.0.1:0").unwrap();
+        let strangers: Vec<_> = (2..5)
+            .map(|i| TcpListener::bind((format!("127.0.0.{i}"), 0)).unwrap())
+            .collect();
+        announce(&engine, friend, &real);
+        for _ in 0..10 {
+            strangers.iter().for_each(|s| announce(&engine, friend, s));
+        }
+        assert!(accept_within(&real, Duration::from_secs(8)).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Somebody can hold up a connection until the two have found each other, and would be in between
+    /// if it was still used then.
+    #[test]
+    fn a_connection_that_comes_too_late_replaces_nothing() {
+        let friend = Identity::generate();
+        let (engine, dir) = paired_with(friend.id);
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let stranger = TcpListener::bind("127.0.0.2:0").unwrap();
+        announce(&engine, friend.id, &stranger);
+        let held_up = accept_within(&stranger, Duration::from_secs(8)).expect("a connection");
+
+        let direct = TcpStream::connect(("127.0.0.1", engine.port())).unwrap();
+        let mut direct = Link::connect(direct, &friend, soon()).unwrap();
+        let hello = Hello {
+            version: VERSION,
+            name: "beta".into(),
+            port: 1,
+            purpose: Purpose::Control { session: 1 },
+        };
+        direct.tx.send(&hello).unwrap();
+        let reply: Reply = direct.rx.recv().unwrap();
+        assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
+
+        let mut late = Link::accept(held_up, &friend, soon()).unwrap();
+        assert!(late.rx.recv::<Hello>().is_err(), "it hangs up");
+        assert!(engine.is_connected(friend.id));
+        let address = engine.config().paired[&friend.id].address;
+        assert_eq!(address, Some("127.0.0.1:1".parse().unwrap()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

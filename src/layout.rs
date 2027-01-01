@@ -158,6 +158,13 @@ impl Layout {
         }
     }
 
+    /// Where the others are if `me` is in the middle.
+    pub fn seen_from(&self, me: DeviceId) -> BTreeMap<DeviceId, Cell> {
+        let (x, y) = self.cells.get(&me).copied().unwrap_or_default();
+        let others = self.cells.iter().filter(|(id, _)| **id != me);
+        others.map(|(id, c)| (*id, (c.0 - x, c.1 - y))).collect()
+    }
+
     pub fn remove(&mut self, id: DeviceId) {
         self.cells.remove(&id);
     }
@@ -177,6 +184,17 @@ mod tests {
     const A: DeviceId = DeviceId([1; 32]);
     const B: DeviceId = DeviceId([2; 32]);
     const C: DeviceId = DeviceId([3; 32]);
+
+    #[test]
+    fn moving_everything_changes_nothing_for_this_one() {
+        let mut moved = row();
+        for cell in moved.cells.values_mut() {
+            *cell = (cell.0 + 7, cell.1 - 3);
+        }
+        assert_eq!(moved.seen_from(A), row().seen_from(A));
+        moved.move_to(C, (8, -3)); // Where B was.
+        assert_eq!(moved.seen_from(A), [(B, (2, 0)), (C, (1, 0))].into());
+    }
 
     fn row() -> Layout {
         let mut l = Layout::default();

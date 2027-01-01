@@ -154,7 +154,9 @@ impl Engine {
     pub(super) fn pair_with_nearby(self: &Arc<Self>, id: DeviceId) {
         let found = {
             let nearby = self.nearby.lock().unwrap();
-            nearby.get(&id).map(|n| (n.address, n.beacon.name.clone()))
+            nearby
+                .get(&id)
+                .map(|n| (n.address(), n.beacon.name.clone()))
         };
         if let Some((address, name)) = found {
             self.start_pairing(address, Some(id), name);
@@ -218,10 +220,13 @@ impl Engine {
         };
         self.refresh();
         self.spawn("pair", move |e| {
-            let result = e.open(address, to, Purpose::Pair).map_err(|error| {
-                log!("pairing: {error:#}");
-                anyhow!("It could not be reached.")
-            });
+            // It was either chosen from those that are announced, or the address was typed in.
+            let result = e
+                .open(address, to.is_some(), to, Purpose::Pair)
+                .map_err(|error| {
+                    log!("pairing: {error:#}");
+                    anyhow!("It could not be reached.")
+                });
             let result = result.and_then(|(mut link, reply)| match reply {
                 Reply::Welcome { name } => {
                     let is_wanted = e.pairing.lock().unwrap().get(id).is_some();
@@ -292,6 +297,7 @@ impl Engine {
         address: SocketAddr,
         incoming: bool,
     ) -> Result<bool> {
+        let name = &self.config().name_for(link.peer, name);
         let (answers, events) = mpsc::channel();
         {
             let mut pairing = self.pairing.lock().unwrap();

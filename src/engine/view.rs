@@ -138,7 +138,7 @@ impl Engine {
             .map(|n| NearbyView {
                 id: n.beacon.id,
                 name: n.beacon.name.clone(),
-                address: n.address.ip().to_string(),
+                address: n.address().ip().to_string(),
             })
             .collect();
         drop(nearby);

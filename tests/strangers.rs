@@ -13,12 +13,15 @@ use std::{
 };
 use unborder::{
     geometry::Side,
-    id::DeviceId,
+    id::{DeviceId, encode_hex, random_u64},
     ipc::Command,
     layout::Layout,
     log::now_ms,
-    platform::Handler,
-    proto::{Bulk, ClipKind, ClipOffer, Hello, Msg, PairMsg, Purpose, Reply},
+    platform::{self, Handler},
+    proto::{
+        AnnouncedAt, Bulk, ClipKind, ClipOffer, Hello, Input, Msg, PairMsg, Purpose, Reply, VERSION,
+    },
+    router::Event,
     secure::{Identity, Link, commitment, new_nonce},
 };
 
@@ -380,4 +383,157 @@ fn nobody_can_offer_what_was_copied_here() {
     }]);
     let answer: Bulk = peer.bulk.rx.recv().unwrap();
     assert!(matches!(answer, Bulk::Stop { id: 1 }), "{answer:?}");
+}
+
+/// Connected to two others, one below it and one on its right.
+fn device_between(below: &Identity, right: &Identity) -> (Device, Peer, Peer) {
+    let me = Identity::generate();
+    let key = platform::protect(&me.to_bytes()).unwrap();
+    let paired = |name| serde_json::json!({ "name": name, "address": null });
+    let device = Device::start_with(
+        "alpha",
+        serde_json::json!({
+            "key": encode_hex(&key),
+            "paired": {
+                below.id.to_string(): paired("below"), right.id.to_string(): paired("right"),
+            },
+            "layout": { "rev": 1, "cells": {
+                me.id.to_string(): [0, 0],
+                below.id.to_string(): [0, 1],
+                right.id.to_string(): [1, 0],
+            } },
+        }),
+    );
+    let connect = |who, name: &str| {
+        let peer = Peer::connect(&device, who);
+        peer.control.send(Msg::Name(name.into())).unwrap();
+        let screens = Msg::Screens(platform::input::desktop());
+        peer.control.send(screens).unwrap();
+        wait_for(&peer);
+        peer
+    };
+    let (below, right) = (connect(below, "below"), connect(right, "right"));
+    (device, below, right)
+}
+
+/// Until the device has dealt with everything that was sent to it.
+fn wait_for(peer: &Peer) {
+    let sent = random_u64();
+    peer.control.send(Msg::Ping { sent }).unwrap();
+    peer.hear(|m| (m == Msg::Pong { sent }).then_some(()));
+}
+
+/// Only the engine is told about this. The real pointer stays where it is.
+fn push_over_the_right_edge(device: &Device) -> Option<DeviceId> {
+    let screens = platform::input::desktop().screens;
+    let last = screens.iter().max_by_key(|s| s.x + s.w).unwrap();
+    let from = (last.x + last.w - 1, last.y + last.h / 2);
+    let to = (from.0 + 20, from.1);
+    device.engine.input(Event::Move { from, to });
+    device.engine.view().focus
+}
+
+/// It gets everything that is typed here. If it could send that back, nobody would notice.
+#[test]
+fn whoever_gets_the_keyboard_cannot_type_here_at_the_same_time() {
+    let (below, right) = (Identity::generate(), Identity::generate());
+    let (device, below, peer) = device_between(&below, &right);
+    // Does nothing, because it does not turn.
+    let input = || Msg::Input(Input::Wheel { dx: 0, dy: 0 });
+    assert_eq!(push_over_the_right_edge(&device), Some(right.id));
+    below.control.send(input()).unwrap();
+    wait_for(&below);
+    assert_eq!(device.engine.view().focus, Some(right.id), "not this one");
+    peer.control.send(input()).unwrap();
+    wait_for(&peer);
+    assert_eq!(device.engine.view().focus, None);
+}
+
+#[test]
+fn nobody_takes_the_place_of_another_device_unnoticed() {
+    let (below, right) = (Identity::generate(), Identity::generate());
+    let (device, peer, _right) = device_between(&below, &right);
+    let arrange = |cells: [(DeviceId, (i32, i32)); 3]| {
+        let (rev, cells) = (now_ms(), cells.into());
+        let layout = Layout { rev, cells };
+        peer.control.send(Msg::Layout(layout)).unwrap();
+        wait_for(&peer);
+    };
+    let me = device.id();
+    // The same as before, only somewhere else on the grid.
+    arrange([(me, (5, 5)), (below.id, (5, 6)), (right.id, (6, 5))]);
+    assert_eq!(device.engine.view().notice, None);
+
+    thread::sleep(Duration::from_millis(5)); // The second one has to be newer.
+    // It cannot hide behind the name of the other one either.
+    peer.control.send(Msg::Name("right".into())).unwrap();
+    arrange([(me, (0, 0)), (below.id, (1, 0)), (right.id, (2, 0))]);
+    assert_eq!(push_over_the_right_edge(&device), Some(below.id));
+    let notice = device.until("a warning", |v| v.notice);
+    assert!(notice.contains("“right (2)” is on the right"), "{notice}");
+}
+
+/// Somebody may have removed the other device there, but not here.
+#[test]
+fn what_one_device_has_copied_is_not_passed_on_to_another() {
+    let (below, right) = (Identity::generate(), Identity::generate());
+    let (device, below, right) = device_between(&below, &right);
+    let mut offer = offer(5, ClipKind::Text);
+    offer.text = Some("only for alpha".into());
+    right.control.send(Msg::Clipboard(offer)).unwrap();
+    wait_for(&right);
+    device
+        .engine
+        .command(Command::Rename("the next thing".into()));
+    let next = below.hear(|m| matches!(m, Msg::Clipboard(_) | Msg::Name(_)).then_some(m));
+    assert!(matches!(next, Msg::Name(_)), "{next:?}");
+}
+
+/// The end of a transfer on one connection could hide what still arrives on the other.
+#[test]
+fn there_is_only_one_connection_for_files() {
+    let me = Identity::generate();
+    let device = Device::start_paired_with("alpha", me.id);
+    let session = random_u64();
+    let _control = introduce(&device, &me, Purpose::Control { session });
+    let mut first = introduce(&device, &me, Purpose::Bulk { session }).0;
+    first.tx.send(&start(7, "", 3)).unwrap();
+    device.until("shown", |v| v.transfers.into_iter().next());
+    let mut second = introduce(&device, &me, Purpose::Bulk { session }).0;
+    second.tx.send(&Bulk::Done { id: 7 }).unwrap();
+    for message in [file(7, "hidden.dll", 3, 0), data(7, b"MZ!")] {
+        let _ = first.tx.send(&message);
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(received(&device).is_empty());
+}
+
+/// A stranger can announce a device with an address of their own, and pass everything on to the
+/// real one. They cannot read it, but would be in between.
+#[test]
+fn nobody_can_be_in_between_by_announcing_a_device() {
+    let me = Identity::generate();
+    let device = Device::start_paired_with("alpha", me.id);
+    let dial = |announced: Ipv4Addr| {
+        let stream = TcpStream::connect(("127.0.0.1", device.engine.port())).unwrap();
+        let mut link = Link::connect(stream, &me, soon()).unwrap();
+        let hello = Hello {
+            version: VERSION,
+            name: "other".into(),
+            port: 1234,
+            purpose: Purpose::Control { session: 5 },
+        };
+        link.tx
+            .send(&(hello, AnnouncedAt(announced.into())))
+            .unwrap();
+        (link.rx.recv::<Reply>().unwrap(), link)
+    };
+    let config = || fs::read_to_string(device.dir.join("config.json")).unwrap();
+    assert_eq!(dial(Ipv4Addr::new(127, 0, 0, 2)).0, Reply::Refused);
+    assert!(!device.other().online);
+    assert!(!config().contains("1234"), "where it came from is not kept");
+
+    let (reply, _link) = dial(Ipv4Addr::LOCALHOST);
+    assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
+    assert!(config().contains("127.0.0.1:1234"));
 }
