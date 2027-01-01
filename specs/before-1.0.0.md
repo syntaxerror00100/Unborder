@@ -48,8 +48,9 @@ If the field was not shown, it says why.
 - Decided on 2026-12-30: the website no longer says "This is an early version", and the version is 1.0.0 from now on.
   If anything changes before the release, install that again by hand on the test computers: they already have a 1.0.0
   then, and no update is offered to them.
-- Without a certificate, Windows shows "Unknown publisher" and SmartScreen warns. A name there needs a certificate
-  that costs money.
+- Decided on 2027-01-01: 1.0.0 is released without a certificate. The warning of SmartScreen would stay at first with
+  one, too. Later, with more users: SignPath Foundation (free, shows its own name, only for projects that are known),
+  and if that fails, Certum Open Source (49 euros, shows the real name of the user).
 - Checked on 2027-01-01: the oldest version of Rust is 1.95, because egui 0.38 needs that, and not 1.89 as Unborder has
   said since 0.1.0. It was built and tested with 1.101, which the user has installed. Nobody has tried 1.95 itself.
 - The website and the README may only go public together with the release.

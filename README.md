@@ -14,6 +14,12 @@ internet, and there is no account.
 
 Run `Unborder-setup.exe` on each computer, on Windows 10 (version 1809) or later, 64-bit.
 
+The installer is not signed yet, so Windows may say that it **protected your PC**. Click **More info**,
+then **Run anyway**. After that, Windows asks about an app from an unknown publisher. Only do this with an
+installer from the [releases of this project](https://github.com/syntaxerror00100/Unborder/releases/latest).
+If there is no **Run anyway**, the rules of your company or Smart App Control in Windows do not allow
+unsigned programs.
+
 Unborder starts when you sign in and lives in the notification area, near the clock. Closing
 the window does not stop it. To do that, right-click the icon and choose **Quit**. The
 installer also allows Unborder through the firewall.
