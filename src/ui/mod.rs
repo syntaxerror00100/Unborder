@@ -38,17 +38,19 @@ const READ_FOR: f64 = 1.0;
 
 /// Shows the window until it is closed.
 pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()> {
+    // If this opens because somebody asks to connect, the user is busy with something else.
+    let mut is_wanted = true;
     let view = loop {
         match ipc::read_line(&mut updates)? {
             ToWindow::View(view) => break *view,
-            ToWindow::Focus | ToWindow::Appear => {}
+            ToWindow::Focus => is_wanted = true,
+            ToWindow::Appear => is_wanted = false,
             ToWindow::Close => return Ok(()), // Another window just came to the front.
         }
     };
     let ctx = Context::default();
     theme::install(&ctx);
-    // If this opens because somebody asks to connect, the user is busy with something else.
-    let is_wanted = !view.asks();
+    is_wanted &= !view.asks();
     let mut window = Window {
         name: view.name.clone(),
         view: Arc::new(Mutex::new(view)),
@@ -135,9 +137,11 @@ impl Window {
             });
         }
         self.files(&ctx, &view);
-        // It does not get the keyboard: what the user is writing elsewhere could answer.
-        if self.is_on_top != view.asks() {
-            self.is_on_top = view.asks();
+        // It does not get the keyboard: what the user is writing elsewhere could answer. The question
+        // of the background process must not end up behind it.
+        let is_on_top = view.asks() && view.pairing.as_ref().is_some_and(|p| !p.asking);
+        if self.is_on_top != is_on_top {
+            self.is_on_top = is_on_top;
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.is_on_top {
                 WindowLevel::AlwaysOnTop
             } else {

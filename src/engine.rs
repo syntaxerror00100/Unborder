@@ -19,8 +19,8 @@ use crate::{
     outbox::{Next, Outbox},
     pins, platform,
     proto::{
-        Bulk, Button, ClipKind, ClipOffer, Dialled, Hello, Input, Key, Msg, Purpose, Reply,
-        VERSION, Video,
+        Bulk, Button, Checked, ClipKind, ClipOffer, Dialled, Hello, Input, Key, Msg, Purpose,
+        Reply, VERSION, Video,
     },
     router::{Event, Outcome, Pointer, Router},
     screen::Monitor,
@@ -43,6 +43,8 @@ use std::{
 
 const BEACON_EVERY: Duration = Duration::from_secs(3);
 const NEARBY_FOR: Duration = Duration::from_secs(10);
+/// After this long, a device that could be reached without anybody in between would have been heard.
+const NO_OTHER_WAY: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(1);
 /// Nothing received for this long means the other device is gone.
 const SILENCE: Duration = Duration::from_secs(4);
@@ -153,6 +155,8 @@ struct Redial {
     busy: bool,
     failures: u32,
     next: Option<Instant>,
+    /// Since when somebody is in between at the address where the device was last time.
+    passed_on_since: Option<Instant>,
 }
 
 /// The other device does not want to be reached this way.
@@ -516,7 +520,7 @@ impl Engine {
     }
 
     fn dial(self: &Arc<Self>, id: DeviceId) -> Result<()> {
-        let announced: Vec<_> = {
+        let announced = || -> Vec<_> {
             let nearby = self.nearby.lock().unwrap();
             let addresses = nearby.get(&id).into_iter().flat_map(|n| &n.addresses);
             addresses.map(|(address, _)| *address).collect()
@@ -529,37 +533,45 @@ impl Engine {
             .address;
         // Anybody can announce any device. Where it was last time comes first, because there it has
         // proven who it is.
-        let announced = announced.into_iter().filter(|a| Some(*a) != saved);
-        let directly = saved.into_iter().chain(announced);
-        let directly = directly.map(|address| (address, true));
-        // The user may have typed in the address of a router that passes this on. But if the device
-        // can be reached without anybody in between, that is better.
-        let otherwise = saved.map(|address| (address, false));
-
+        let others = announced().into_iter().filter(|a| Some(*a) != saved);
         let mut last = anyhow!("no known address");
-        let mut is_refused = false;
-        for (address, directly) in directly.chain(otherwise) {
-            if !directly && !is_refused {
-                break;
-            }
-            match self.dial_at(id, address, directly) {
+        let mut is_passed_on = false;
+        for address in saved.into_iter().chain(others) {
+            match self.dial_at(id, address, true) {
                 Ok(()) => return Ok(()),
                 Err(_) if self.is_connected(id) => return Ok(()), // The other one was faster.
                 Err(e) => {
-                    is_refused |= Some(address) == saved && e.is::<Refused>();
+                    is_passed_on |= Some(address) == saved && e.is::<Refused>();
                     last = e;
                 }
             }
+            if !self.config().paired.contains_key(&id) {
+                return Err(last);
+            }
         }
-        Err(last)
+
+        // The user may have typed in the address of a router that passes this on. But it can also be
+        // somebody who has taken over that address. Then the device announces another one.
+        let is_only_way = {
+            let mut redial = self.redial.lock().unwrap();
+            let since = &mut redial.entry(id).or_default().passed_on_since;
+            *since = is_passed_on.then(|| since.unwrap_or_else(Instant::now));
+            since.is_some_and(|since| since.elapsed() >= NO_OTHER_WAY)
+        };
+        match saved.filter(|_| is_only_way) {
+            Some(saved) if announced().iter().all(|a| a.ip() == saved.ip()) => {
+                self.dial_at(id, saved, false)
+            }
+            _ => Err(last),
+        }
     }
 
     fn dial_at(self: &Arc<Self>, id: DeviceId, address: SocketAddr, directly: bool) -> Result<()> {
         let session = random_u64();
         let purpose = Purpose::Control { session };
-        let (control, reply) = self.open(address, directly, Some(id), purpose)?;
+        let (control, reply, is_there) = self.open(address, directly, Some(id), purpose)?;
         match reply {
-            Reply::Welcome { name } => self.remember(id, &name, Some(address)),
+            Reply::Welcome { name } => self.remember(id, &name, is_there.then_some(address)),
             Reply::NotPaired => {
                 // It has proven its identity, so this really is the device that forgot us.
                 let name = self.name_of(id);
@@ -579,8 +591,8 @@ impl Engine {
         self.add_peer(control, session, None)?;
 
         let bulk = self
-            .open(address, false, Some(id), Purpose::Bulk { session })
-            .and_then(|(link, reply)| {
+            .open(address, directly, Some(id), Purpose::Bulk { session })
+            .and_then(|(link, reply, _)| {
                 ensure!(matches!(reply, Reply::Welcome { .. }), "refused: {reply:?}");
                 self.add_bulk(link, session, None)
             });
@@ -599,14 +611,14 @@ impl Engine {
     }
 
     /// Connects and introduces this device.
-    /// `directly` if nobody may be in between. See `Dialled`.
+    /// `directly` if nobody may be in between. See `Dialled`. Returns whether that is certain, too.
     fn open(
         &self,
         address: SocketAddr,
         directly: bool,
         expected: Option<DeviceId>,
         purpose: Purpose,
-    ) -> Result<(Link, Reply)> {
+    ) -> Result<(Link, Reply, bool)> {
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
         let mut link = Link::connect(stream, &self.identity, Instant::now() + GREET_FOR)?;
         ensure!(
@@ -625,8 +637,8 @@ impl Engine {
         };
         let at = address.ip();
         link.tx.send(&(hello, Dialled { at, directly }))?;
-        let reply = link.rx.recv()?;
-        Ok((link, reply))
+        let (reply, checked) = link.rx.recv_with::<Reply, Checked>()?;
+        Ok((link, reply, checked == Some(Checked(true))))
     }
 
     /// Nothing if there are too many already.
@@ -691,11 +703,14 @@ impl Engine {
         };
         let paired = self.config().paired.contains_key(&id);
         match hello.purpose {
-            Purpose::Pair => self.accept_pairing(link, welcome, name, address, greeting),
+            Purpose::Pair => {
+                let welcome = (welcome, Checked(is_direct));
+                self.accept_pairing(link, welcome, name, address, greeting)
+            }
             _ if !paired => link.tx.send(&Reply::NotPaired),
             Purpose::Control { session } => {
                 self.remember(id, &name, address);
-                self.add_peer(link, session, Some(welcome))
+                self.add_peer(link, session, Some((welcome, Checked(is_direct))))
             }
             Purpose::Bulk { session } => self.add_bulk(link, session, Some(welcome)),
             Purpose::Video { session } => self.add_video(link, session, Some(welcome)),
@@ -760,7 +775,7 @@ impl Engine {
         self: &Arc<Self>,
         mut link: Link,
         session: u64,
-        greeting: Option<Reply>,
+        greeting: Option<(Reply, Checked)>,
     ) -> Result<()> {
         let id = link.peer;
         let outbox = Arc::new(Outbox::default());
@@ -1032,8 +1047,9 @@ impl Engine {
             .map(|id| format!("“{}”", self.name_of(*id)));
         let (by, now) = (by.collect::<Vec<_>>().join(" and "), self.places());
         // The system cuts off long messages, so what matters most comes first.
-        let mut text =
-            format!("This came from {by}. If it was not you, remove that computer. Now: {now}");
+        let mut text = format!(
+            "{by} sent this, but it may come from another computer. If it was not you, remove the one that did it. Now: {now}"
+        );
         changes.seen.remove(&now);
         for places in changes.seen {
             text += &format!(" Before that: {places}");
@@ -1252,7 +1268,8 @@ fn now_us() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::encode_hex;
+    use crate::{id::encode_hex, ipc::ToWindow};
+    use serde::Serialize;
     use std::net::Ipv4Addr;
 
     /// Anybody on the network can claim to be a paired device that is somewhere else.
@@ -1365,31 +1382,108 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The user can have typed in the address of a router that passes everything on.
+    /// As the other device would answer. Returns what it has been told about where it is.
+    fn answer(at: &TcpListener, me: &Identity, reply: &impl Serialize) -> Option<Dialled> {
+        let stream = accept_within(at, Duration::from_secs(10))?;
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut link = Link::accept(stream, me, until).unwrap();
+        let (_, dialled) = link.rx.recv_with::<Hello, Dialled>().unwrap();
+        link.tx.send(reply).unwrap();
+        // It stays open until the other end has read this.
+        let _ = link.rx.recv::<Hello>();
+        dialled
+    }
+
+    fn welcome() -> Reply {
+        Reply::Welcome {
+            name: "beta".into(),
+        }
+    }
+
+    /// The user can have typed in the address of a router that passes everything on. But it could
+    /// also be somebody who has taken over the address, so it takes a while.
     #[test]
     fn somebody_in_between_is_only_fine_if_there_is_no_other_way() {
         let friend = Identity::generate();
         let there = TcpListener::bind("127.0.0.1:0").unwrap();
         let (_, dir) = paired_with_one_at(friend.id, Some(there.local_addr().unwrap()));
-        let dialled = |reply: Reply| {
-            let stream = accept_within(&there, Duration::from_secs(8)).expect("a connection");
-            let until = Instant::now() + Duration::from_secs(5);
-            let mut link = Link::accept(stream, &friend, until).unwrap();
-            let (_, dialled) = link.rx.recv_with::<Hello, Dialled>().unwrap();
-            link.tx.send(&reply).unwrap();
-            dialled.unwrap()
+        let refused = || answer(&there, &friend, &Reply::Refused).unwrap();
+        assert!(refused().directly);
+        let start = Instant::now();
+        while refused().directly {}
+        assert!(start.elapsed() > NO_OTHER_WAY - Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whoever_has_the_old_address_does_not_get_in_between() {
+        let friend = Identity::generate();
+        let stranger = TcpListener::bind("127.0.0.2:0").unwrap();
+        let real = TcpListener::bind("127.0.0.1:0").unwrap();
+        let saved = stranger.local_addr().unwrap();
+        let (engine, dir) = paired_with_one_at(friend.id, Some(saved));
+        let passed_on = || answer(&stranger, &friend, &Reply::Refused).unwrap();
+        assert!(passed_on().directly);
+        // Nothing has been heard of the real one until now.
+        announce(&engine, friend.id, &real);
+        assert!(passed_on().directly);
+        assert!(answer(&real, &friend, &(welcome(), Checked(true))).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Versions before 1.0.1 do not check whether somebody is in between.
+    #[test]
+    fn an_address_is_only_stored_if_the_device_itself_is_there() {
+        let friend = Identity::generate();
+        for (reply, is_stored) in [(Checked(true), true), (Checked(false), false)] {
+            let there = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (engine, dir) = paired_with(friend.id);
+            announce(&engine, friend.id, &there);
+            answer(&there, &friend, &(welcome(), reply)).unwrap();
+            let stored = engine.config().paired[&friend.id].address;
+            assert_eq!(stored.is_some(), is_stored);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let there = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (engine, dir) = paired_with(friend.id);
+        announce(&engine, friend.id, &there);
+        answer(&there, &friend, &welcome()).unwrap();
+        assert_eq!(engine.config().paired[&friend.id].address, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_device_that_has_removed_this_one_is_only_asked_once() {
+        let friend = Identity::generate();
+        let one = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.2:0").unwrap();
+        let (engine, dir) = paired_with(friend.id);
+        announce(&engine, friend.id, &one);
+        announce(&engine, friend.id, &other);
+        answer(&one, &friend, &Reply::NotPaired).unwrap();
+        assert!(accept_within(&other, Duration::from_secs(3)).is_none());
+        let notice = engine.view().notice.unwrap();
+        assert!(notice.starts_with("beta is no longer paired"), "{notice}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The request can be over before the window is there. It still must not take the keyboard.
+    #[test]
+    fn a_window_that_nobody_has_opened_knows_that() {
+        let (engine, dir) = paired_with(DeviceId([0; 32]));
+        let first = |engine: &Arc<Engine>| {
+            let window = engine.window_opened().unwrap();
+            let first = engine.next_update(window);
+            engine.window_closed(window);
+            first
         };
-        let at = Ipv4Addr::LOCALHOST.into();
-        let first = dialled(Reply::Refused);
-        assert_eq!(first, Dialled { at, directly: true });
-        let second = dialled(Reply::Refused);
-        assert_eq!(
-            second,
-            Dialled {
-                at,
-                directly: false
-            }
-        );
+        assert!(!engine.call_window(ToWindow::Appear));
+        assert!(matches!(first(&engine), Some(ToWindow::Appear)));
+        assert!(matches!(first(&engine), Some(ToWindow::View(_))));
+        // The user was faster.
+        assert!(!engine.call_window(ToWindow::Appear));
+        assert!(!engine.call_window(ToWindow::Focus));
+        assert!(matches!(first(&engine), Some(ToWindow::View(_))));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

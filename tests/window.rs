@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::Path,
     process::{Child, Command},
     ptr::{null, null_mut},
@@ -116,10 +116,35 @@ fn nobody_else_can_read_how_to_reach_the_background_process() {
     }
 }
 
+/// A backup program, for example.
+#[test]
+fn another_program_can_have_that_file_open_for_a_moment() {
+    let device = Device::start("alpha");
+    let file = device.dir.join("window.json");
+    fs::write(&file, "old").unwrap();
+    let (read, write) = (1, 2);
+    let mut open = fs::OpenOptions::new();
+    let open = open.read(true).share_mode(read | write).open(&file);
+    let open = open.unwrap();
+    let close = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        drop(open);
+    });
+    ipc::serve(device.engine.clone(), &device.dir).unwrap();
+    close.join().unwrap();
+}
+
 /// What the user is writing at that moment must go on where it was.
 #[test]
 #[ignore = "shows a window for a few seconds"]
 fn a_request_is_seen_but_does_not_take_the_keyboard() {
+    // Opened by the request, and by the user before.
+    for is_asked in [true, false] {
+        ask_in_a_window(is_asked);
+    }
+}
+
+fn ask_in_a_window(is_asked: bool) {
     let dir = std::env::temp_dir().join(format!("unborder-{:x}", unborder::id::random_u64()));
     fs::create_dir_all(&dir).unwrap();
     let background = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -158,31 +183,37 @@ fn a_request_is_seen_but_does_not_take_the_keyboard() {
         style as u32 & WS_EX_TOPMOST != 0
     };
 
-    say(view(true));
+    say(view(is_asked));
     soon("it opens", || opened.window().is_some());
     let window = opened.window().unwrap();
-    soon("it is on top", || is_on_top(window));
-    thread::sleep(Duration::from_millis(500));
-    assert!(
-        !has_keyboard(window) && has_keyboard(before),
-        "when it opens"
-    );
+    if is_asked {
+        soon("it is on top", || is_on_top(window));
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !has_keyboard(window) && has_keyboard(before),
+            "when it opens"
+        );
+        say(view(false));
+        soon("it is like any other window", || !is_on_top(window));
+    }
 
-    say(view(false));
-    soon("it is like any other window", || !is_on_top(window));
+    thread::sleep(Duration::from_millis(500));
     unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
     soon("it is minimised", || unsafe { IsIconic(window) != 0 });
-    say(ToWindow::Appear);
-    say(view(true));
-    soon(
-        "it is back",
-        || unsafe { IsIconic(window) == 0 } && is_on_top(window),
-    );
-    thread::sleep(Duration::from_millis(500));
-    assert!(
-        !has_keyboard(window) && has_keyboard(before),
-        "when it is there already"
-    );
+    thread::sleep(Duration::from_millis(200));
+    let before = unsafe { GetForegroundWindow() };
+    for what in ["when it is minimised", "when it is behind others"] {
+        say(ToWindow::Appear);
+        say(view(true));
+        soon(
+            what,
+            || unsafe { IsIconic(window) == 0 } && is_on_top(window),
+        );
+        thread::sleep(Duration::from_millis(500));
+        assert!(!has_keyboard(window) && has_keyboard(before), "{what}");
+        say(view(false));
+        soon("it is like any other window again", || !is_on_top(window));
+    }
 
     drop(opened);
     fs::remove_dir_all(dir).unwrap();

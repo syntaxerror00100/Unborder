@@ -58,25 +58,29 @@ impl Engine {
         }
     }
 
-    /// False if there is none.
-    fn call_window(&self, call: ToWindow) -> bool {
+    /// False if there is none. The next one still gets to know that it was not the user who wanted it.
+    pub(super) fn call_window(&self, call: ToWindow) -> bool {
         let mut state = self.window.state.lock().unwrap();
         let is_open = state.open.is_some();
-        state.call = is_open.then_some(call);
+        state.call = Some(call).filter(|call| is_open || matches!(call, ToWindow::Appear));
         self.window.changed.notify_all();
         is_open
     }
 
     /// Returns a number for the new window, or nothing if one is already open.
     pub fn window_opened(&self) -> Option<u64> {
-        if self.call_window(ToWindow::Focus) {
-            return None;
+        let window = random_u64();
+        {
+            let mut state = self.window.state.lock().unwrap();
+            if state.open.is_some() {
+                state.call = Some(ToWindow::Focus);
+                self.window.changed.notify_all();
+                return None;
+            }
+            state.open = Some(window);
+            state.version += 1;
         }
         self.look_around();
-        let window = random_u64();
-        let mut state = self.window.state.lock().unwrap();
-        state.open = Some(window);
-        state.version += 1;
         Some(window)
     }
 

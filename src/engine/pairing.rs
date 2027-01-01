@@ -11,7 +11,7 @@ use crate::{
     id::{DeviceId, clean_name, random_u64},
     ipc::PairingView,
     log,
-    proto::{PairMsg, Purpose, Reply},
+    proto::{Checked, PairMsg, Purpose, Reply},
     secure::{Link, commitment, new_nonce, pairing_code},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -227,12 +227,14 @@ impl Engine {
                     log!("pairing: {error:#}");
                     anyhow!("It could not be reached.")
                 });
-            let result = result.and_then(|(mut link, reply)| match reply {
+            let result = result.and_then(|(mut link, reply, is_there)| match reply {
                 Reply::Welcome { name } => {
                     let is_wanted = e.pairing.lock().unwrap().get(id).is_some();
                     ensure!(is_wanted, "cancelled"); // Do not bother anybody over there.
                     let code = ask_for_code(&mut link)?;
-                    e.pair(id, link, code, &clean_name(&name), Some(address), false)
+                    // What is announced can be wrong, and what was typed in is up to the user.
+                    let address = (is_there || to.is_none()).then_some(address);
+                    e.pair(id, link, code, &clean_name(&name), address, false)
                 }
                 Reply::WrongVersion => bail!("It uses a different version of Unborder."),
                 _ => bail!(BUSY),
@@ -244,7 +246,7 @@ impl Engine {
     pub(super) fn accept_pairing(
         self: &Arc<Self>,
         mut link: Link,
-        welcome: Reply,
+        welcome: (Reply, Checked),
         name: String,
         address: Option<SocketAddr>,
         greeting: Greeting,

@@ -375,8 +375,8 @@ impl Engine {
             Bulk::Done { id } => {
                 let finished = active.incoming.get_mut(&id).map(Incoming::finish);
                 let finished = finished.transpose().map(|received| {
-                    active.incoming.remove(&id);
-                    self.finish_receiving(from, id, received);
+                    let incoming = active.incoming.remove(&id);
+                    self.finish_receiving(from, id, incoming, received);
                 });
                 (id, finished)
             }
@@ -419,7 +419,8 @@ impl Engine {
             let pull = pulls.get_mut(&id);
             let pull = pull.filter(|p| p.from == from && p.progress.is_none());
             pull.map(|p| {
-                p.progress = Some(progress.clone());
+                // If it is refused, it has not begun.
+                p.progress = (total <= p.limit).then(|| progress.clone());
                 p.limit
             })
         };
@@ -452,11 +453,17 @@ impl Engine {
         Ok(())
     }
 
-    /// `received` is nothing if this transfer was not known.
-    fn finish_receiving(&self, from: DeviceId, id: u64, received: Option<Received>) {
+    /// `incoming` and `received` are nothing if this transfer was not known.
+    fn finish_receiving(
+        &self,
+        from: DeviceId,
+        id: u64,
+        incoming: Option<Incoming>,
+        received: Option<Received>,
+    ) {
         let has_files = matches!(received, Some(Received::Files(_)));
-        let is_known = received.is_some();
-        if let Some(label) = self.end_receiving(from, id, is_known, has_files, received) {
+        let progress = incoming.map(|incoming| incoming.progress.clone());
+        if let Some(label) = self.end_receiving(from, id, progress, has_files, received) {
             let title = format!("Received from {}", self.name_of(from));
             platform::notify(&title, &label, |h| h.show_received());
         }
@@ -465,9 +472,9 @@ impl Engine {
     /// The transfer failed or was stopped. Files that were complete by then are still there, and
     /// must not go unnoticed.
     fn give_up_receiving(&self, from: DeviceId, id: u64, incoming: Option<Incoming>) {
-        let is_known = incoming.is_some();
-        let has_files = incoming.is_some_and(|incoming| incoming.has_files());
-        if let Some(label) = self.end_receiving(from, id, is_known, has_files, None) {
+        let has_files = incoming.as_ref().is_some_and(Incoming::has_files);
+        let progress = incoming.map(|incoming| incoming.progress.clone());
+        if let Some(label) = self.end_receiving(from, id, progress, has_files, None) {
             let title = format!("Not everything has arrived from {}", self.name_of(from));
             platform::notify(&title, &label, |h| h.show_received());
         }
@@ -475,28 +482,36 @@ impl Engine {
 
     /// Returns what the transfer is called if `has_files`, and those are in the user's folder.
     ///
-    /// It goes on being shown unless it `is_known` to whoever says that it has ended. What another
-    /// device or connection sends under that number would arrive unnoticed.
+    /// The other device chooses the number, and can use it for several at once. So only the one
+    /// with this `progress` ends, or a paste that has not begun yet if there is none. Otherwise
+    /// the end of one could hide what arrives with another.
     fn end_receiving(
         &self,
         from: DeviceId,
         id: u64,
-        is_known: bool,
+        progress: Option<Arc<Progress>>,
         has_files: bool,
         received: Option<Received>,
     ) -> Option<String> {
         let transfer = {
             let mut transfers = self.transfers.lock().unwrap();
-            let is_it =
-                |t: &Transfer| t.incoming && t.device == from && t.progress.id == id && is_known;
+            let is_it = |t: &Transfer| {
+                progress
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &t.progress))
+            };
             let at = transfers.iter().position(is_it);
             at.map(|at| transfers.remove(at))
         };
         self.refresh();
         let pull = {
             let mut pulls = self.pulls.lock().unwrap();
-            let is_theirs = pulls.get(&id).is_some_and(|pull| pull.from == from);
-            is_theirs.then(|| pulls.remove(&id)).flatten()
+            let is_it = |pull: &Pull| {
+                let (one, other) = (pull.progress.as_ref(), progress.as_ref());
+                pull.from == from && one.map(Arc::as_ptr) == other.map(Arc::as_ptr)
+            };
+            let is_it = pulls.get(&id).is_some_and(is_it);
+            is_it.then(|| pulls.remove(&id)).flatten()
         };
         if let Some(pull) = pull {
             let _ = pull.done.send(received);
@@ -516,21 +531,82 @@ fn with(active: &mut Active, id: u64, act: impl FnOnce(&mut Incoming) -> Result<
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_transfer_is_shown_until_those_who_send_it_end_it() {
+    fn engine() -> (Arc<Engine>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", random_u64()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = serde_json::json!({ "listen_on": "127.0.0.1", "port": 0 });
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         let engine = Engine::start(&dir, platform::input::desktop(), None).unwrap();
+        (engine, dir)
+    }
+
+    fn start(label: &str, total: u64) -> Bulk {
+        let label = label.into();
+        Bulk::Start {
+            id: 7,
+            label,
+            total,
+        }
+    }
+
+    fn paste_from(from: DeviceId, engine: &Engine) -> mpsc::Receiver<Option<Received>> {
+        let (done, pasted) = mpsc::channel();
+        let pull = Pull {
+            from,
+            limit: 10,
+            done,
+            progress: None,
+            is_late: false,
+        };
+        engine.pulls.lock().unwrap().insert(7, pull);
+        pasted
+    }
+
+    /// A connection that is closed already can still have messages that have not been read yet.
+    #[test]
+    fn a_paste_and_files_with_the_same_number_are_kept_apart() {
+        let sender = DeviceId([1; 32]);
+        for is_paste_first in [true, false] {
+            let (engine, dir) = engine();
+            let pasted = paste_from(sender, &engine);
+            let (mut paste, mut files) = (Active::default(), Active::default());
+            engine.received_bulk(sender, start("", 3), &mut paste);
+            engine.received_bulk(sender, start("", 3), &mut files);
+            let shown = || engine.transfers.lock().unwrap().len();
+            let is_waiting = || matches!(pasted.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert!(shown() == 1 && is_waiting());
+
+            let end = || Bulk::Stop { id: 7 };
+            if is_paste_first {
+                engine.received_bulk(sender, end(), &mut paste);
+                assert!(shown() == 1 && !is_waiting());
+            } else {
+                engine.received_bulk(sender, end(), &mut files);
+                assert!(shown() == 0 && is_waiting());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Otherwise the program that pastes would have to wait for nothing.
+    #[test]
+    fn a_paste_ends_if_it_is_refused() {
+        let sender = DeviceId([1; 32]);
+        for answer in [start("", 11), Bulk::Stop { id: 7 }] {
+            let (engine, dir) = engine();
+            let pasted = paste_from(sender, &engine);
+            engine.received_bulk(sender, answer, &mut Active::default());
+            assert!(matches!(pasted.try_recv(), Ok(None)));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_transfer_is_shown_until_those_who_send_it_end_it() {
+        let (engine, dir) = engine();
         let (sender, other) = (DeviceId([1; 32]), DeviceId([2; 32]));
         let mut connection = Active::default();
-        let start = Bulk::Start {
-            id: 7,
-            label: "trip".into(),
-            total: 3,
-        };
-        engine.received_bulk(sender, start, &mut connection);
+        engine.received_bulk(sender, start("trip", 3), &mut connection);
         let is_shown = || engine.transfers.lock().unwrap().len() == 1;
         assert!(is_shown());
         for from in [sender, other] {

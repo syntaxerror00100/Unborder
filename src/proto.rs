@@ -31,6 +31,11 @@ pub struct Dialled {
     pub directly: bool,
 }
 
+/// Comes right after `Reply::Welcome` in the same message: whether the sender is where the other one
+/// has looked for it. Versions before 1.0.1 do not send it, and do not see it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Checked(pub bool);
+
 /// Input, bulk data and pictures of screens use separate connections, so that neither a large
 /// file nor a busy screen delays the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

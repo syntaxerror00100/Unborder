@@ -470,7 +470,7 @@ fn nobody_takes_the_place_of_another_device_unnoticed() {
     arrange([(me, (0, 0)), (below.id, (1, 0)), (right.id, (2, 0))]);
     assert_eq!(push_over_the_right_edge(&device), Some(below.id));
     let notice = device.until("a warning", |v| v.notice);
-    let from = "This came from “right (2)”. If it was not you, remove that computer. Now: ";
+    let from = "“right (2)” sent this, but it may come from another computer. If it was not you, remove the one that did it. Now: ";
     let before = "On the right: “right (2)”, “right”.";
     assert_eq!(notice, format!("{from}{before}"));
 

@@ -12,6 +12,8 @@ use std::{
     },
     path::Path,
     ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
@@ -105,10 +107,16 @@ fn as_normal_user<T>(what: impl FnOnce() -> Result<T>) -> Result<T> {
 /// Writes a file that no other account can read, except for administrators. In the user's folders,
 /// some can: programs make accounts for themselves, and give them rights there.
 pub fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
-    // One that exists would keep its rights, and whoever has opened it could read on.
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    // One that exists would keep its rights, and whoever has opened it could read on. Virus scanners
+    // and backup programs can keep it to themselves for a moment.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        if Instant::now() >= deadline {
+            return Err(e);
+        }
+        thread::sleep(Duration::from_millis(100));
     }
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let file = with_access(

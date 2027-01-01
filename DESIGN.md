@@ -82,7 +82,8 @@ the same name. For the same reason, each request has a number that the answer ha
 the button only works once the digits have been there for a second.
 
 A request can also come while the user is writing. So the window appears on top of the others, but the
-keyboard stays where it is. If the window already had it, the button does not work until nobody has
+keyboard stays where it is, also if the request is over before the window is there. If the window
+already had it, the button does not work until nobody has
 typed for a second, and it only takes a key that came after such a pause.
 
 Messages name the devices, so two of them never have the same name here. The second one gets a number.
@@ -142,16 +143,19 @@ are released. So does one that takes nothing of what it is sent.
 
 Somebody could announce an address of their own and pass everything on. They could not read it, but
 they could cut it off whenever they like. So the device that connects says where it has looked, and
-the other one refuses if that is not its own address. Only if the address that is already known leads
-to such a refusal, it is tried again without this condition: the user may have typed in the address
-of a router. An address that was used this way is not stored as the one of the device. Versions before
-1.0.1 do not say where they have looked.
+the other one refuses if that is not its own address. The user may have typed in the address of a
+router, and then there is no other way. But somebody could also have taken over the address that the
+device had before. So that one is only used without this condition after ten seconds of refusals, and
+if the device is not announced anywhere else: it would be heard by then. An address is stored only if
+the device has confirmed that it is there itself. Versions before 1.0.1 know nothing of all this, so
+the protection begins when both have a later one.
 
 Every device has the same arrangement, and the latest edit wins. An edit is later than the one
 before it even if the clock of another device is ahead. A device only keeps the places of those it
 is paired with, whatever the others send. If an edit from another device changes what is next to this
 one, a message says so, also if it is changed back right away. Otherwise a device could lead the
-pointer and the keyboard to itself while the user looks elsewhere.
+pointer and the keyboard to itself while the user looks elsewhere. Devices also pass on what others
+have changed while one was off, so the message cannot say for certain who it was.
 
 ## Input
 
@@ -163,6 +167,11 @@ quarter of a millisecond is added between the mouse and the network.
 A device that has the pointer of this one cannot send input at the same time. If it does, the pointer
 comes back first. Otherwise it could send back everything that is typed, and the user would not notice
 that it goes through there.
+
+This does not help if the pointer has to cross a device on its way to a third one. If that one in the
+middle is in the wrong hands, it can say that its screen is wider than it is, keep the pointer, and
+pass everything on. Whoever does not trust a computer should not pair it at all, and least of all place
+it between two others.
 
 While the pointer is elsewhere, the local one rests under a tiny invisible window without a
 cursor. If the program ends unexpectedly, that window disappears and the pointer is back.
@@ -437,7 +446,8 @@ what came from another one. That one may not be paired with all of them, or not 
 
 Files arrive in a folder of their own, and always with a message, even if only some of them do. There
 is one connection for files with each device. A second one replaces it, and what came through the first
-one is over, with a message.
+one is over, with a message. The other device chooses the numbers of its transfers, so they only tell
+them apart within one connection: the end of one cannot hide another one with the same number.
 Nothing in there is ever replaced. If a name is taken, the new file or folder gets a number. A name
 only counts as free once this transfer has taken it, because others can arrive at the same time. A
 file has a different name until it is complete.

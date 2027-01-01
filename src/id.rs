@@ -81,7 +81,7 @@ fn is_invisible(c: char) -> bool {
 
 /// Messages put names in these. With them, one name could look like several, or like the rest of the
 /// message.
-const QUOTATION_MARKS: &str = "\"“”„‟«»″‶〝〞〟＂";
+const QUOTATION_MARKS: &str = "\"“”„‟«»ʺˮ״″‴‶‷⁗❝❞❠〃〝〞〟＂\u{1F676}\u{1F677}\u{1F678}";
 
 /// Names arrive from the network and are shown to people, so keep them short and printable.
 pub fn clean_name(name: &str) -> String {
@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(clean_name("\u{202E}La\u{200B}ptop\u{FEFF}"), "Laptop");
         assert_eq!(clean_name("My\u{A0}\u{3000} PC\u{2028}"), "My PC");
         // Messages put names in quotation marks.
-        assert_eq!(clean_name("a”, “b\" „c‟ «d»"), "a', 'b' 'c' 'd'");
+        assert_eq!(clean_name("a”, “b\" „c‟ «d» ❞e❝"), "a', 'b' 'c' 'd' 'e'");
         assert_eq!(clean_name("Büro – 事務所"), "Büro – 事務所");
         assert_eq!(clean_name(&"x".repeat(100)).len(), 40);
     }
