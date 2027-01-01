@@ -1226,12 +1226,13 @@ mod tests {
         other.waits_until_quiet();
         computer.now().is_screen_on = false;
         assert_eq!(other.hears(), complete(1, None));
+        // While it is dark. Otherwise it could be shown once more when the display is on.
+        first.unlock();
         {
             let mut now = computer.now();
             (now.screen, now.refusals) = (second, vec![E_ACCESSDENIED; 1000].into());
             now.is_screen_on = true;
         }
-        first.unlock();
         let fails_again = || {
             let captures = computer.now().captures;
             soon(|| computer.now().captures > captures + 1);
