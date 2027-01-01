@@ -2,7 +2,7 @@
 
 use super::raster::{Painter, Target};
 use anyhow::{Result, anyhow};
-use egui::{Context, Ui, ViewportBuilder, ViewportCommand, ViewportId, ViewportInfo};
+use egui::{Context, Ui, ViewportBuilder, ViewportCommand, ViewportId, ViewportInfo, WindowLevel};
 use softbuffer::Surface;
 use std::{
     num::NonZeroU32,
@@ -155,10 +155,23 @@ impl<F: FnMut(&mut Ui)> Host<F> {
         }
 
         let mut next = Duration::MAX;
-        for (_, viewport) in output.viewport_output {
+        for (_, mut viewport) in output.viewport_output {
             if viewport.commands.contains(&ViewportCommand::Close) {
                 event_loop.exit();
             }
+            // `winit` does not say that the keyboard should stay where it is.
+            viewport.commands.retain(|command| match command {
+                ViewportCommand::WindowLevel(level) => {
+                    let is_on_top = *level == WindowLevel::AlwaysOnTop;
+                    crate::platform::keep_on_top(&shown.window, is_on_top);
+                    false
+                }
+                ViewportCommand::RequestUserAttention(_) => {
+                    crate::platform::show_without_focus(&shown.window);
+                    true
+                }
+                _ => true,
+            });
             egui_winit::process_viewport_commands(
                 &self.ctx,
                 &mut shown.info,

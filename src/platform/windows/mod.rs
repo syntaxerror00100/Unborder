@@ -6,6 +6,7 @@ pub mod lock;
 pub mod power;
 mod rights;
 pub mod screen;
+mod sessions;
 mod shell;
 pub mod web;
 
@@ -28,7 +29,11 @@ use windows_sys::{
         Security::Cryptography::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
         },
-        System::Com::CoTaskMemFree,
+        System::{
+            Com::CoTaskMemFree, Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64,
+            LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            SystemInformation::GetSystemWindowsDirectoryW,
+        },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, SHGetKnownFolderPath},
@@ -43,8 +48,43 @@ fn use_real_pixels() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// Tells the system where the libraries have to come from that a program starts with. It would look
+/// next to the program first, where somebody could have put one with the same name, for example in
+/// the folder for downloads, and Unborder may run as administrator.
+///
+/// A manifest can say that, too, but only with a variable, and the user's programs decide about
+/// those.
+#[cfg(target_env = "gnu")] // For the other linker, this is in build.rs.
+#[used]
+#[unsafe(no_mangle)]
+static _load_config_used: Aligned<IMAGE_LOAD_CONFIG_DIRECTORY64> = {
+    let mut config: IMAGE_LOAD_CONFIG_DIRECTORY64 = unsafe { std::mem::zeroed() };
+    config.Size = size_of::<IMAGE_LOAD_CONFIG_DIRECTORY64>() as u32;
+    config.DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32 as u16;
+    Aligned(config)
+};
+
+#[cfg(target_env = "gnu")]
+#[repr(C, align(16))]
+struct Aligned<T>(T);
+
+/// Libraries that are loaded later can be registered with a variable in their path, and the
+/// user's programs decide about those. This one has to be right before that.
+fn use_real_system_folder() {
+    let mut folder = [0; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
+    if let Some(folder @ [_, ..]) = folder.get(..len as usize) {
+        let folder = OsString::from_wide(folder);
+        for name in ["SystemRoot", "windir"] {
+            // Nothing else runs yet that could read them meanwhile.
+            unsafe { std::env::set_var(name, &folder) };
+        }
+    }
+}
+
 /// Must run first.
 pub fn init() {
+    use_real_system_folder();
     use_real_pixels();
     // The system answers a moment later, so it is asked before anybody needs to know.
     power::is_screen_on();

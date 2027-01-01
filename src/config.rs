@@ -189,6 +189,20 @@ impl Config {
         Ok((config, identity))
     }
 
+    /// What a device is called here if it says that this is its name. If another one is called that
+    /// already, it gets a number: nobody must take it for the other one.
+    pub fn name_for(&self, id: DeviceId, name: &str) -> String {
+        let name = clean_name(name);
+        let others = self.paired.iter().filter(|(other, _)| **other != id);
+        let others = others.map(|(_, paired)| &paired.name).chain([&self.name]);
+        let taken: BTreeSet<_> = others.map(|name| name.to_lowercase()).collect();
+        let numbered = (2..).map(|n| format!("{name} ({n})"));
+        let mut names = std::iter::once(name.clone()).chain(numbered);
+        names
+            .find(|name| !taken.contains(&name.to_lowercase()))
+            .expect("there is always another number")
+    }
+
     /// The arrangement comes from other devices, too. Whatever they put into it, only devices that
     /// are paired with this one stay in there, and all of them can be found.
     pub fn tidy_layout(&mut self, me: DeviceId) {
@@ -250,6 +264,21 @@ mod tests {
         config.paired.insert(LAPTOP, laptop);
         config.save();
         (dir, identity.id)
+    }
+
+    #[test]
+    fn no_device_is_called_like_another_one() {
+        let (dir, _) = connected();
+        let mut config = Config::load(&dir, None).unwrap().0;
+        config.name = "Desk".into();
+        let new = DeviceId([7; 32]);
+        assert_eq!(config.name_for(LAPTOP, "Laptop"), "Laptop", "its own");
+        assert_eq!(config.name_for(new, "Tablet"), "Tablet");
+        assert_eq!(config.name_for(new, "lap\u{200B}TOP "), "lapTOP (2)");
+        assert_eq!(config.name_for(new, "desk"), "desk (2)", "like this one");
+        config.paired.get_mut(&LAPTOP).unwrap().name = "Desk (2)".into();
+        assert_eq!(config.name_for(new, "Desk"), "Desk (3)");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// As a virus scanner or a backup program may do for a moment.
@@ -353,7 +382,7 @@ mod tests {
         let known: Vec<_> = config.paired.keys().copied().collect();
         assert_eq!(known, [laptop]);
         assert!(!config.layout.cells.contains_key(&intruder));
-        assert_eq!(config.unapproved, ["Notyours"]);
+        assert_eq!(config.unapproved, ["Not yours"]);
         // And it does not come back when the program runs without special rights.
         let (config, _) = Config::load(&dir, None).unwrap();
         assert_eq!(config.paired.len(), 1);

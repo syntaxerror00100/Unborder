@@ -44,7 +44,9 @@ this off, open **Settings** and turn off **Look for new versions**.
    more whether they are the same. Click **OK**.
 
 That is all, and only once. From then on they reconnect by themselves whenever both are on,
-also after a restart. Repeat this for every computer you want to add.
+also after a restart. Repeat this for every computer you want to add. With three or more, connect
+each of them to every other one. Two that are only connected to the same third one do not share their
+clipboard.
 
 Then drag the screens in the window so they are arranged the way they stand on your desk.
 

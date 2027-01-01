@@ -26,7 +26,8 @@ struct State {
     open: Option<u64>,
     version: u64,
     sent: u64,
-    focus: bool,
+    /// What it has to do besides showing the view: `Focus` or `Appear`.
+    call: Option<ToWindow>,
     notice: Option<String>,
 }
 
@@ -43,29 +44,43 @@ impl Engine {
         self.refresh();
     }
 
+    /// The user wants to see it.
     pub(super) fn show_window(&self) {
-        if !self.focus_window() {
+        if !self.call_window(ToWindow::Focus) {
             platform::launch_window();
         }
     }
 
-    fn focus_window(&self) -> bool {
+    /// Somebody else wants the user to see it. They may be writing something meanwhile.
+    pub(super) fn show_request(&self) {
+        if !self.call_window(ToWindow::Appear) {
+            platform::launch_window();
+        }
+    }
+
+    /// False if there is none. The next one still gets to know that it was not the user who wanted it.
+    pub(super) fn call_window(&self, call: ToWindow) -> bool {
         let mut state = self.window.state.lock().unwrap();
-        state.focus = state.open.is_some();
+        let is_open = state.open.is_some();
+        state.call = Some(call).filter(|call| is_open || matches!(call, ToWindow::Appear));
         self.window.changed.notify_all();
-        state.focus
+        is_open
     }
 
     /// Returns a number for the new window, or nothing if one is already open.
     pub fn window_opened(&self) -> Option<u64> {
-        if self.focus_window() {
-            return None;
+        let window = random_u64();
+        {
+            let mut state = self.window.state.lock().unwrap();
+            if state.open.is_some() {
+                state.call = Some(ToWindow::Focus);
+                self.window.changed.notify_all();
+                return None;
+            }
+            state.open = Some(window);
+            state.version += 1;
         }
         self.look_around();
-        let window = random_u64();
-        let mut state = self.window.state.lock().unwrap();
-        state.open = Some(window);
-        state.version += 1;
         Some(window)
     }
 
@@ -74,6 +89,7 @@ impl Engine {
             let mut state = self.window.state.lock().unwrap();
             if state.open == Some(window) {
                 state.open = None;
+                state.call = None; // That was for this one.
             }
             self.window.changed.notify_all();
         }
@@ -93,14 +109,14 @@ impl Engine {
                 .window
                 .changed
                 .wait_timeout_while(state, wait, |s| {
-                    s.open == Some(window) && !s.focus && s.version == s.sent
+                    s.open == Some(window) && s.call.is_none() && s.version == s.sent
                 })
                 .unwrap();
             if state.open != Some(window) {
                 return None;
             }
-            if std::mem::take(&mut state.focus) {
-                return Some(ToWindow::Focus);
+            if let Some(call) = state.call.take() {
+                return Some(call);
             }
             if state.version != state.sent || (busy && timeout.timed_out()) {
                 state.sent = state.version;
@@ -138,7 +154,7 @@ impl Engine {
             .map(|n| NearbyView {
                 id: n.beacon.id,
                 name: n.beacon.name.clone(),
-                address: n.address.ip().to_string(),
+                address: n.address().ip().to_string(),
             })
             .collect();
         drop(nearby);

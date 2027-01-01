@@ -15,10 +15,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{
-        LibraryLoader::GetModuleHandleW,
-        RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
-        Shutdown::LockWorkStation,
-        Threading::CREATE_NO_WINDOW,
+        LibraryLoader::GetModuleHandleW, Shutdown::LockWorkStation, Threading::CREATE_NO_WINDOW,
     },
     UI::{
         Shell::{
@@ -82,7 +79,7 @@ pub fn run(handler: Arc<dyn Handler>) {
             MSGFLT_ALLOW,
             null_mut(),
         );
-        WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        super::sessions::tell_about_locking(window);
         // Only now, so that the message about unlocking cannot be missed.
         follow_lock();
         notify_icon(NIM_ADD, |_| {});
@@ -203,6 +200,40 @@ fn show_menu(hwnd: HWND) {
 pub fn window_icon() -> Option<winit::window::Icon> {
     use winit::platform::windows::IconExtWindows;
     winit::window::Icon::from_resource(ICON, None).ok()
+}
+
+fn handle_of(window: &winit::window::Window) -> Option<HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
+/// Brings the window back if it is minimised. The user goes on with what they are doing elsewhere.
+pub fn show_without_focus(window: &winit::window::Window) {
+    let Some(window) = handle_of(window) else {
+        return;
+    };
+    unsafe {
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// Of all other windows, without getting the keyboard.
+pub fn keep_on_top(window: &winit::window::Window, is_on_top: bool) {
+    let Some(window) = handle_of(window) else {
+        return;
+    };
+    let after = if is_on_top {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(window, after, 0, 0, 0, 0, flags) };
 }
 
 /// Starts this program again to show its window.

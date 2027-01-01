@@ -312,7 +312,8 @@ impl Incoming {
         self.finish_file_if_complete()
     }
 
-    pub fn finish(mut self) -> Result<Received> {
+    /// If it ends too early, `has_files` still tells whether some are there.
+    pub fn finish(&mut self) -> Result<Received> {
         ensure!(self.open.is_none(), "ended in the middle of a file");
         if self.tops.is_empty() {
             return Ok(Received::Bytes(std::mem::take(&mut self.memory)));
@@ -661,6 +662,20 @@ mod tests {
         let mut paste = incoming(4);
         paste.data(b"1234").unwrap();
         assert!(paste.data(b"5").is_err());
+    }
+
+    /// Some files can be there already, and the user has to know.
+    #[test]
+    fn what_ends_too_early_still_has_its_files() {
+        let root = temp_dir();
+        let progress = Progress::new(1, String::new(), 10);
+        let mut incoming = Incoming::new(progress, root.clone(), 0);
+        incoming.file("whole.txt", 3, 0).unwrap();
+        incoming.data(b"abc").unwrap();
+        incoming.file("half.txt", 3, 0).unwrap();
+        assert!(incoming.finish().is_err());
+        assert!(incoming.has_files());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

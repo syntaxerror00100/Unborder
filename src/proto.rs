@@ -6,6 +6,7 @@ use crate::{
     screen::Size,
 };
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// Bump when a change would confuse an older version.
 pub const VERSION: u16 = 2;
@@ -19,6 +20,21 @@ pub struct Hello {
     pub port: u16,
     pub purpose: Purpose,
 }
+
+/// Comes right after `Hello` in the same message: where the sender has looked for the other device.
+/// That one knows whether it is there, or somebody in between who passes everything on. Older versions
+/// do not send it, and do not see it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dialled {
+    pub at: IpAddr,
+    /// It has to be there itself. Otherwise, a router may be in between that the user knows about.
+    pub directly: bool,
+}
+
+/// Comes right after `Reply::Welcome` in the same message: whether the sender is where the other one
+/// has looked for it. Older versions do not send it, and do not see it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Checked(pub bool);
 
 /// Input, bulk data and pictures of screens use separate connections, so that neither a large
 /// file nor a busy screen delays the pointer.

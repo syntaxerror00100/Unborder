@@ -64,6 +64,27 @@ fn pair_and_exchange_files_both_ways() {
     assert!(latency < 50_000, "{latency} µs");
 }
 
+/// The user has typed in its address. Finding out that there is no other way takes ten seconds, but
+/// that is not necessary every time.
+#[test]
+fn a_router_in_between_does_not_make_it_slow() {
+    let (a, b) = (Device::start("alpha"), Device::start("beta"));
+    let router = Network::at("127.0.0.2", b.engine.port());
+    let address = format!("127.0.0.2:{}", router.port);
+    a.engine.command(Command::PairAddress(address));
+    assert_eq!(a.code(), b.code());
+    a.answer(Command::ConfirmPairing);
+    b.answer(Command::ConfirmPairing);
+    for what in ["after pairing", "after an interruption"] {
+        let start = Instant::now();
+        a.wait_online(true);
+        b.wait_online(true);
+        assert!(start.elapsed() < Duration::from_secs(8), "{what}");
+        router.set(true); // That cuts it.
+        a.wait_online(false);
+    }
+}
+
 #[test]
 fn window_stays_connected_while_nothing_happens() {
     let dir = std::env::temp_dir().join(format!("unborder-window-{:x}", random_u64()));
@@ -589,7 +610,12 @@ struct Network {
 
 impl Network {
     fn to(target: u16) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::at("127.0.0.1", target)
+    }
+
+    /// Anywhere but at the address of the devices themselves, it is like a router.
+    fn at(ip: &str, target: u16) -> Self {
+        let listener = TcpListener::bind((ip, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (up, open) = (
             Arc::new(AtomicBool::new(true)),

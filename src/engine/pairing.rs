@@ -11,7 +11,7 @@ use crate::{
     id::{DeviceId, clean_name, random_u64},
     ipc::PairingView,
     log,
-    proto::{PairMsg, Purpose, Reply},
+    proto::{Checked, PairMsg, Purpose, Reply},
     secure::{Link, commitment, new_nonce, pairing_code},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -154,7 +154,9 @@ impl Engine {
     pub(super) fn pair_with_nearby(self: &Arc<Self>, id: DeviceId) {
         let found = {
             let nearby = self.nearby.lock().unwrap();
-            nearby.get(&id).map(|n| (n.address, n.beacon.name.clone()))
+            nearby
+                .get(&id)
+                .map(|n| (n.address(), n.beacon.name.clone()))
         };
         if let Some((address, name)) = found {
             self.start_pairing(address, Some(id), name);
@@ -218,15 +220,25 @@ impl Engine {
         };
         self.refresh();
         self.spawn("pair", move |e| {
-            let result = e.open(address, to, Purpose::Pair).map_err(|error| {
-                log!("pairing: {error:#}");
-                anyhow!("It could not be reached.")
-            });
-            let result = result.and_then(|(mut link, reply)| match reply {
+            // It was either chosen from those that are announced, or the address was typed in.
+            let result = e
+                .open(address, to.is_some(), to, Purpose::Pair)
+                .map_err(|error| {
+                    log!("pairing: {error:#}");
+                    anyhow!("It could not be reached.")
+                });
+            let result = result.and_then(|(mut link, reply, checked)| match reply {
                 Reply::Welcome { name } => {
                     let is_wanted = e.pairing.lock().unwrap().get(id).is_some();
                     ensure!(is_wanted, "cancelled"); // Do not bother anybody over there.
                     let code = ask_for_code(&mut link)?;
+                    // What is announced can be wrong, and what was typed in is up to the user.
+                    let is_certain = checked == Some(Checked(true)) || to.is_none();
+                    if checked == Some(Checked(false)) {
+                        let mut behind_router = e.behind_router.lock().unwrap();
+                        behind_router.insert(link.peer, address);
+                    }
+                    let address = is_certain.then_some(address);
                     e.pair(id, link, code, &clean_name(&name), address, false)
                 }
                 Reply::WrongVersion => bail!("It uses a different version of Unborder."),
@@ -239,9 +251,9 @@ impl Engine {
     pub(super) fn accept_pairing(
         self: &Arc<Self>,
         mut link: Link,
-        welcome: Reply,
+        welcome: (Reply, Checked),
         name: String,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         greeting: Greeting,
     ) -> Result<()> {
         let is_open = self.config().settings.discoverable && self.pairing.lock().unwrap().is_open();
@@ -289,9 +301,10 @@ impl Engine {
         mut link: Link,
         code: String,
         name: &str,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         incoming: bool,
     ) -> Result<bool> {
+        let name = &self.config().name_for(link.peer, name);
         let (answers, events) = mpsc::channel();
         {
             let mut pairing = self.pairing.lock().unwrap();
@@ -301,7 +314,7 @@ impl Engine {
             pairing.answers = Some(answers.clone());
         }
         self.refresh();
-        self.show_window();
+        self.show_request();
 
         link.rx.set_deadline(Instant::now() + TIMEOUT + EXCHANGE);
         let (peer, mut tx, mut rx) = (link.peer, link.tx, link.rx);
@@ -355,7 +368,7 @@ impl Engine {
         &self,
         id: DeviceId,
         name: &str,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         decides: bool,
     ) -> Result<()> {
         let layout = {
@@ -365,7 +378,7 @@ impl Engine {
                 id,
                 Paired {
                     name: name.into(),
-                    address: Some(address),
+                    address,
                     show: None,
                     show_offered: false,
                 },

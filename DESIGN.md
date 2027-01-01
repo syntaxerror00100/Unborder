@@ -11,7 +11,8 @@ gets a small second one.
 - `unborder.exe` shows the window. It is a separate process that displays what the
   background process tells it and sends back what the user clicked. A problem in the window
   cannot interrupt the mouse. They talk over a local connection, protected by a token that
-  only the same user can read.
+  only the same user can read. Its file does not take over the rights of the folder, because
+  some programs make accounts of their own and let them read the user's folders.
 
 The background process runs as administrator unless that was turned off in the installer. The
 system shields administrator programs from all others: with normal rights, other devices
@@ -80,6 +81,14 @@ here. Otherwise somebody could cut the connection right before the user confirms
 the same name. For the same reason, each request has a number that the answer has to come with, and
 the button only works once the digits have been there for a second.
 
+A request can also come while the user is writing. So the window appears on top of the others, but the
+keyboard stays where it is, also if the request is over before the window is there. If the window
+already had it, the button does not work until nobody has
+typed for a second, and it only takes a key that came after such a pause.
+
+Messages name the devices, so two of them never have the same name here. The second one gets a number.
+Characters that cannot be seen are left out.
+
 With **Visible to nearby devices** off, the device refuses all requests. It does not announce
 itself either, except while a paired device is missing, so that the two find each other again. That
 announcement has no name in it, but it does contain the public key, so the device can be recognised
@@ -127,14 +136,32 @@ The third one came later. Versions without it turn it away, and everything else 
 them as before. If it breaks, it is opened again without touching the others.
 
 Paired devices connect as soon as they see each other's announcement. Anybody can make one of
-those up, so the last address where the device has proven who it is comes first. If both try at
-once, the newest connection wins. A device that has been silent for four seconds counts as gone,
-and all keys and buttons it was holding down are released. So does one that takes nothing of what
-it is sent.
+those up, so the last address where the device has proven who it is comes first, and then all those
+that were announced, not just the latest. If both try at once, the newest connection wins. A device
+that has been silent for four seconds counts as gone, and all keys and buttons it was holding down
+are released. So does one that takes nothing of what it is sent.
+
+Somebody could announce an address of their own and pass everything on. They could not read it, but
+they could cut it off whenever they like. So the device that connects says where it has looked, and
+the other one refuses if that is not its own address. The user may have typed in the address of a
+router, and then there is no other way. But somebody could also have taken over the address that the
+device had before. So that one is only used without this condition after ten seconds of refusals, and
+if the device is not announced anywhere else: in the same network, it would be heard by then. After
+that, it is used right away until the program ends or the device is announced elsewhere. An address is
+stored only if the device has confirmed that it is there itself. Older versions know nothing of all
+this, so the protection begins when both have this one. They are 0.3.0 and before, and a 1.0.0 that was
+withdrawn on the day of its release, 1 January 2027.
+
+Two things are left. Where announcements do not arrive, whoever takes over the old address is in
+between after ten seconds. And somebody who keeps announcing a device that is behind a router keeps it
+from connecting. They could do so anyway, by disturbing the network.
 
 Every device has the same arrangement, and the latest edit wins. An edit is later than the one
 before it even if the clock of another device is ahead. A device only keeps the places of those it
-is paired with, whatever the others send.
+is paired with, whatever the others send. If an edit from another device changes what is next to this
+one, a message says so, also if it is changed back right away. Otherwise a device could lead the
+pointer and the keyboard to itself while the user looks elsewhere. Devices also pass on what others
+have changed while one was off, so the message cannot say for certain who it was.
 
 ## Input
 
@@ -142,6 +169,15 @@ The device whose mouse is being moved does all the thinking. It knows the screen
 the arrangement, calculates where the pointer is on the other device, and sends that
 position. The other devices only replay what they receive. This keeps the delay low: about a
 quarter of a millisecond is added between the mouse and the network.
+
+A device that has the pointer of this one cannot send input at the same time. If it does, the pointer
+comes back first. Otherwise it could send back everything that is typed, and the user would not notice
+that it goes through there.
+
+This does not help if the pointer has to cross a device on its way to a third one. If that one in the
+middle is in the wrong hands, it can say that its screen is wider than it is, keep the pointer, and
+pass everything on. Whoever does not trust a computer should not pair it at all, and least of all place
+it between two others.
 
 While the pointer is elsewhere, the local one rests under a tiny invisible window without a
 cursor. If the program ends unexpectedly, that window disappears and the pointer is back.
@@ -388,8 +424,14 @@ do not have all of them, and Unborder has to start there, too.
 
 All libraries have to come from the system's own folder. Windows would look next to the program
 first, where somebody could have put one with the same name, and Unborder may run as administrator.
-Those that it starts with are listed in `assets/unborder.manifest`. `tests/libraries.rs` tells which
-ones are missing there.
+For those that it starts with, both programs contain a setting that Windows reads before it loads
+anything, see `_load_config_used`. A manifest can say it, too, but only with the variable
+`%SystemRoot%`, and the user's programs decide about variables. That is also why both programs first
+set this one to where Windows really is.
+
+The setting does not count for what these libraries need themselves. `wtsapi32.dll` is the only one
+where that matters, so it is loaded later. `tests/libraries.rs` puts a false one of every library that
+the system has next to the programs.
 
 ## Clipboard
 
@@ -403,9 +445,15 @@ this ends after eight seconds without anything new, and after 30 in any case, wh
 the system gives up, too. What arrives later is refused. Nobody can have a device fetch something
 that they offer themselves, because then it would do that all the time.
 
+A device only offers what was copied on itself, to those that it is connected with. It does not pass on
+what came from another one. That one may not be paired with all of them, or not any more.
+
 ## Received files
 
-Files arrive in a folder of their own, and always with a message, even if only some of them do.
+Files arrive in a folder of their own, and always with a message, even if only some of them do. There
+is one connection for files with each device. A second one replaces it, and what came through the first
+one is over, with a message. The other device chooses the numbers of its transfers, so they only tell
+them apart within one connection: the end of one cannot hide another one with the same number.
 Nothing in there is ever replaced. If a name is taken, the new file or folder gets a number. A name
 only counts as free once this transfer has taken it, because others can arrive at the same time. A
 file has a different name until it is complete.

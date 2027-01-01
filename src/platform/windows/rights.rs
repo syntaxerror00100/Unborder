@@ -4,20 +4,29 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::Cell,
-    io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    fs::{self, File},
+    io::{self, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
     ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation,
-        ImpersonateLoggedOnUser, LUA_TOKEN, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-        SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
-        TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenImpersonation, TokenIntegrityLevel,
-        TokenOwner, TokenUser, WinMediumLabelSid,
+        ImpersonateLoggedOnUser, LUA_TOKEN, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+        SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_IMPERSONATE,
+        TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+        TokenImpersonation, TokenIntegrityLevel, TokenOwner, TokenUser, WinMediumLabelSid,
     },
+    Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
     System::{
         SystemServices::SE_GROUP_INTEGRITY,
         Threading::{
@@ -28,6 +37,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
 };
 use windows_sys::core::BOOL;
+
+use super::wide;
 
 thread_local! {
     /// Whether this thread has the user's normal rights, although the program has more.
@@ -91,6 +102,59 @@ fn as_normal_user<T>(what: impl FnOnce() -> Result<T>) -> Result<T> {
     IS_NORMAL.set(true);
     let _back = Back;
     what()
+}
+
+/// Writes a file that no other account can read, except for administrators. In the user's folders,
+/// some can: programs make accounts for themselves, and give them rights there.
+pub fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
+    // One that exists would keep its rights, and whoever has opened it could read on. Virus scanners
+    // and backup programs can keep it to themselves for a moment.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        if Instant::now() >= deadline {
+            return Err(e);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let file = with_access(
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)",
+        |security| unsafe {
+            let (access, share, flags) = (GENERIC_WRITE, 0, FILE_ATTRIBUTE_NORMAL);
+            let path = path.as_ptr();
+            let file = CreateFileW(path, access, share, security, CREATE_NEW, flags, null_mut());
+            if file == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(File::from_raw_handle(file))
+        },
+    )?;
+    (&file).write_all(content)
+}
+
+/// For something new that only some may use. `access` is in the notation of the system.
+pub(super) fn with_access<T>(
+    access: &str,
+    create: impl FnOnce(*const SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    let (access, mut descriptor) = (wide(access), null_mut());
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            access.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    })?;
+    let created = create(&SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    });
+    unsafe { LocalFree(descriptor) };
+    created
 }
 
 /// The rights of this program without those of an administrator. The desktop has the same ones, as

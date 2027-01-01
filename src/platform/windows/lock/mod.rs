@@ -13,7 +13,7 @@ mod service;
 
 pub use client::{locked, locked_since, unlocked};
 
-use super::rights::check;
+use super::{rights::check, sessions::info_about};
 use crate::{lock::Session, proto::Input, screen::Size};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -34,8 +34,7 @@ use windows_sys::Win32::{
         Pipes::PeekNamedPipe,
         RemoteDesktop::{
             WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
-            WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
-            WTSSessionInfoEx,
+            WTSGetActiveConsoleSessionId,
         },
         Threading::WaitForSingleObject,
     },
@@ -96,9 +95,10 @@ pub enum Told {
 /// Comes first in `unborder-lock.exe`. If it crashes, Windows must not write what is in its memory
 /// into a report, and must not show a message. A panic just ends it.
 ///
-/// The manifest says where the libraries come from that it starts with. This is for those that are
-/// loaded later.
+/// `_load_config_used` says where the libraries come from that it starts with. This is for those
+/// that are loaded later.
 pub fn prepare() -> Result<()> {
+    super::use_real_system_folder();
     unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS) };
     panic::set_hook(Box::new(|_| process::exit(1)));
     check(unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) })?;
@@ -136,25 +136,15 @@ pub fn own_session() -> Session {
 }
 
 fn state_of(session: u32) -> Session {
-    let (mut info, mut size, what) = (null_mut(), 0, WTSSessionInfoEx);
-    unsafe {
-        if WTSQuerySessionInformationW(null_mut(), session, what, &mut info, &mut size) == 0 {
-            return Session::Unknown;
-        }
-        let mut state = Session::Unknown;
-        if size as usize >= size_of::<WTSINFOEXW>() {
-            let info = info.cast::<WTSINFOEXW>().read_unaligned();
-            let level = info.Data.WTSInfoExLevel1;
-            if info.Level == 1 && level.SessionState == WTSActive {
-                state = match level.SessionFlags as u32 {
-                    WTS_SESSIONSTATE_LOCK => Session::Locked,
-                    WTS_SESSIONSTATE_UNLOCK => Session::Unlocked,
-                    _ => Session::Unknown,
-                };
-            }
-        }
-        WTSFreeMemory(info.cast());
-        state
+    let Some(info) = info_about(session).filter(|info| info.Level == 1) else {
+        return Session::Unknown;
+    };
+    let level = unsafe { info.Data.WTSInfoExLevel1 };
+    match level.SessionFlags as u32 {
+        _ if level.SessionState != WTSActive => Session::Unknown,
+        WTS_SESSIONSTATE_LOCK => Session::Locked,
+        WTS_SESSIONSTATE_UNLOCK => Session::Unlocked,
+        _ => Session::Unknown,
     }
 }
 

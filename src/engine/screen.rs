@@ -77,8 +77,8 @@ impl Engine {
         for (id, session, address) in due {
             self.spawn("dial-video", move |e| {
                 let result = e
-                    .open(address, Some(id), Purpose::Video { session })
-                    .and_then(|(link, reply)| {
+                    .open(address, false, Some(id), Purpose::Video { session })
+                    .and_then(|(link, reply, _)| {
                         ensure!(matches!(reply, Reply::Welcome { .. }), "refused: {reply:?}");
                         e.add_video(link, session, None)
                     });

@@ -4,13 +4,14 @@ use super::Engine;
 use crate::{
     id::{DeviceId, clean_name, random_u64},
     log, platform,
-    proto::{Bulk, ClipKind, ClipOffer, Msg, Reply},
+    proto::{Bulk, ClipKind, ClipOffer, Reply},
     secure::Link,
     transfer::{Incoming, MAX_IN_MEMORY, Plan, Progress, Received, send_bytes, send_files},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
+    net::Shutdown,
     path::PathBuf,
     sync::{
         Arc,
@@ -79,7 +80,8 @@ impl Engine {
     // -----------------------------------------------------------------------------------
     // Clipboard
 
-    /// Another device copied something, or passes on what a third one copied.
+    /// Another device copied something. That is not passed on: a third one may be connected to this
+    /// device, but not, or no longer, to the one where it was copied. Older versions do.
     pub(super) fn offered(&self, from: DeviceId, offer: ClipOffer) {
         if !self.config().settings.share_clipboard {
             return;
@@ -92,7 +94,6 @@ impl Engine {
             }
             *source = Some((offer.token, from));
         }
-        self.broadcast(&Msg::Clipboard(offer.clone()), Some(from));
         platform::clipboard::set_offer(offer);
     }
 
@@ -183,14 +184,16 @@ impl Engine {
         let answering = answering.clone();
         self.spawn("clipboard-send", move |e| {
             let send = || -> Result<()> {
-                // To answer, this device would have to ask that very one. It could keep the
-                // clipboard busy that way although nobody pastes anything.
-                let is_theirs = *e.clip_source.lock().unwrap() == Some((token, to));
-                ensure!(!is_theirs, "asked for its own contents");
                 platform::use_normal_rights()?;
                 if let Some(files) = e.dragged_files(to, token) {
                     return e.send_plan(to, id, Plan::new(&files?)?, &bulk);
                 }
+                // To answer, this device would have to ask the one where it was copied. That one
+                // could keep the clipboard busy although nobody pastes anything, and may not want
+                // to share it with whoever asks.
+                let source = *e.clip_source.lock().unwrap();
+                let is_ours = source == Some((token, e.identity.id));
+                ensure!(is_ours, "that was not copied here");
                 ensure!(
                     e.config().settings.share_clipboard,
                     "clipboard sharing is off"
@@ -306,7 +309,10 @@ impl Engine {
             let mut peers = self.peers.lock().unwrap();
             let peer = peers.get_mut(&id).filter(|p| p.session == session);
             let peer = peer.context("no matching control link")?;
-            peer.streams.push(link.stream().try_clone()?);
+            // There must not be two. What is said on one could hide what arrives on the other.
+            if let Some(old) = peer.bulk_stream.replace(link.stream().try_clone()?) {
+                let _ = old.shutdown(Shutdown::Both);
+            }
             peer.bulk = Some(bulk);
             peer.outbox.clone()
         };
@@ -367,9 +373,12 @@ impl Engine {
             } => (id, with(active, id, |i| i.file(&path, size, modified))),
             Bulk::Data { id, bytes } => (id, with(active, id, |i| i.data(&bytes))),
             Bulk::Done { id } => {
-                let finished = active.incoming.remove(&id).map(Incoming::finish);
-                let finished = finished.transpose();
-                (id, finished.map(|r| self.finish_receiving(from, id, r)))
+                let finished = active.incoming.get_mut(&id).map(Incoming::finish);
+                let finished = finished.transpose().map(|received| {
+                    let incoming = active.incoming.remove(&id);
+                    self.finish_receiving(from, id, incoming, received);
+                });
+                (id, finished)
             }
         };
         if let Err(error) = result {
@@ -410,7 +419,8 @@ impl Engine {
             let pull = pulls.get_mut(&id);
             let pull = pull.filter(|p| p.from == from && p.progress.is_none());
             pull.map(|p| {
-                p.progress = Some(progress.clone());
+                // If it is refused, it has not begun.
+                p.progress = (total <= p.limit).then(|| progress.clone());
                 p.limit
             })
         };
@@ -443,10 +453,17 @@ impl Engine {
         Ok(())
     }
 
-    /// `received` is nothing if this transfer was not known.
-    fn finish_receiving(&self, from: DeviceId, id: u64, received: Option<Received>) {
+    /// `incoming` and `received` are nothing if this transfer was not known.
+    fn finish_receiving(
+        &self,
+        from: DeviceId,
+        id: u64,
+        incoming: Option<Incoming>,
+        received: Option<Received>,
+    ) {
         let has_files = matches!(received, Some(Received::Files(_)));
-        if let Some(label) = self.end_receiving(id, has_files, received) {
+        let progress = incoming.map(|incoming| incoming.progress.clone());
+        if let Some(label) = self.end_receiving(from, id, progress, has_files, received) {
             let title = format!("Received from {}", self.name_of(from));
             platform::notify(&title, &label, |h| h.show_received());
         }
@@ -455,29 +472,47 @@ impl Engine {
     /// The transfer failed or was stopped. Files that were complete by then are still there, and
     /// must not go unnoticed.
     fn give_up_receiving(&self, from: DeviceId, id: u64, incoming: Option<Incoming>) {
-        let has_files = incoming.is_some_and(|incoming| incoming.has_files());
-        if let Some(label) = self.end_receiving(id, has_files, None) {
+        let has_files = incoming.as_ref().is_some_and(Incoming::has_files);
+        let progress = incoming.map(|incoming| incoming.progress.clone());
+        if let Some(label) = self.end_receiving(from, id, progress, has_files, None) {
             let title = format!("Not everything has arrived from {}", self.name_of(from));
             platform::notify(&title, &label, |h| h.show_received());
         }
     }
 
     /// Returns what the transfer is called if `has_files`, and those are in the user's folder.
+    ///
+    /// The other device chooses the number, and can use it for several at once. So only the one
+    /// with this `progress` ends, or a paste that has not begun yet if there is none. Otherwise
+    /// the end of one could hide what arrives with another.
     fn end_receiving(
         &self,
+        from: DeviceId,
         id: u64,
+        progress: Option<Arc<Progress>>,
         has_files: bool,
         received: Option<Received>,
     ) -> Option<String> {
         let transfer = {
             let mut transfers = self.transfers.lock().unwrap();
-            let at = transfers
-                .iter()
-                .position(|t| t.incoming && t.progress.id == id);
+            let is_it = |t: &Transfer| {
+                progress
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &t.progress))
+            };
+            let at = transfers.iter().position(is_it);
             at.map(|at| transfers.remove(at))
         };
         self.refresh();
-        let pull = self.pulls.lock().unwrap().remove(&id);
+        let pull = {
+            let mut pulls = self.pulls.lock().unwrap();
+            let is_it = |pull: &Pull| {
+                let (one, other) = (pull.progress.as_ref(), progress.as_ref());
+                pull.from == from && one.map(Arc::as_ptr) == other.map(Arc::as_ptr)
+            };
+            let is_it = pulls.get(&id).is_some_and(is_it);
+            is_it.then(|| pulls.remove(&id)).flatten()
+        };
         if let Some(pull) = pull {
             let _ = pull.done.send(received);
             return None;
@@ -490,4 +525,99 @@ impl Engine {
 fn with(active: &mut Active, id: u64, act: impl FnOnce(&mut Incoming) -> Result<()>) -> Result<()> {
     // Data for a transfer that was just stopped may still be on its way; ignore it.
     active.incoming.get_mut(&id).map_or(Ok(()), act)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine() -> (Arc<Engine>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = serde_json::json!({ "listen_on": "127.0.0.1", "port": 0 });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let engine = Engine::start(&dir, platform::input::desktop(), None).unwrap();
+        (engine, dir)
+    }
+
+    fn start(label: &str, total: u64) -> Bulk {
+        let label = label.into();
+        Bulk::Start {
+            id: 7,
+            label,
+            total,
+        }
+    }
+
+    fn paste_from(from: DeviceId, engine: &Engine) -> mpsc::Receiver<Option<Received>> {
+        let (done, pasted) = mpsc::channel();
+        let pull = Pull {
+            from,
+            limit: 10,
+            done,
+            progress: None,
+            is_late: false,
+        };
+        engine.pulls.lock().unwrap().insert(7, pull);
+        pasted
+    }
+
+    /// A connection that is closed already can still have messages that have not been read yet.
+    #[test]
+    fn a_paste_and_files_with_the_same_number_are_kept_apart() {
+        let sender = DeviceId([1; 32]);
+        for is_paste_first in [true, false] {
+            let (engine, dir) = engine();
+            let pasted = paste_from(sender, &engine);
+            let (mut paste, mut files) = (Active::default(), Active::default());
+            engine.received_bulk(sender, start("", 3), &mut paste);
+            engine.received_bulk(sender, start("", 3), &mut files);
+            let shown = || engine.transfers.lock().unwrap().len();
+            let is_waiting = || matches!(pasted.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert!(shown() == 1 && is_waiting());
+
+            let end = || Bulk::Stop { id: 7 };
+            if is_paste_first {
+                engine.received_bulk(sender, end(), &mut paste);
+                assert!(shown() == 1 && !is_waiting());
+            } else {
+                engine.received_bulk(sender, end(), &mut files);
+                assert!(shown() == 0 && is_waiting());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Otherwise the program that pastes would have to wait for nothing.
+    #[test]
+    fn a_paste_ends_if_it_is_refused() {
+        let sender = DeviceId([1; 32]);
+        for answer in [start("", 11), Bulk::Stop { id: 7 }] {
+            let (engine, dir) = engine();
+            let pasted = paste_from(sender, &engine);
+            engine.received_bulk(sender, answer, &mut Active::default());
+            assert!(matches!(pasted.try_recv(), Ok(None)));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_transfer_is_shown_until_those_who_send_it_end_it() {
+        let (engine, dir) = engine();
+        let (sender, other) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        let mut connection = Active::default();
+        engine.received_bulk(sender, start("trip", 3), &mut connection);
+        let is_shown = || engine.transfers.lock().unwrap().len() == 1;
+        assert!(is_shown());
+        for from in [sender, other] {
+            // On another connection.
+            for end in [Bulk::Done { id: 7 }, Bulk::Stop { id: 7 }] {
+                engine.received_bulk(from, end, &mut Active::default());
+                assert!(is_shown(), "{from:?}");
+            }
+        }
+        engine.received_bulk(sender, Bulk::Stop { id: 7 }, &mut connection);
+        assert!(!is_shown());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
