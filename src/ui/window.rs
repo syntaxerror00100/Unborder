@@ -159,7 +159,7 @@ impl<F: FnMut(&mut Ui)> Host<F> {
             if viewport.commands.contains(&ViewportCommand::Close) {
                 event_loop.exit();
             }
-            // `winit` would also give it the keyboard.
+            // `winit` does not say that the keyboard should stay where it is.
             viewport.commands.retain(|command| match command {
                 ViewportCommand::WindowLevel(level) => {
                     let is_on_top = *level == WindowLevel::AlwaysOnTop;

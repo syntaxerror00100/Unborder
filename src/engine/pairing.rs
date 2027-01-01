@@ -234,10 +234,11 @@ impl Engine {
                     let code = ask_for_code(&mut link)?;
                     // What is announced can be wrong, and what was typed in is up to the user.
                     let is_certain = checked == Some(Checked(true)) || to.is_none();
-                    let address = is_certain.then_some(address);
                     if checked == Some(Checked(false)) {
-                        e.behind_router.lock().unwrap().insert(link.peer);
+                        let mut behind_router = e.behind_router.lock().unwrap();
+                        behind_router.insert(link.peer, address);
                     }
+                    let address = is_certain.then_some(address);
                     e.pair(id, link, code, &clean_name(&name), address, false)
                 }
                 Reply::WrongVersion => bail!("It uses a different version of Unborder."),

@@ -28,7 +28,7 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         FindWindowExW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_SHOWMINNOACTIVE, ShowWindow,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow,
         WS_EX_TOPMOST,
     },
 };
@@ -198,10 +198,15 @@ fn ask_in_a_window(is_asked: bool) {
     }
 
     thread::sleep(Duration::from_millis(500));
-    unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+    // That gives the keyboard to another window.
+    unsafe { ShowWindow(window, SW_MINIMIZE) };
     soon("it is minimised", || unsafe { IsIconic(window) != 0 });
-    thread::sleep(Duration::from_millis(200));
+    thread::sleep(Duration::from_millis(500));
     let before = unsafe { GetForegroundWindow() };
+    assert!(
+        before != window,
+        "it has the keyboard although it is minimised"
+    );
     for what in ["when it is minimised", "when it is behind others"] {
         say(ToWindow::Appear);
         say(view(true));
@@ -210,7 +215,11 @@ fn ask_in_a_window(is_asked: bool) {
             || unsafe { IsIconic(window) == 0 } && is_on_top(window),
         );
         thread::sleep(Duration::from_millis(500));
-        assert!(!has_keyboard(window) && has_keyboard(before), "{what}");
+        assert!(
+            !has_keyboard(window),
+            "{what}, opened by a request: {is_asked}"
+        );
+        assert!(has_keyboard(before), "{what}: somebody else has taken it");
         say(view(false));
         soon("it is like any other window again", || !is_on_top(window));
     }

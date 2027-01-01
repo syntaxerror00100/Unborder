@@ -75,9 +75,9 @@ pub struct Engine {
     router: Mutex<Router>,
     peers: Mutex<HashMap<DeviceId, Peer>>,
     redial: Mutex<HashMap<DeviceId, Redial>>,
-    /// Those that could only be reached through somebody in between, since the program was started.
-    /// It takes a while to find that out.
-    behind_router: Mutex<HashSet<DeviceId>>,
+    /// Those that could only be reached through somebody in between, since the program was started,
+    /// and where that one is. It takes a while to find that out.
+    behind_router: Mutex<HashMap<DeviceId, SocketAddr>>,
     nearby: Mutex<HashMap<DeviceId, Nearby>>,
     pairing: Mutex<pairing::Pairings>,
     transfers: Mutex<Vec<transfers::Transfer>>,
@@ -572,11 +572,12 @@ impl Engine {
             self.behind_router.lock().unwrap().remove(&id);
             return Err(last);
         }
-        if !is_long && !self.behind_router.lock().unwrap().contains(&id) {
+        let known = self.behind_router.lock().unwrap().get(&id).copied();
+        if !is_long && known != Some(saved) {
             return Err(last);
         }
         self.dial_at(id, saved, false)?;
-        self.behind_router.lock().unwrap().insert(id);
+        self.behind_router.lock().unwrap().insert(id, saved);
         Ok(())
     }
 
@@ -763,6 +764,7 @@ impl Engine {
             config.save();
             config.layout.clone()
         };
+        self.behind_router.lock().unwrap().remove(&id);
         self.router.lock().unwrap().set_layout(layout);
         // The device should hang up when it is told. That is not left to it, though: from here on,
         // nothing it sends has any effect, and soon it cannot send anything either.
