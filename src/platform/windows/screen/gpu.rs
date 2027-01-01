@@ -12,7 +12,9 @@ use windows::{
         Foundation::{LUID, POINT, RECT},
         Graphics::{
             Direct3D11::*,
-            Dxgi::{Common::*, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1},
+            Dxgi::{
+                Common::*, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1,
+            },
             Gdi::{
                 DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR,
                 MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
@@ -110,6 +112,18 @@ impl Gpu {
         }
     }
 
+    /// How many graphics cards there are. What Windows does without one does not count.
+    pub fn cards(&self) -> usize {
+        let is_real = |adapter: &IDXGIAdapter1| {
+            let software = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+            unsafe { adapter.GetDesc1() }.is_ok_and(|desc| desc.Flags & software == 0)
+        };
+        (0..)
+            .map_while(|i| unsafe { self.factory.EnumAdapters1(i) }.ok())
+            .filter(is_real)
+            .count()
+    }
+
     pub fn adapter(&self) -> [u8; 8] {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&self.adapter.LowPart.to_le_bytes());
@@ -137,13 +151,26 @@ impl Gpu {
             D3D11_USAGE_DEFAULT,
             D3D11_BIND_RENDER_TARGET.0,
             0,
+            0,
         )
     }
 
     /// One the processor can read.
     pub fn readable(&self, size: Size, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
         let access = D3D11_CPU_ACCESS_READ.0;
-        self.make_texture(size, format, D3D11_USAGE_STAGING, 0, access)
+        self.make_texture(size, format, D3D11_USAGE_STAGING, 0, access, 0)
+    }
+
+    /// One that another process can open, and that only one of them can use at a time.
+    pub fn shareable(&self, size: Size, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
+        self.make_texture(
+            size,
+            format,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
+            0,
+            D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0,
+        )
     }
 
     fn make_texture(
@@ -153,6 +180,7 @@ impl Gpu {
         usage: D3D11_USAGE,
         bind: i32,
         access: i32,
+        misc: i32,
     ) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
@@ -167,7 +195,7 @@ impl Gpu {
             Usage: usage,
             BindFlags: bind as u32,
             CPUAccessFlags: access as u32,
-            MiscFlags: 0,
+            MiscFlags: misc as u32,
         };
         let mut texture = None;
         unsafe {

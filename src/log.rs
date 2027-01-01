@@ -1,5 +1,6 @@
 //! A small log file for troubleshooting. Never log keys, clipboard contents or typed text.
 
+use crate::platform;
 use std::{
     fs::{self, File},
     io::Write,
@@ -23,9 +24,12 @@ impl Log {
     /// Starts a new file, keeping the previous one.
     fn new(dir: &Path) -> Option<Self> {
         let path = dir.join("unborder.log");
-        let _ = fs::rename(&path, dir.join("unborder.previous.log"));
+        let create = || {
+            let _ = fs::rename(&path, dir.join("unborder.previous.log"));
+            Ok(File::create(&path)?)
+        };
         Some(Self {
-            file: File::create(path).ok()?,
+            file: platform::with_normal_rights(create).ok()?,
             written: 0,
             dir: dir.to_owned(),
         })

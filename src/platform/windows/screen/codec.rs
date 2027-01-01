@@ -204,8 +204,8 @@ impl Encoder {
                 self.wanted_from = time;
                 ready.clear();
             }
-            self.pending.push_back(time);
             self.transform.ProcessInput(0, &sample, 0)?;
+            self.pending.push_back(time);
         }
         if self.events.is_none() {
             while self.take(&mut ready)? {}
@@ -235,6 +235,21 @@ impl Encoder {
             Err(RecvTimeoutError::Disconnected) => bail!("the encoder has stopped"),
         }
         Ok(true)
+    }
+
+    /// Waits until it has done what it got. An encoder that goes sooner may still use itself for a
+    /// moment, and the program crashes. Neither a flush nor a drain is enough. False if it does not
+    /// respond.
+    fn finish(&mut self) -> bool {
+        let start = Instant::now();
+        while self.events.is_some() && !self.pending.is_empty() {
+            let left = TOO_LONG.saturating_sub(start.elapsed());
+            let answered = self.next_event(left, &mut vec![]).unwrap_or(false);
+            if !answered || left.is_zero() {
+                return false;
+            }
+        }
+        true
     }
 
     /// False if there was nothing to take.
@@ -284,8 +299,11 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // Otherwise it and its events would keep each other alive.
-        if let Ok(transform) = self.transform.cast::<IMFShutdown>() {
+        // Otherwise it and its events would keep each other alive. That is just right for one that
+        // does not respond: to end it would mean to wait for it, however long that takes.
+        if self.finish()
+            && let Ok(transform) = self.transform.cast::<IMFShutdown>()
+        {
             let _ = unsafe { transform.Shutdown() };
         }
     }
@@ -324,6 +342,8 @@ fn read(
 pub struct Decoder {
     transform: IMFTransform,
     _manager: IMFDXGIDeviceManager,
+    /// Has to be the last one to go. With the last one of the program, the media functions end.
+    _media: Media,
 }
 
 /// A decoded picture. It is one of several in the same texture.
@@ -340,6 +360,7 @@ unsafe impl Send for Decoded {}
 impl Decoder {
     /// Works best with pictures of this size, but takes others, too.
     pub fn new(device: &ID3D11Device, size: Size) -> Result<Self> {
+        let media = Media::start()?;
         let manager = libraries::device_manager(device)?;
         unsafe {
             let transform: IMFTransform =
@@ -347,11 +368,12 @@ impl Decoder {
             transform.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)?;
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             // It takes pictures as fast as they come, whatever it is told here.
-            let input = video_type(MFVideoFormat_H264, size, USUAL_RATE)?;
-            transform.SetInputType(0, &input, 0)?;
+            transform.SetInputType(0, &video_type(MFVideoFormat_H264, size, USUAL_RATE)?, 0)?;
+            // From here on, this is all there is. So nothing outlives `_media` if something fails.
             let decoder = Self {
                 transform,
                 _manager: manager,
+                _media: media,
             };
             decoder.choose_output()?;
             let begin = MFT_MESSAGE_NOTIFY_BEGIN_STREAMING;
@@ -441,12 +463,8 @@ impl PatientDecoder {
         let run = move || {
             input::raise_thread_priority();
             let device = device;
-            let start = || -> Result<_> {
-                let media = Media::start()?;
-                Ok((Decoder::new(&device.0, size)?, media))
-            };
-            let (mut decoder, _media) = match start() {
-                Ok(started) => started,
+            let mut decoder = match Decoder::new(&device.0, size) {
+                Ok(decoder) => decoder,
                 Err(e) => return drop(done.send(Err(e))),
             };
             let mut result = Ok(None);
@@ -604,7 +622,21 @@ fn has_unit(data: &[u8], kind: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::{
+            super::wide,
+            tests::{SIZE, gpu, gpu_alone, passes_alone},
+        },
+        *,
+    };
+    use std::sync::mpsc::sync_channel;
+    use windows_sys::Win32::System::{
+        LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
+        },
+        Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask},
+    };
 
     #[test]
     fn units_are_recognised() {
@@ -612,5 +644,167 @@ mod tests {
         assert!(has_unit(&data, DESCRIPTION) && has_unit(&data, COMPLETE_PICTURE));
         assert!(!has_unit(&data[7..], DESCRIPTION));
         assert!(!has_unit(&[], DESCRIPTION));
+    }
+
+    /// The encoder of the graphics card would crash the program.
+    #[test]
+    fn an_encoder_does_not_go_while_it_is_at_work() {
+        passes_alone("codec::tests::encoders_go_with_something_left_to_do");
+    }
+
+    /// An encoder that does not respond stays, and needs its library when everything else is gone.
+    #[test]
+    fn no_library_goes_with_the_last_screen() {
+        passes_alone("codec::tests::only_the_libraries_stay");
+    }
+
+    #[test]
+    #[ignore = "only runs in a process that the test above has started"]
+    fn only_the_libraries_stay() {
+        let Some(gpu) = gpu_alone() else { return };
+        let media = Media::start().unwrap();
+        let decoder = Decoder::new(&gpu.device, SIZE).unwrap();
+        let mut encoder = Encoder::new(&gpu, SIZE, 60).unwrap();
+        let libraries = [&decoder.transform, &encoder.transform].map(library_of);
+        // It has nothing to do any more, and only seems not to respond.
+        let (_says, nothing) = channel();
+        if encoder.events.is_some() {
+            (encoder.events, encoder.pending) = (Some(nothing), [0].into());
+        }
+        drop((decoder, encoder));
+        drop(media);
+        let is_gone = |name: &&String| unsafe { GetModuleHandleW(wide(name).as_ptr()) }.is_null();
+        let gone: Vec<_> = libraries.iter().filter(is_gone).collect();
+        println!("these have been in use: {libraries:?}");
+        assert!(gone.is_empty(), "not loaded any more: {gone:?}");
+    }
+
+    /// The path of the library that its functions are in.
+    fn library_of(object: &IMFTransform) -> String {
+        let (mut library, mut path) = (null_mut(), vec![0; 1000]);
+        let how =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let length = unsafe {
+            let functions = *object.as_raw().cast::<*const u16>();
+            assert_ne!(GetModuleHandleExW(how, functions, &mut library), 0);
+            GetModuleFileNameW(library, path.as_mut_ptr(), path.len() as u32)
+        };
+        String::from_utf16(&path[..length as usize]).unwrap()
+    }
+
+    /// Whoever needs the next one waits for that.
+    #[test]
+    fn an_encoder_that_does_not_respond_can_go_soon() {
+        if gpu().is_none() {
+            return;
+        }
+        let takes = |events: Receiver<MF_EVENT_TYPE>| {
+            let (done, took) = channel();
+            thread::spawn(move || {
+                let (gpu, _media) = gpu().unwrap();
+                let mut encoder = Encoder::on_processor(&gpu, SIZE, 60).unwrap();
+                (encoder.events, encoder.pending) = (Some(events), [0].into());
+                let start = Instant::now();
+                drop(encoder);
+                let _ = done.send(start.elapsed());
+            });
+            took.recv_timeout(60 * TOO_LONG).expect("it never goes")
+        };
+        let mut silent = vec![];
+        let says_nothing = || {
+            let (says, events) = channel();
+            silent.push(says);
+            events
+        };
+        // Again and again, but there is never anything to take.
+        let says_it_is_ready = || {
+            let (says, events) = sync_channel(1000);
+            thread::spawn(move || while says.send(METransformHaveOutput).is_ok() {});
+            events
+        };
+        let has_ended = || channel().1;
+        // A busy computer may be slow at any time, but not every time.
+        let goes_within = |limit, mut events: Box<dyn FnMut() -> _>| {
+            assert!((0..10).any(|_| takes(events()) < limit), "{limit:?}");
+        };
+        goes_within(TOO_LONG * 3 / 2, Box::new(says_nothing));
+        goes_within(TOO_LONG * 3 / 2, Box::new(says_it_is_ready));
+        goes_within(TOO_LONG / 2, Box::new(has_ended));
+    }
+
+    /// The system waits for it before it ends it, and that has no limit.
+    #[test]
+    fn an_encoder_that_does_not_respond_is_not_ended() {
+        let Some((gpu, _media)) = gpu() else { return };
+        for responds in [true, false] {
+            let mut encoder = Encoder::new(&gpu, SIZE, 60).unwrap();
+            if encoder.events.is_none() {
+                return eprintln!("skipped: no encoder on this graphics card");
+            }
+            let transform = encoder.transform.clone();
+            let (_says, nothing) = channel();
+            if !responds {
+                (encoder.events, encoder.pending) = (Some(nothing), [0].into());
+            }
+            drop(encoder);
+            let transform: IMFShutdown = transform.cast().unwrap();
+            let has_ended = unsafe { transform.GetShutdownStatus() };
+            println!("{responds}: {has_ended:?}");
+            assert_eq!(has_ended.is_ok(), responds);
+            let _ = unsafe { transform.Shutdown() };
+        }
+    }
+
+    /// Otherwise it would be waited for in the end.
+    #[test]
+    fn a_picture_that_is_refused_is_not_pending() {
+        let Some((gpu, _media)) = gpu() else { return };
+        let mut encoder = Encoder::on_processor(&gpu, SIZE, 60).unwrap();
+        // As if it worked on its own, but nobody takes what is ready. It wants nothing more then.
+        let (_says, nothing) = channel();
+        (encoder.events, encoder.wanted) = (Some(nothing), 2);
+        encoder.patience = Duration::ZERO;
+        let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
+        encoder.encode(&gpu, &video, true).unwrap();
+        assert!(encoder.encode(&gpu, &video, true).is_err());
+        assert_eq!(encoder.pending.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "only runs in a process that the test above has started"]
+    fn encoders_go_with_something_left_to_do() {
+        /// The tests after this one get all processors again.
+        struct Back(usize);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                unsafe { SetProcessAffinityMask(GetCurrentProcess(), self.0) };
+            }
+        }
+        let Some(gpu) = gpu_alone() else { return };
+        // The thread that sends a screen has this priority, too. On a single processor, the encoder
+        // is always the one that is too late then, and not only once in a hundred times.
+        input::raise_thread_priority();
+        let (mut processors, mut all) = (0, 0);
+        let _back = unsafe {
+            let me = GetCurrentProcess();
+            assert_ne!(GetProcessAffinityMask(me, &mut processors, &mut all), 0);
+            let one = processors & processors.wrapping_neg();
+            assert_ne!(SetProcessAffinityMask(me, one), 0);
+            Back(processors)
+        };
+        let video = gpu.texture(SIZE, DXGI_FORMAT_NV12).unwrap();
+        for _ in 0..10 {
+            // What a studio has, and lets go of in this order.
+            let media = Media::start().unwrap();
+            let mut encoder = Encoder::new(&gpu, SIZE, 60).unwrap();
+            if encoder.events.is_none() {
+                return eprintln!("skipped: no encoder on this graphics card");
+            }
+            encoder.patience = Duration::ZERO;
+            encoder.encode(&gpu, &video, true).unwrap();
+            assert_eq!(encoder.pending.len(), 1);
+            drop(encoder);
+            drop(media);
+        }
     }
 }

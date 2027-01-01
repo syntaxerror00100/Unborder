@@ -2,7 +2,8 @@
 
 ## Parts
 
-There is one program with two roles.
+There is one program with two roles. Whoever turns on [the lock screen](#the-lock-screen) also
+gets a small second one.
 
 - `unborder.exe --background` watches input, keeps the connections, and shows the icon in
   the notification area. It is what runs all day, so it is small: about 3 MB of memory and
@@ -18,8 +19,17 @@ could not control them, and the pointer could not leave this device while one is
 sign-in task that the installer creates starts it this way. The window always runs with
 normal rights, so that files can be dropped on it.
 
+Running as administrator is only safe in `C:\Program Files`, where nobody but administrators can
+change the program. With `/DIR=`, the installer can put it into another folder, where other programs
+may be able to replace it. What they put there would have administrator rights at the next sign-in. So
+outside of `C:\Program Files`, Unborder starts with normal rights, there is no service for the lock
+screen, and the installer says so.
+
 Files are always read and written with the user's normal rights. Otherwise any program could
-have the background process fetch files for it that only administrators may see.
+have the background process fetch files for it that only administrators may see. This includes its
+own settings and log. They are in the user's profile, where any program can replace a folder with a
+link to another one. Folders are shown by the desktop for the same reason: opening one starts
+whatever is registered for it, and every program can change that, too.
 
 | File | What it does |
 | --- | --- |
@@ -31,16 +41,21 @@ have the background process fetch files for it that only administrators may see.
 | `outbox.rs` | Messages waiting to be sent. Merges pointer movement if the network is slow. |
 | `transfer.rs` | Files and large clipboard contents. |
 | `screen.rs`, `engine/screen.rs` | Showing the screens of other devices. |
+| `config.rs` | The settings, the paired devices and the key of this device. |
+| `guard.rs` | Which devices may control this one while it runs as administrator. |
 | `pins.rs` | Screens that stay on a monitor, and how the pointer gets on and off them. |
+| `lock.rs` | Where input from others goes while this device is locked, what may be pressed there, and whether the field for the PIN may be shown. Pure logic, no system calls. |
 | `menu.rs` | The menu at the top of a screen that is shown here: when it opens, and what is clicked. |
 | `layout.rs`, `geometry.rs` | How the screens are arranged, and crossing their edges. |
 | `platform/` | Everything that depends on the operating system. |
+| `platform/windows/lock/` | The way of input to the lock screen, and of its picture back. |
+| `unborder-lock.exe` | The service for the lock screen and its two helpers, a program of its own. |
 | `ui/` | The window. |
 | `update.rs` | Finds out whether there is a newer version. |
 
 ## Pairing
 
-The goal is that pairing takes one click and one look, without typing anything, and is still
+The goal is that pairing takes a click or two and one look, without typing anything, and is still
 safe on a network with strangers in it.
 
 1. Every device announces its name in the local network with small broadcast messages.
@@ -81,6 +96,27 @@ turned away.
 
 The private key is stored encrypted with the user's Windows account.
 
+### While running as administrator
+
+Then a paired device can do more here than the user's own programs. Those must not be able to add one.
+But they can read the token of the window and send the same commands, and they can change the settings
+file. So two things are different:
+
+- A click on **Numbers match** is not enough. The background process asks once more in a window of its
+  own, and the system does not let programs with fewer rights click in there. It asks only after the
+  click, so that a stranger on the network cannot make it appear.
+- The devices that the user has agreed to are also in the registry, below `HKLM\SOFTWARE\Unborder`,
+  where only administrators can write. A device that is only in the settings file is removed at the
+  start, and the window says so. The other way round, a device that is only in the registry was
+  removed while Unborder ran with normal rights. It is taken out there at the start, so that nobody can
+  bring it back by changing the settings file later.
+
+Versions up to 0.3.0 did not have that list, so after the update all devices have to be connected
+again once. The first start must not take them over from the settings file: another program could have
+put one there. Asking would not help, because that program also chooses the name that the user would
+see. The same goes for devices that were connected while Unborder ran with normal rights, if it runs as
+administrator later.
+
 ## Connections
 
 Each pair of devices keeps three connections: one for input and small messages, one for
@@ -109,6 +145,92 @@ quarter of a millisecond is added between the mouse and the network.
 
 While the pointer is elsewhere, the local one rests under a tiny invisible window without a
 cursor. If the program ends unexpectedly, that window disappears and the pointer is back.
+
+## The lock screen
+
+Only the system can press anything on the lock screen, and Unborder runs as the user. So there is
+a service, `unborder-lock.exe`, without network, window or settings. What has the rights of the
+system should only be there for those who want it, so the installer adds it if they turn it on.
+That is not a setting, because any program of the user can change those. If the service ends with an
+error, Windows starts it again a minute later, because nobody would notice before they need it.
+
+A service runs in a session of its own and cannot reach the screen of the user from there. So it
+starts a helper in that session, and gives it the connection from the background process. What is
+typed goes straight to the helper, and the service reads none of it. The helper ends when the
+computer is unlocked. PINs pass through here, so nothing writes down a key. All that comes back is one
+number at the start: that the helper can press keys, or which of its checks has failed. The log of the
+background process has it.
+
+Each end makes sure who is at the other one. Only the system and administrators may open the pipe.
+So programs with normal rights cannot use it. The background process can, but only while it runs as
+administrator. That is why the lock screen needs that option. Other computers are turned away, and
+the service only serves the session that is at the screen and locked. While the service does not
+run, any program can make a pipe with its name, to get the PIN. So before it sends anything, the
+background process makes sure that the process at the other end is the one that Windows runs for
+the service. It does not let that one act in its name.
+
+The clock of the lock screen is on the desktop of the user, and the field for the PIN on a desktop
+of its own. A thread can only see and press on the desktop that it is on, so the helper follows the
+one that gets the input. Keys and clicks only go to `LockApp.exe`, the clock, or `LogonUI.exe`, the
+field, from the Windows folder. A permission prompt is neither. The helper also only presses while
+the system says for certain that the computer is locked, and asks that last, right before pressing.
+
+Other programs of the user can see each key that is pressed where the clock is. So nothing that
+could be part of a PIN is pressed there: Shift, Ctrl, Alt and Windows do nothing, and any other key
+becomes a tap of Space, which opens the field. In the field, Shift, Ctrl, Alt and Windows stay down
+as long as they are held, for capital letters. Shift, Ctrl and Alt also count there if they are held
+since the clock. Every other key is pressed and let go of in one step, because letting go also tells
+which key it was, and Windows can unlock between the two.
+
+In the background process, letting go goes where the press went. The last digit of a PIN usually
+comes up only after Windows has unlocked, and programs there must not see which one it was. What was
+pressed before the computer was locked is still let go of, or the Windows key could stay down after
+Windows + L.
+
+Once the computer is unlocked, keys and clicks from others are left out for a moment. Windows takes
+many PINs without Enter, and the Enter that follows would press something. So keys count again after
+two seconds without any. A click counts after one second, and ends the wait for keys, too. Not
+sooner, because one that was meant for the lock screen can come late when a face has unlocked the
+computer.
+
+Whoever has not turned this on must not notice any of it. Without the service, input and pictures go
+the same way as before, also after unlocking. So they do while Unborder runs with normal rights,
+because it can never open the pipe then.
+
+A computer that sleeps cannot be reached. So with the lock screen turned on, it stays awake while
+it is locked and plugged in, for up to four hours, but its screen may turn off. On battery it
+sleeps as usual.
+
+None of this protects from a program with administrator rights on the same computer. It can use the
+pipe, too, but it could do all of this without Unborder. Programs on the computer whose keyboard is
+used can see the PIN, like everything that is typed there.
+
+### Showing the field for the PIN
+
+The clock is on the desktop of the user, so the background process can capture it like everything else
+there. Only the field needs the rights of the system. So the background process always asks Windows
+first. If that refuses, and the computer is locked for certain, the pictures come from a second
+helper. It has a pipe of its own, with the same checks at both ends.
+
+It is a process of its own, because capturing needs the graphics driver, and that should not be where
+PINs pass through. The pictures get to the background process in a texture that both use in turn. Only
+the image of the pointer comes through the pipe. The encoding is done in the background process, so
+that the media libraries never have the rights of the system.
+
+The second helper hands over nothing but the field, and never goes to the desktop of the user. The
+background process does not need it for the clock, and there it could see all the windows. It also reads
+nothing from its connection, so nobody can tell it what to do. If something comes, it ends.
+
+Each time it has captured something, it asks three things before the background process gets it: does
+the system say for certain that the computer is locked, does the desktop of the field get the input,
+and is `LogonUI.exe` from the Windows folder in front? A permission prompt is on the same desktop, and
+only the last question keeps it out of the picture. Windows draws a moment later than it changes the
+window in front, so after a prompt the helper waits a little and starts capturing again.
+
+It ends when nobody looks any more, when another desktop gets the input, when it is not certain that
+the computer is locked, or when capturing has not worked for two seconds. Then the background process
+tries by itself again. For each lock, the log says once that the field can be shown, when the first
+picture of it is there, and once for each reason why it cannot.
 
 ## Showing screens
 
@@ -180,14 +302,27 @@ to the other device, so it stops being part of this one:
   behind the picture.
 - A window that is being dragged stops at the edge, because it would end up behind the picture.
 - If the screen disappears while the user is typing, the rest could end up in some window here, and
-  it may be a password. So keys do nothing until the mouse is used or nothing is typed for two
-  seconds. The same goes for any other device that is suddenly gone.
+  it may be a password. So keys do nothing until the mouse is used or nothing is typed for 30
+  seconds. That starts when the screen disappears, because people pause before they type a PIN. Two
+  seconds without a key are enough if a device is suddenly gone whose screen is not pinned, if
+  another device's pointer comes here, because a pinned screen stays then, or if the user has unpinned
+  the screen, because they know about that.
 
 This only applies while there is something to see, which the viewer reports. When the other device
-is locked, gone, or does not allow it any more, the monitor belongs to this device again, so there
-is never a monitor that shows this device's windows but does not let the pointer in. Interruptions
-of up to two seconds are waited out, because programs that fill the screen cause them all the time.
-If the other device is locked, it says so, and the picture is gone at once. At least one monitor is always left for this device.
+is gone, cannot be captured, or does not allow it any more, the monitor belongs to this device again,
+so there is never a monitor that shows this device's windows but does not let the pointer in.
+Interruptions of up to two seconds are waited out, because programs that fill the screen cause them
+all the time. If the other device cannot be captured because it is locked, it says so, and the picture
+is gone at once. At least one monitor is always left for this device.
+
+When [the field for the PIN](#showing-the-field-for-the-pin) opens or closes, its pictures come from
+somewhere else, and that takes a moment. If this device heard about it, the pinned screen would
+disappear, the pointer would come back, and the PIN could end up in a program here. So if the locked
+device can show the field, it says nothing for about two seconds, and the last picture stays. The
+locked one has to do this, because this one may have an older version. It also keeps its encoder,
+because making a new one takes time, too. If there is still no picture after that, it says so, and the
+monitor belongs to this device again. That also goes for a helper that runs but gives nothing, for
+example because a permission prompt is in front.
 
 The settings remember one pin for each monitor, and the last one that the user has pinned wins. A
 pinned screen stays on its monitor when the arrangement changes. Every device can change that one,
@@ -209,8 +344,22 @@ screens would keep each other on forever.
 All this relies on the device that watches. One that is paired and wants to keep another one on can do
 that anyway, by moving its pointer. The setting that allows others to see the screen says so.
 
-While the other device is locked, it cannot be captured. It keeps the encoder and only looks every
-few seconds whether it can again.
+A device that is locked and can show the field for the PIN does not stay on for a repeated `Play`. A
+lock screen that is always on is of no use to anybody. Windows does not say anything when the display
+turns off. There are just no more pictures, and the last one could be seen for hours. So the locked
+device sends a black one then, and the monitor stays pinned. It sends none if it has said before that
+there is no picture, because by then the monitor belongs to the watching device again. After a black
+one, capturing may fail for ten seconds before it says so: a graphics card that wakes up with the
+display can need longer than two, and nothing old can be seen meanwhile.
+
+The display is on again when the pointer moves there, or with the first `Play` of a visit, for which
+the locked device moves the pointer by one pixel and back. While the field is there, only the helper
+for keys can move it. The latest picture is sent again then, but only if it was captured while the
+device was locked. Otherwise the picture stays black until there is a new one, so that nobody sees
+again what was on the desktop before.
+
+While the field is there and cannot be shown, the locked device cannot be captured. It keeps the
+encoder and, after a while, only looks every few seconds whether it can again.
 
 ### The menu on a screen
 
@@ -282,6 +431,19 @@ The window is drawn by the processor (`ui/raster.rs`), not the graphics card. It
 only redrawn when something changes. Using the graphics card would take hundreds of megabytes
 of memory, and leaves the window empty on computers without a suitable driver.
 
+## Settings
+
+The settings, the paired devices and the key of this device are in one file, `config.json`. If there is
+none, this is the first start, and the device gets a new key. A file that is there but cannot be read
+must not be taken for that. It would be replaced, and all paired devices would be gone. Virus scanners
+and backup programs can keep a file to themselves for a moment, so Unborder tries again for three
+seconds. After that it does not start, and says why.
+
+A damaged file is of no use, but it stays there as `config.damaged.json`. There is also a copy with
+that name if the key cannot be opened, for example because the file comes from another computer. The
+paired devices are gone then, because they know this one by the old key. If the file cannot be kept,
+Unborder does not start either.
+
 ## New versions
 
 When the window opens, it asks for `releases/latest` on GitHub. The answer is the address of the
@@ -299,7 +461,8 @@ pre-releases do not count.
 ## Supporting another operating system
 
 1. Add a folder next to `src/platform/windows` with the same public functions: `input`, `power`,
-   `clipboard`, `drag`, `screen`, `web`, and the small ones from `mod.rs` and `shell.rs`.
+   `clipboard`, `drag`, `screen`, `web`, `lock`, and the small ones from `mod.rs`, `shell.rs`,
+   `rights.rs` and `guard.rs`.
 2. Select it in `src/platform/mod.rs`.
 
 Nothing outside `platform` calls the operating system directly, except that `ui/theme.rs`

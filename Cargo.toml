@@ -1,11 +1,12 @@
 [package]
 name = "unborder"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "One mouse, one keyboard and one clipboard across all your computers."
 license = "MIT"
 repository = "https://github.com/syntaxerror00100/Unborder"
+default-run = "unborder"
 
 [dependencies]
 anyhow = "1"
@@ -57,15 +58,24 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Pipes",
     "Win32_System_Power",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
     "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -74,13 +84,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(windows)'.dev-dependencies]
-# For a clipboard that is not the one of the user, and for programs that must not show messages.
-windows-sys = { version = "0.61", features = [
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_StationsAndDesktops",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

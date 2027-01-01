@@ -7,14 +7,19 @@ use crate::{
     platform,
     secure::Identity,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
-    fs,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
+
+/// Why `load` fails. Nothing has been changed then.
+const UNREADABLE: &str = "reading the settings";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -81,6 +86,9 @@ pub struct Config {
     pub settings: Settings,
     pub paired: BTreeMap<DeviceId, Paired>,
     pub layout: Layout,
+    /// The names of devices that were in the file, although the user has not agreed to them.
+    #[serde(skip)]
+    pub unapproved: Vec<String>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -96,23 +104,51 @@ impl Default for Config {
             settings: Settings::default(),
             paired: BTreeMap::new(),
             layout: Layout::default(),
+            unapproved: Vec::new(),
             path: PathBuf::new(),
         }
     }
 }
 
 impl Config {
-    pub fn load(dir: &Path) -> Result<(Self, Identity)> {
-        fs::create_dir_all(dir)?;
+    /// If `approved` is given, no other devices are trusted, whatever the file says. See `guard`.
+    ///
+    /// Fails, and leaves the file as it is, if it cannot be read, or is of no use and cannot be kept.
+    pub fn load(dir: &Path, approved: Option<&BTreeSet<DeviceId>>) -> Result<(Self, Identity)> {
+        Self::load_with(dir, approved, |line| crate::log!("{line}"))
+    }
+
+    fn load_with(
+        dir: &Path,
+        approved: Option<&BTreeSet<DeviceId>>,
+        log: impl Fn(&str),
+    ) -> Result<(Self, Identity)> {
         let path = dir.join("config.json");
-        let mut config = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        let damaged = dir.join("config.damaged.json");
+        platform::with_normal_rights(|| Ok(fs::create_dir_all(dir)?))?;
+        // Whoever sits here sees this, and then the program ends. The log says it, too.
+        let give_up = |error: Error, what: String| {
+            let error = error.context(what).context(UNREADABLE);
+            log(&format!("{error:#}"));
+            error
+        };
+        let no_copy = |error| give_up(error, format!("keeping a copy as {}", damaged.display()));
+        let bytes = read(&path).map_err(|e| give_up(e, path.display().to_string()))?;
+        let parsed = bytes.as_deref().map(serde_json::from_slice);
+        let mut config = match parsed {
+            Some(Ok(config)) => config,
+            Some(Err(e)) => {
                 // Keep the unreadable file so nothing is lost silently.
-                crate::log!("config is damaged, starting fresh: {e}");
-                let _ = fs::rename(&path, dir.join("config.damaged.json"));
+                let keep = || Ok(fs::rename(&path, &damaged)?);
+                platform::with_normal_rights(keep).map_err(no_copy)?;
+                // Not the message of the error, which can quote the file.
+                let (kind, line, column) = (e.classify(), e.line(), e.column());
+                log(&format!(
+                    "config is damaged ({kind:?}, {line}:{column}), starting fresh"
+                ));
                 Config::default()
-            }),
-            Err(_) => Config::default(),
+            }
+            None => Config::default(),
         };
         config.path = path;
 
@@ -124,6 +160,12 @@ impl Config {
             None => {
                 // First start, or the file was copied from another computer. Other devices
                 // know us by the old key, so those pairings cannot be kept.
+                if let Some(bytes) = bytes.filter(|_| !config.key.is_empty()) {
+                    // The names of the connected computers are still worth something.
+                    let keep = || Ok(fs::write(&damaged, bytes)?);
+                    platform::with_normal_rights(keep).map_err(no_copy)?;
+                    log("the key cannot be opened, keeping a copy of the config");
+                }
                 let identity = Identity::generate();
                 let sealed =
                     platform::protect(&identity.to_bytes()).context("protecting the key")?;
@@ -133,6 +175,14 @@ impl Config {
                 identity
             }
         };
+        if let Some(approved) = approved {
+            let unapproved = config
+                .paired
+                .iter()
+                .filter(|(id, _)| !approved.contains(id));
+            config.unapproved = unapproved.map(|(_, p)| clean_name(&p.name)).collect();
+            config.paired.retain(|id, _| approved.contains(id));
+        }
         config.layout.cells.entry(identity.id).or_insert((0, 0));
         config.tidy_layout(identity.id);
         config.save();
@@ -157,8 +207,22 @@ impl Config {
             fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
             Ok(fs::rename(&temp, &self.path)?)
         };
-        if let Err(e) = write() {
+        if let Err(e) = platform::with_normal_rights(write) {
             crate::log!("saving the config failed: {e:#}");
+        }
+    }
+}
+
+/// What is in the file, or `None` if there is none yet. Virus scanners and backup programs can keep
+/// it to themselves for a moment, and only a missing file may be taken for a first start.
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match platform::with_normal_rights(|| Ok(fs::read(path)))? {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if Instant::now() >= deadline => return Err(e.into()),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -166,15 +230,68 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// The message about this kind of damage would quote it.
+    const DAMAGED: &str = r#"{"port":"do not tell"}"#;
+    const SECRET: &str = "do not tell";
+    const LAPTOP: DeviceId = DeviceId([9; 32]);
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("unborder-test-{:x}", crate::id::random_u64()))
     }
 
+    /// Settings with one connected computer, as the program has saved them.
+    fn connected() -> (PathBuf, DeviceId) {
+        let dir = temp_dir();
+        let (mut config, identity) = Config::load(&dir, None).unwrap();
+        let laptop = serde_json::json!({ "name": "Laptop", "address": null });
+        let laptop = serde_json::from_value(laptop).unwrap();
+        config.paired.insert(LAPTOP, laptop);
+        config.save();
+        (dir, identity.id)
+    }
+
+    /// As a virus scanner or a backup program may do for a moment.
+    fn keep_to_itself(file: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(file).unwrap()
+    }
+
+    /// Changes the key to one that nobody can open, and returns what is in the file then.
+    fn spoil_key(file: &Path) -> Vec<u8> {
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        json["key"] = "0123456789abcdef".into();
+        let bytes = serde_json::to_vec(&json).unwrap();
+        fs::write(file, &bytes).unwrap();
+        bytes
+    }
+
+    /// Loads the settings, and gives the lines for the log, too.
+    fn load(dir: &Path) -> (Result<(Config, Identity)>, Vec<String>) {
+        let lines = RefCell::new(vec![]);
+        let log = |line: &str| lines.borrow_mut().push(line.to_string());
+        let loaded = Config::load_with(dir, None, log);
+        (loaded, lines.take())
+    }
+
+    /// The user sees which file is the problem, and the log says the same and nothing else.
+    fn assert_refused(dir: &Path, file: &str) {
+        let (Err(error), lines) = load(dir) else {
+            panic!("the settings have been replaced");
+        };
+        let (message, file) = (format!("{error:#}"), dir.join(file).display().to_string());
+        assert!(message.starts_with("reading the settings: "), "{message}");
+        assert!(message.contains(&format!("{file}: ")), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+        assert_eq!(lines, [message]);
+    }
+
     #[test]
     fn identity_and_pairings_survive_a_restart() {
         let dir = temp_dir();
-        let (mut config, identity) = Config::load(&dir).unwrap();
+        let (mut config, identity) = Config::load(&dir, None).unwrap();
         let other = DeviceId([9; 32]);
         config.paired.insert(
             other,
@@ -191,7 +308,7 @@ mod tests {
         config.settings.share_clipboard = false;
         config.save();
 
-        let (again, same) = Config::load(&dir).unwrap();
+        let (again, same) = Config::load(&dir, None).unwrap();
         assert_eq!(same.id, identity.id);
         assert_eq!(again.paired[&other].name, "Laptop");
         let show = again.paired[&other].show.clone().unwrap();
@@ -221,12 +338,129 @@ mod tests {
     }
 
     #[test]
+    fn devices_that_another_program_has_added_are_not_trusted() {
+        let dir = temp_dir();
+        let (mut config, _) = Config::load(&dir, None).unwrap();
+        let (laptop, intruder) = (DeviceId([9; 32]), DeviceId([66; 32]));
+        for (id, name) in [(laptop, "Laptop"), (intruder, "Not\nyours")] {
+            let paired = serde_json::json!({ "name": name, "address": null });
+            let paired = serde_json::from_value(paired).unwrap();
+            config.paired.insert(id, paired);
+        }
+        config.save();
+
+        let (config, _) = Config::load(&dir, Some(&[laptop].into())).unwrap();
+        let known: Vec<_> = config.paired.keys().copied().collect();
+        assert_eq!(known, [laptop]);
+        assert!(!config.layout.cells.contains_key(&intruder));
+        assert_eq!(config.unapproved, ["Notyours"]);
+        // And it does not come back when the program runs without special rights.
+        let (config, _) = Config::load(&dir, None).unwrap();
+        assert_eq!(config.paired.len(), 1);
+        assert!(config.unapproved.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_damaged_file_is_set_aside() {
         let dir = temp_dir();
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("config.json"), b"{ not json").unwrap();
-        Config::load(&dir).unwrap();
-        assert!(dir.join("config.damaged.json").exists());
+        for damaged in ["{ not json", DAMAGED] {
+            fs::write(dir.join("config.json"), damaged).unwrap();
+            let (loaded, lines) = load(&dir);
+            loaded.unwrap();
+            let kept = fs::read_to_string(dir.join("config.damaged.json")).unwrap();
+            assert_eq!(kept, damaged);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("config is damaged ("), "{lines:?}");
+            assert!(!lines[0].contains(SECRET), "{lines:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_not_replaced() {
+        let (dir, _) = connected();
+        let file = dir.join("config.json");
+        let before = fs::read(&file).unwrap();
+
+        let held = keep_to_itself(&file);
+        let start = Instant::now();
+        assert_refused(&dir, "config.json");
+        let waited = start.elapsed();
+        assert!(
+            waited > Duration::from_millis(2500) && waited < Duration::from_secs(6),
+            "{waited:?}"
+        );
+        drop(held);
+        assert_eq!(fs::read(&file).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_that_can_be_read_a_moment_later_are_kept() {
+        let (dir, me) = connected();
+        let held = keep_to_itself(&dir.join("config.json"));
+        let other = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        let (config, identity) = Config::load(&dir, None).unwrap();
+        other.join().unwrap();
+        assert_eq!(identity.id, me);
+        assert_eq!(config.paired[&LAPTOP].name, "Laptop");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_that_cannot_be_set_aside_is_not_replaced() {
+        let dir = temp_dir();
+        // A folder with something in it cannot be replaced by a file.
+        fs::create_dir_all(dir.join("config.damaged.json").join("in the way")).unwrap();
+        let file = dir.join("config.json");
+        fs::write(&file, DAMAGED).unwrap();
+        assert_refused(&dir, "config.damaged.json");
+        assert_eq!(fs::read_to_string(&file).unwrap(), DAMAGED);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_file_is_kept_if_its_key_cannot_be_opened() {
+        let (dir, me) = connected();
+        let before = spoil_key(&dir.join("config.json"));
+        let (loaded, lines) = load(&dir);
+        let (config, identity) = loaded.unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("the key cannot be opened"));
+        assert_ne!(identity.id, me);
+        assert!(config.paired.is_empty());
+        assert_eq!(fs::read(dir.join("config.damaged.json")).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_key_cannot_be_opened_is_not_replaced_without_a_copy() {
+        let (dir, _) = connected();
+        let before = spoil_key(&dir.join("config.json"));
+        fs::create_dir_all(dir.join("config.damaged.json").join("in the way")).unwrap();
+        assert_refused(&dir, "config.damaged.json");
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_first_start_sets_nothing_aside() {
+        let dir = temp_dir();
+        let starts = || {
+            let (loaded, lines) = load(&dir);
+            loaded.unwrap();
+            assert!(!dir.join("config.damaged.json").exists());
+            assert!(lines.is_empty(), "{lines:?}");
+        };
+        starts();
+        // A file without a key is a first start, too.
+        fs::write(dir.join("config.json"), br#"{"name":"Desktop"}"#).unwrap();
+        starts();
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -11,6 +11,7 @@ use crate::{
     geometry::Side,
     id::DeviceId,
     ipc::{self, Command, DeviceView, PairingView, ToWindow, TransferView, View},
+    platform,
     update::{self, Version},
 };
 use anyhow::Result;
@@ -349,9 +350,14 @@ impl Window {
                 if pairing.confirmed {
                     ui.add(egui::Spinner::new());
                     ui.label(format!("Now confirm on {name}."));
+                } else if pairing.asking {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Now answer the question that has opened.");
                 } else if left > 0.0 {
                     theme::button(ui, "Numbers match");
                 } else if theme::primary_button(ui, "Numbers match").clicked() {
+                    // The background process may have a question, which should not stay behind.
+                    platform::allow_focus_handover();
                     self.send(Command::ConfirmPairing(pairing.id));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -473,8 +479,9 @@ impl Window {
                         ui,
                         &mut s.share_screen,
                         "Let other computers show this screen",
-                        "Your connected devices can see it at any time, also if their pointer is not here. \
-                         While one of them shows it, this computer stays on and does not lock itself.",
+                        "Your connected devices can see it at any time, also the lock screen. Until you \
+                         lock this computer, it stays on and does not lock itself while one of them \
+                         shows it.",
                     );
                     theme::toggle(
                         ui,

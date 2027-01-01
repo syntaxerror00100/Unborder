@@ -7,7 +7,7 @@ use std::{
     ffi::c_void,
     mem::transmute,
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{Once, OnceLock},
 };
 use windows::{
     Win32::{
@@ -24,7 +24,10 @@ use windows::{
         },
         Media::MediaFoundation::*,
         System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+            Com::{
+                COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize,
+            },
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         },
     },
@@ -87,6 +90,14 @@ fn made<T: Interface>(make: impl FnOnce(Out) -> Result<()>) -> Result<T> {
     Ok(unsafe { T::from_raw(raw) })
 }
 
+/// The system would unload the encoders and decoders with the last `Media`. But some of them still
+/// have threads of their own then, and the program would crash. So from now on, there is always
+/// somebody who could still use them. If that fails, everything else works all the same.
+fn keep_libraries() {
+    static KEPT: Once = Once::new();
+    KEPT.call_once(|| _ = unsafe { CoIncrementMTAUsage() });
+}
+
 /// The media functions work on this thread for as long as this exists.
 pub struct Media {
     _objects: Objects,
@@ -98,6 +109,7 @@ struct Objects(bool);
 impl Media {
     pub fn start() -> Result<Self> {
         unsafe {
+            keep_libraries();
             let objects = Objects(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
             Ok(Self { _objects: objects })

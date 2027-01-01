@@ -3,7 +3,7 @@
 use super::{
     super::wide,
     Source, Viewer,
-    codec::{Decoder, Encoder, PatientDecoder, Stuck},
+    codec::{Decoded, Decoder, Encoder, PatientDecoder, Stuck},
     gpu::{Converter, Direction, Gpu},
     libraries::Media,
     menu::Painter,
@@ -18,19 +18,21 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        mpsc::{Receiver, RecvTimeoutError, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
 
-const SIZE: Size = (1280, 720);
+pub(in super::super) const SIZE: Size = (1280, 720);
 
-fn gpu() -> Option<(Gpu, Media)> {
+pub(super) fn gpu() -> Option<(Gpu, Media)> {
     let media = Media::start().ok()?;
     let gpu = Gpu::for_screen(desktop().screens.first()?).ok()?;
     let works = Converter::new(&gpu, SIZE, SIZE, Direction::ToVideo).is_ok();
@@ -40,8 +42,39 @@ fn gpu() -> Option<(Gpu, Media)> {
     works.then_some((gpu, media))
 }
 
+/// Runs an ignored test in a program of its own, because it may crash.
+#[track_caller]
+pub(super) fn passes_alone(test: &str) {
+    let test = format!("platform::windows::screen::{test}");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--show-output", &test])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("it does not come to an end");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ended = child.wait_with_output().unwrap();
+    let (code, said) = (ended.status.code(), String::from_utf8_lossy(&ended.stdout));
+    let is_fine = ended.status.success() && said.contains("1 passed");
+    assert!(is_fine, "exit code {:#x}: {said}", code.unwrap_or(-1));
+    println!("{said}"); // It may have been skipped.
+}
+
+/// For a test in a program of its own. There is no `Media` there any more.
+pub(super) fn gpu_alone() -> Option<Gpu> {
+    // A crash is only for the other program, and not for the reports of Windows.
+    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+    Some(gpu()?.0)
+}
+
 /// Gray lines like those of text, colored areas, and a box that moves.
-fn pattern(step: usize) -> Vec<u8> {
+pub(in super::super) fn pattern(step: usize) -> Vec<u8> {
     let (w, h) = (SIZE.0 as usize, SIZE.1 as usize);
     let mut data = vec![255; w * h * 4];
     for y in 0..h {
@@ -61,9 +94,10 @@ fn pattern(step: usize) -> Vec<u8> {
     data
 }
 
-fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
-    let copy = gpu.readable(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-    let row = SIZE.0 as usize * 4;
+pub(in super::super) fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
+    let size = size_of_texture(texture);
+    let copy = gpu.readable(size, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let row = size.0 as usize * 4;
     let mut data = vec![];
     unsafe {
         gpu.context.CopyResource(&copy, texture);
@@ -72,13 +106,19 @@ fn read(gpu: &Gpu, texture: &ID3D11Texture2D) -> Vec<u8> {
         gpu.context
             .Map(&copy, 0, read, 0, Some(&mut mapped))
             .unwrap();
-        for y in 0..SIZE.1 as usize {
+        for y in 0..size.1 as usize {
             let from = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
             data.extend_from_slice(std::slice::from_raw_parts(from, row));
         }
         gpu.context.Unmap(&copy, 0);
     }
     data
+}
+
+pub(in super::super) fn size_of_texture(texture: &ID3D11Texture2D) -> Size {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    (desc.Width, desc.Height)
 }
 
 /// Average difference between two pictures, per color of each pixel.
@@ -88,12 +128,23 @@ fn difference(a: &[u8], b: &[u8]) -> f64 {
     sum as f64 / (a.len() / 4 * 3) as f64
 }
 
+/// What a viewer of this size shows.
+pub(super) fn shown(gpu: &Gpu, decoded: &Decoded) -> Vec<u8> {
+    let screen = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let from = size_of_texture(&decoded.texture);
+    let to_screen = Converter::new(gpu, from, SIZE, Direction::ToScreen).unwrap();
+    let (slice, whole) = (decoded.slice, (0, 0, SIZE.0, SIZE.1));
+    to_screen
+        .convert(&decoded.texture, slice, SIZE, &screen, whole)
+        .unwrap();
+    read(gpu, &screen)
+}
+
 /// Sends moving pictures and checks that what comes out is what went in, right away.
 fn round_trip(gpu: &Gpu, mut encoder: Encoder) {
     let to_video = Converter::new(gpu, SIZE, SIZE, Direction::ToVideo).unwrap();
     let mut decoder = Decoder::new(&gpu.device, SIZE).unwrap();
     let screen = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-    let shown = gpu.texture(SIZE, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
     let whole = (0, 0, SIZE.0, SIZE.1);
     let mut times = vec![];
     let mut last = 0.0;
@@ -122,14 +173,7 @@ fn round_trip(gpu: &Gpu, mut encoder: Encoder) {
             times.push(start.elapsed());
         }
         let decoded = decoded.expect("a picture comes out for every one that goes in");
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { decoded.texture.GetDesc(&mut desc) };
-        let from = (desc.Width, desc.Height);
-        let to_screen = Converter::new(gpu, from, SIZE, Direction::ToScreen).unwrap();
-        to_screen
-            .convert(&decoded.texture, decoded.slice, SIZE, &shown, whole)
-            .unwrap();
-        last = difference(&pattern, &read(gpu, &shown));
+        last = difference(&pattern, &shown(gpu, &decoded));
         assert!(last < 6.0, "picture {step} differs by {last}");
     }
     times.sort();
@@ -178,6 +222,29 @@ fn nobody_waits_forever_for_a_decoder() {
     assert!(start.elapsed() < Duration::from_secs(8));
     if is_stuck {
         std::mem::forget(gpu); // The decoder may never let go of it.
+    }
+}
+
+/// With the last `Media` of a program, the system would unload the decoder. If that is still in use
+/// then, the program crashes. So this needs a program of its own, where no other test has a `Media`.
+///
+/// `Decoder` has a `Media` of its own, and there is `keep_libraries`. Each of them is enough, so this
+/// only fails if both are gone.
+#[test]
+fn a_decoder_is_not_unloaded_while_it_is_in_use() {
+    passes_alone("tests::many_screens_are_no_longer_shown");
+}
+
+#[test]
+#[ignore = "only runs in a process that the test above has started"]
+fn many_screens_are_no_longer_shown() {
+    let Some(gpu) = gpu_alone() else { return };
+    for _ in 0..50 {
+        // What the viewer has, and lets go of in this order.
+        let media = Media::start().unwrap();
+        let decoder = PatientDecoder::new(&gpu, SIZE).unwrap();
+        drop(decoder);
+        drop(media);
     }
 }
 
@@ -651,8 +718,8 @@ fn several_devices_can_see_the_screen_at_the_same_time() {
 }
 
 /// Receives what `Source` sends, the way a viewer on another device would.
-struct Watcher {
-    source: Source,
+pub(super) struct Watcher {
+    pub(super) source: Source,
     incoming: Receiver<Video>,
     assembler: Assembler,
     /// How long pictures and the answers to them are on their way, together.
@@ -663,9 +730,13 @@ struct Watcher {
 
 impl Watcher {
     fn start() -> Self {
+        Self::of(|link| Source::start(link, || Ok(desktop().screens[0])))
+    }
+
+    pub(super) fn of(start: impl FnOnce(Sender<Video>) -> Source) -> Self {
         let (link, incoming) = channel();
         Self {
-            source: Source::start(link, || Ok(desktop().screens[0])),
+            source: start(link),
             incoming,
             assembler: Assembler::default(),
             delay: Duration::ZERO,
@@ -673,7 +744,7 @@ impl Watcher {
         }
     }
 
-    fn next(&mut self, wait: Duration) -> Option<Item> {
+    pub(super) fn next(&mut self, wait: Duration) -> Option<Item> {
         let end = Instant::now() + wait;
         loop {
             let now = Instant::now();

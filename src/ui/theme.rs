@@ -3,7 +3,7 @@
 use egui::{
     self, Align2, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions,
     FontFamily, FontId, Response, RichText, Role, Sense, Stroke, StrokeKind, TextStyle, Theme, Ui,
-    Vec2, Visuals, WidgetInfo, vec2,
+    Visuals, WidgetInfo, vec2,
 };
 use std::sync::Arc;
 
@@ -200,11 +200,16 @@ pub fn quiet_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(button).on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// A labelled switch, with a line that explains it. Clicking the text works too.
+/// A labelled switch, with a text that explains it. Clicking the text works too.
 pub fn toggle(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) -> bool {
     let p = palette(ui.ctx());
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
+    let size = vec2(40.0, 22.0);
+    let (small, room) = (FontId::proportional(12.5), width - size.x - 16.0);
+    let detail = ui.painter().layout(detail.into(), small, p.muted, room);
+    // One line of it has room anyway.
+    let more: f32 = detail.rows.iter().skip(1).map(|row| row.height()).sum();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0 + more), Sense::click());
     let changed = response.clicked();
     if changed {
         *on = !*on;
@@ -220,16 +225,8 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) -> bool {
         FontId::proportional(14.5),
         p.ink,
     );
-    let small = FontId::proportional(12.5);
-    painter.text(
-        left + vec2(0.0, 28.0),
-        Align2::LEFT_TOP,
-        detail,
-        small,
-        p.muted,
-    );
+    painter.galley(left + vec2(0.0, 28.0), detail, p.muted);
 
-    let size = Vec2::new(40.0, 22.0);
     let track = egui::Rect::from_center_size(rect.right_center() - vec2(size.x / 2.0, 0.0), size);
     let t = ui.ctx().animate_bool_responsive(response.id, *on);
     let fill = p.line.lerp_to_gamma(p.accent, t);
@@ -245,4 +242,85 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) -> bool {
     }
     response.on_hover_cursor(CursorIcon::PointingHand);
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{RawInput, Rect, Shape, pos2};
+
+    const SHORT: &str = "Your devices reconnect by themselves.";
+    const LONG: &str = "Your connected devices can see it at any time, also the lock screen. Until \
+                        you lock this computer, it stays on and does not lock itself while one of \
+                        them shows it.";
+
+    /// Where everything in a row is, if there is so much room for it.
+    struct Row {
+        all: Rect,
+        title: Rect,
+        detail: Rect,
+        switch: Rect,
+    }
+
+    fn row(width: f32, detail: &str) -> Row {
+        let ctx = Context::default();
+        install(&ctx);
+        let mut all = Rect::NOTHING;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let row = ui.scope(|ui| {
+                ui.set_max_width(width);
+                toggle(ui, &mut true, "A title", detail);
+            });
+            all = row.response.rect;
+        });
+        output.textures_delta.clear(); // Nobody draws it.
+        let (mut texts, mut switch) = (vec![], None);
+        for shape in &output.shapes {
+            match &shape.shape {
+                Shape::Text(text) => texts.push(Rect::from_min_size(text.pos, text.galley.size())),
+                Shape::Rect(rect) => switch = Some(rect.rect),
+                _ => {}
+            }
+        }
+        let [title, detail] = texts[..] else {
+            panic!("{texts:?}");
+        };
+        let switch = switch.expect("there is no switch");
+        Row {
+            all,
+            title,
+            detail,
+            switch,
+        }
+    }
+
+    /// The settings have the first width. The smallest window has only room for the second.
+    #[test]
+    fn no_text_gets_below_its_switch_or_out_of_its_row() {
+        for width in [540.0, 520.0] {
+            let below = |row: &Row| row.all.bottom() - row.detail.bottom();
+            let short = row(width, SHORT);
+            for (row, text) in [(&short, SHORT), (&row(width, LONG), LONG)] {
+                for place in [row.title, row.detail] {
+                    assert!(row.all.contains_rect(place), "{width}: {place:?}, {text}");
+                    assert!(
+                        place.right() < row.switch.left(),
+                        "{width}: {place:?}, {text}"
+                    );
+                }
+                assert_eq!(row.all.width(), width);
+                assert_eq!(row.switch.right(), row.all.right());
+                assert_eq!(row.switch.center().y, row.all.center().y);
+                // As much room above and below as with a single line.
+                assert_eq!(row.title.left_top(), row.all.left_top() + vec2(0.0, 8.0));
+                assert_eq!(row.detail.left_top(), row.all.left_top() + vec2(0.0, 28.0));
+                assert_eq!(below(row), below(&short));
+            }
+            assert_eq!(short.all.height(), 52.0);
+        }
+    }
 }

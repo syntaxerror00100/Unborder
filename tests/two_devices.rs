@@ -70,7 +70,7 @@ fn window_stays_connected_while_nothing_happens() {
     fs::create_dir_all(&dir).unwrap();
     let config = r#"{"name":"alpha","listen_on":"127.0.0.1","port":0}"#;
     fs::write(dir.join("config.json"), config).unwrap();
-    let engine = Engine::start(&dir, platform::input::desktop()).unwrap();
+    let engine = Engine::start(&dir, platform::input::desktop(), None).unwrap();
     ipc::serve(engine, &dir).unwrap();
 
     let (mut updates, mut commands) = ipc::connect(&dir).unwrap();

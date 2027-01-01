@@ -1,7 +1,7 @@
 //! The notification area icon, notifications, and other small things the desktop provides.
 
-use super::{copy_wide, is_elevated, wide};
-use crate::platform::Handler;
+use super::{copy_wide, input, is_elevated, lock, wide, with_normal_rights};
+use crate::{lock::Session, platform::Handler};
 use std::{
     os::windows::process::CommandExt,
     path::Path,
@@ -83,6 +83,8 @@ pub fn run(handler: Arc<dyn Handler>) {
             null_mut(),
         );
         WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        // Only now, so that the message about unlocking cannot be missed.
+        follow_lock();
         notify_icon(NIM_ADD, |_| {});
 
         let mut msg = std::mem::zeroed();
@@ -148,16 +150,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         },
         WM_DISPLAYCHANGE | WM_DPICHANGED => handler.screens_changed(),
         WM_WTSSESSION_CHANGE => match w as u32 {
-            WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => handler.locked(),
-            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => super::input::rehook(),
+            WTS_SESSION_LOCK => {
+                // First, because until then input from other devices still goes to the desktop.
+                lock::locked();
+                handler.locked();
+            }
+            WTS_CONSOLE_DISCONNECT => handler.locked(),
+            WTS_SESSION_UNLOCK => {
+                input::rehook();
+                lock::unlocked();
+            }
+            WTS_CONSOLE_CONNECT => {
+                input::rehook();
+                follow_lock();
+            }
             _ => {}
         },
-        WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => super::input::rehook(),
+        WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => input::rehook(),
         WM_CLOSE => unsafe { PostQuitMessage(0) },
         _ if msg == TASKBAR_CREATED.load(Relaxed) => notify_icon(NIM_ADD, |_| {}),
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
     0
+}
+
+/// For when there is no message about it, because the computer was locked before.
+fn follow_lock() {
+    if lock::own_session() == Session::Locked {
+        lock::locked();
+    }
 }
 
 fn show_menu(hwnd: HWND) {
@@ -224,17 +245,31 @@ pub fn lock_screen() {
 }
 
 pub fn open_folder(path: &Path) {
-    let _ = std::fs::create_dir_all(path);
-    open("explore", &path.to_string_lossy());
+    let _ = with_normal_rights(|| Ok(std::fs::create_dir_all(path)?));
+    if let Some(mut command) = show_folder(path)
+        && let Err(e) = command.spawn()
+    {
+        crate::log!("opening a folder failed: {e}");
+    }
 }
 
-/// Shows a website in the user's browser.
+/// How to have the desktop show this folder. Opening it from here would start whatever the user's
+/// programs have registered for folders, and this program may run as administrator.
+fn show_folder(path: &Path) -> Option<Command> {
+    // Explorer also takes options, and starts files. The path comes from the settings, which any
+    // program can change.
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    let mut command = Command::new("explorer.exe");
+    command.raw_arg(format!("\"{}\"", path.display()));
+    Some(command)
+}
+
+/// Shows a website in the user's browser. Only for the window, which has the user's normal rights:
+/// this starts whatever is registered for websites.
 pub fn open_page(url: &str) {
-    open("open", url);
-}
-
-fn open(how: &str, what: &str) {
-    let (how, what) = (wide(how), wide(what));
+    let (how, what) = (wide("open"), wide(url));
     unsafe {
         ShellExecuteW(
             null_mut(),
@@ -250,4 +285,39 @@ fn open(how: &str, what: &str) {
 pub fn show_error(text: &str) {
     let (text, title) = (wide(text), wide("Unborder"));
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, fs};
+
+    #[test]
+    fn folders_are_shown_by_the_desktop() {
+        let dir = env::temp_dir().join(format!("unborder, test {:x}", crate::id::random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let command = show_folder(&dir).unwrap();
+        // This passes it on to the desktop, and does not look up what the user's programs have
+        // registered for folders.
+        assert_eq!(command.get_program(), "explorer.exe");
+        // Without quotes, a comma would end the path.
+        let quoted = format!("\"{}\"", dir.display());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [quoted.as_str()]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_folders_are_shown() {
+        // The settings can contain anything, and Explorer has options that do more than that.
+        for text in [
+            "/root,C:\\",
+            "C:\\\" /factory,{0}",
+            "https://example.com",
+            "",
+        ] {
+            assert!(show_folder(Path::new(text)).is_none(), "{text}");
+        }
+        let file = env::current_exe().unwrap();
+        assert!(show_folder(&file).is_none(), "it would be started");
+    }
 }

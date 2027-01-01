@@ -1,9 +1,10 @@
 //! Keeps this device awake while it is used together with others.
 
-use super::input;
-use crate::log;
+use super::{input, lock};
+use crate::{lock::Session, log};
 use std::{
     ffi::c_void,
+    io,
     ptr::null_mut,
     sync::{
         Mutex, Once,
@@ -16,12 +17,8 @@ use windows_sys::Win32::{
     System::{
         Power::{
             DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
-            ES_SYSTEM_REQUIRED, POWERBROADCAST_SETTING, PowerSettingRegisterNotification,
-            SetThreadExecutionState,
-        },
-        RemoteDesktop::{
-            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSFreeMemory, WTSINFOEXW,
-            WTSQuerySessionInformationW, WTSSessionInfoEx,
+            ES_SYSTEM_REQUIRED, EXECUTION_STATE, GetSystemPowerStatus, POWERBROADCAST_SETTING,
+            PowerSettingRegisterNotification, SYSTEM_POWER_STATUS, SetThreadExecutionState,
         },
         SystemServices::GUID_CONSOLE_DISPLAY_STATE,
     },
@@ -32,6 +29,10 @@ const STAY: Duration = Duration::from_secs(60);
 /// Somebody who has not touched this device for so long may have left without locking it, even if
 /// its screen is still on. Some never turn off.
 const PRESENT: Duration = Duration::from_secs(60 * 60);
+/// A locked computer stays awake for others for so long at most.
+const REACHABLE: Duration = Duration::from_secs(4 * 60 * 60);
+/// So often it looks whether it still has to.
+const LOOK: Duration = Duration::from_secs(30);
 
 /// When another device has asked for this one's screen the last time.
 static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -73,6 +74,86 @@ pub fn stay_awake() {
     }
 }
 
+/// What one call of `stay_reachable` wants.
+struct Wish {
+    since: Instant,
+    is_wanted: Box<dyn Fn() -> bool + Send>,
+}
+
+/// Keeps the computer awake, so that others can reach it, but lets the screen turn off. It does so
+/// while it is plugged in, `is_wanted` says so and four hours have not passed. A later call takes
+/// the place of this one, and the four hours start again. It calls `is_wanted` right away, so the
+/// caller must not hold anything that `is_wanted` takes.
+pub(super) fn stay_reachable(is_wanted: impl Fn() -> bool + Send + 'static) {
+    /// The latest wish, for the thread. `None` if there is no thread.
+    static LATEST: Mutex<Option<Wish>> = Mutex::new(None);
+    let wish = Wish {
+        since: Instant::now(),
+        is_wanted: Box::new(is_wanted),
+    };
+    hand_over(&LATEST, wish, || {
+        let hold = || {
+            while let Some(state) = look(&LATEST, Instant::now(), is_plugged_in()) {
+                // This belongs to the thread that asks for it.
+                unsafe { SetThreadExecutionState(state) };
+                thread::sleep(LOOK);
+            }
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        };
+        let thread = thread::Builder::new().name("stay-reachable".into());
+        thread.spawn(hold).map(drop)
+    });
+}
+
+/// Puts the wish where the thread finds it, and has one started if there is none.
+fn hand_over(latest: &Mutex<Option<Wish>>, wish: Wish, start: impl FnOnce() -> io::Result<()>) {
+    let mut latest = latest.lock().unwrap();
+    // The thread of a lock can be held up, and call this after the one of the next lock has. Asking
+    // takes the lock of the client, which is never held during a call to `stay_reachable`.
+    if !(wish.is_wanted)() {
+        return;
+    }
+    if latest.replace(wish).is_some() {
+        return; // The thread is still there.
+    }
+    if let Err(e) = start() {
+        log!("starting a thread: {e}");
+        *latest = None;
+    }
+}
+
+/// What the thread asks the system for until it looks again, or `None` if it has to end.
+fn look(
+    latest: &Mutex<Option<Wish>>,
+    now: Instant,
+    is_plugged_in: bool,
+) -> Option<EXECUTION_STATE> {
+    // Held to the end, so that no wish can come between finding that it is over and ending.
+    let mut latest = latest.lock().unwrap();
+    let wish = latest.as_ref()?;
+    let locked_for = now.saturating_duration_since(wish.since);
+    let is_wanted = (wish.is_wanted)();
+    if is_reachable(locked_for, is_wanted, is_plugged_in) {
+        return Some(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    }
+    // Only the power is missing.
+    if is_reachable(locked_for, is_wanted, true) {
+        return Some(ES_CONTINUOUS);
+    }
+    *latest = None;
+    None
+}
+
+fn is_reachable(locked_for: Duration, is_wanted: bool, is_plugged_in: bool) -> bool {
+    is_wanted && is_plugged_in && locked_for < REACHABLE
+}
+
+/// Only if the system says so for certain. A wrong guess would empty the battery.
+fn is_plugged_in() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status) != 0 && status.ACLineStatus == 1 }
+}
+
 /// Somebody looks at this device's screen on another one, so it has to be on.
 pub(super) fn show_to_other() {
     let mut asked = ASKED.lock().unwrap();
@@ -81,7 +162,9 @@ pub(super) fn show_to_other() {
     }
     stay_awake();
     if display() != Display::On {
-        input::nudge(); // Staying awake does not turn it on, but input does.
+        // Staying awake does not turn it on, but input does. This may wait for `HANDS`. Neither
+        // whoever holds that nor our own hooks ever need `ASKED`.
+        input::nudge();
     }
     *asked = Some(Instant::now());
 }
@@ -103,24 +186,8 @@ fn is_on_for_itself(asked: Option<Duration>, idle: Duration) -> bool {
 }
 
 /// If the system does not tell, it may be locked.
-pub(super) fn is_unlocked() -> bool {
-    let (mut info, mut size) = (null_mut(), 0);
-    let (session, what) = (WTS_CURRENT_SESSION, WTSSessionInfoEx);
-    unsafe {
-        if WTSQuerySessionInformationW(null_mut(), session, what, &mut info, &mut size) == 0 {
-            return false;
-        }
-        let is_complete = size as usize >= size_of::<WTSINFOEXW>();
-        let is_unlocked = is_complete && {
-            let info = info.cast::<WTSINFOEXW>().read_unaligned();
-            let state = info.Data.WTSInfoExLevel1;
-            info.Level == 1
-                && state.SessionState == WTSActive
-                && state.SessionFlags as u32 == WTS_SESSIONSTATE_UNLOCK
-        };
-        WTSFreeMemory(info.cast());
-        is_unlocked
-    }
+fn is_unlocked() -> bool {
+    lock::own_session() == Session::Unlocked
 }
 
 /// Whether the monitors of this device are on, also if they are about to turn off.
@@ -170,6 +237,7 @@ fn display() -> Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::ErrorKind, sync::atomic::AtomicBool};
     use windows_sys::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
 
     #[test]
@@ -186,6 +254,91 @@ mod tests {
             of(Some(3600), 1800),
             "and the other device is not used any more"
         );
+    }
+
+    #[test]
+    fn a_locked_computer_stays_reachable_for_four_hours() {
+        let after = |minutes: u64| Duration::from_secs(minutes * 60);
+        assert!(is_reachable(after(0), true, true));
+        assert!(is_reachable(after(3 * 60 + 59), true, true));
+        assert!(!is_reachable(after(4 * 60), true, true));
+        assert!(!is_reachable(after(0), true, false), "on battery");
+        assert!(!is_reachable(after(0), false, true), "not wanted");
+    }
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    const AWAKE: Option<EXECUTION_STATE> = Some(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    /// The thread goes on, but does not keep the computer awake.
+    const WAITS: Option<EXECUTION_STATE> = Some(ES_CONTINUOUS);
+
+    fn wish(since: Instant, is_wanted: impl Fn() -> bool + Send + 'static) -> Wish {
+        let is_wanted = Box::new(is_wanted);
+        Wish { since, is_wanted }
+    }
+
+    /// Hands this over while there is no thread, so that one has to be started.
+    #[track_caller]
+    fn with_thread(latest: &Mutex<Option<Wish>>, first: Wish) {
+        let mut is_started = false;
+        hand_over(latest, first, || {
+            is_started = true;
+            Ok(())
+        });
+        assert!(is_started, "no thread was started");
+    }
+
+    #[test]
+    fn the_thread_waits_for_power_and_ends_when_it_is_over() {
+        static IS_LOCKED: AtomicBool = AtomicBool::new(true);
+        let (latest, start) = (Mutex::default(), Instant::now());
+        let is_locked = || IS_LOCKED.load(Relaxed);
+        with_thread(&latest, wish(start, is_locked));
+        let after = |hours, is_plugged_in| look(&latest, start + hours * HOUR, is_plugged_in);
+        assert_eq!(after(0, true), AWAKE);
+        assert_eq!(after(1, false), WAITS);
+        assert_eq!(after(2, true), AWAKE);
+        assert_eq!(after(4, false), None, "there is nothing left to wait for");
+
+        // Being unlocked ends it, too, also while it waits.
+        with_thread(&latest, wish(start, is_locked));
+        assert_eq!(look(&latest, start, false), WAITS);
+        IS_LOCKED.store(false, Relaxed);
+        assert_eq!(look(&latest, start, false), None);
+    }
+
+    #[test]
+    fn the_next_lock_takes_over_the_thread_and_its_time_starts_again() {
+        static IS_FIRST_LOCKED: AtomicBool = AtomicBool::new(true);
+        let (latest, start) = (Mutex::default(), Instant::now());
+        with_thread(&latest, wish(start, || IS_FIRST_LOCKED.load(Relaxed)));
+        IS_FIRST_LOCKED.store(false, Relaxed);
+        let second = wish(start + 3 * HOUR, || true);
+        hand_over(&latest, second, || panic!("a second thread"));
+        assert_eq!(look(&latest, start + 6 * HOUR, true), AWAKE);
+        assert_eq!(look(&latest, start + 7 * HOUR, true), None);
+        // Now there is none, so the lock after that needs a new one.
+        with_thread(&latest, wish(start + 8 * HOUR, || true));
+    }
+
+    /// The thread of a lock can be held up for so long that the next one has asked first.
+    #[test]
+    fn a_wish_that_comes_too_late_changes_nothing() {
+        let (latest, start) = (Mutex::default(), Instant::now());
+        hand_over(&latest, wish(start, || false), || panic!("nobody wants it"));
+        with_thread(&latest, wish(start, || true));
+        let next = wish(start + HOUR, || true);
+        hand_over(&latest, next, || panic!("a second thread"));
+        let late = wish(start, || false);
+        hand_over(&latest, late, || panic!("a second thread"));
+        assert_eq!(look(&latest, start + 4 * HOUR, true), AWAKE);
+    }
+
+    #[test]
+    fn a_thread_that_did_not_start_can_start_at_the_next_lock() {
+        let (latest, start) = (Mutex::default(), Instant::now());
+        let no_thread = || Err(ErrorKind::OutOfMemory.into());
+        hand_over(&latest, wish(start, || true), no_thread);
+        with_thread(&latest, wish(start, || true));
     }
 
     #[test]
