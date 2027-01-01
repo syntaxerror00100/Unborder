@@ -8,6 +8,8 @@ and stays as it is.
 **2026-12-30:** the user has installed 0.5.0 on both computers and says "it works!". Which of these points they have
 tried is not known.
 
+**2027-01-01:** the user decided to release without the rest of this list. It stays here for the next version.
+
 Install the test version (0.5.0) on both computers and connect them again once. On the laptop, turn on
 **Administrator rights** and **Use the lock screen** in the installer. Do it once with the laptop's screen pinned on the
 desktop PC, and once without.
@@ -54,9 +56,9 @@ If the field was not shown, it says why.
 - Checked on 2027-01-01: the oldest version of Rust is 1.95, because egui 0.38 needs that, and not 1.89 as Unborder has
   said since 0.1.0. It was built and tested with 1.101, which the user has installed. Nobody has tried 1.95 itself.
 - The website and the README may only go public together with the release.
-- The branch `steady-picture`: 60 even pictures per second while the graphics card of the laptop is too busy for more.
-  It gets into 1.0.0 only if the user notices the difference with the laptop at 165 Hz. Their first test of it (0.5.1)
-  was at 60 Hz, where it changes nothing. See `specs/2026-12-30-steady-picture.md` there.
+- Decided on 2027-01-01: the branch `steady-picture` is not in 1.0.0. It sends 60 even pictures per second while the
+  graphics card of the laptop is too busy for more, and only matters above 60 Hz. The user has not tried it there yet.
+  It is finished, reviewed and up to date with 1.0.0.
 
 ## 3. Decided along the way
 
