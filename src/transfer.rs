@@ -664,6 +664,20 @@ mod tests {
         assert!(paste.data(b"5").is_err());
     }
 
+    /// Some files can be there already, and the user has to know.
+    #[test]
+    fn what_ends_too_early_still_has_its_files() {
+        let root = temp_dir();
+        let progress = Progress::new(1, String::new(), 10);
+        let mut incoming = Incoming::new(progress, root.clone(), 0);
+        incoming.file("whole.txt", 3, 0).unwrap();
+        incoming.data(b"abc").unwrap();
+        incoming.file("half.txt", 3, 0).unwrap();
+        assert!(incoming.finish().is_err());
+        assert!(incoming.has_files());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn lying_about_sizes_is_refused_and_leaves_nothing_behind() {
         let root = temp_dir();
