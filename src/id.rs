@@ -83,11 +83,12 @@ fn is_invisible(c: char) -> bool {
 pub fn clean_name(name: &str) -> String {
     let name: String = name
         .chars()
-        .filter(|c| !c.is_control() && !is_invisible(*c))
-        .take(40)
-        .collect::<String>()
-        .trim()
-        .to_owned();
+        .filter(|c| c.is_whitespace() || !(c.is_control() || is_invisible(*c)))
+        .collect();
+    // Different kinds and numbers of spaces look the same, too.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(40).collect();
+    let name = name.trim_end().to_owned();
     if name.is_empty() {
         "Unnamed device".into()
     } else {
@@ -112,6 +113,7 @@ mod tests {
         assert_eq!(clean_name(" Desk\n\u{7} "), "Desk");
         assert_eq!(clean_name("\n"), "Unnamed device");
         assert_eq!(clean_name("\u{202E}La\u{200B}ptop\u{FEFF}"), "Laptop");
+        assert_eq!(clean_name("My\u{A0}\u{3000} PC\u{2028}"), "My PC");
         assert_eq!(clean_name("Büro – 事務所"), "Büro – 事務所");
         assert_eq!(clean_name(&"x".repeat(100)).len(), 40);
     }

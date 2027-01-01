@@ -45,6 +45,13 @@ pub struct View {
     pub notice: Option<String>,
 }
 
+impl View {
+    /// Whether the user has to compare a code.
+    pub fn asks(&self) -> bool {
+        self.pairing.as_ref().is_some_and(|p| p.code.is_some())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceView {
     pub id: DeviceId,
@@ -121,6 +128,8 @@ pub enum ToWindow {
     View(Box<View>),
     /// Come to the front.
     Focus,
+    /// Be seen, but leave the keyboard where it is. The user has not asked for this.
+    Appear,
     /// Another window is already open.
     Close,
 }
@@ -143,7 +152,7 @@ pub fn serve(engine: Arc<Engine>, dir: &Path) -> Result<()> {
         token,
     };
     let text = serde_json::to_vec(&endpoint)?;
-    platform::with_normal_rights(|| Ok(fs::write(endpoint_file(dir), text)?))?;
+    platform::with_normal_rights(|| Ok(platform::write_private(&endpoint_file(dir), &text)?))?;
 
     thread::Builder::new()
         .name("window".into())

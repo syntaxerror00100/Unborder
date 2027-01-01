@@ -26,7 +26,8 @@ struct State {
     open: Option<u64>,
     version: u64,
     sent: u64,
-    focus: bool,
+    /// What it has to do besides showing the view: `Focus` or `Appear`.
+    call: Option<ToWindow>,
     notice: Option<String>,
 }
 
@@ -43,22 +44,32 @@ impl Engine {
         self.refresh();
     }
 
+    /// The user wants to see it.
     pub(super) fn show_window(&self) {
-        if !self.focus_window() {
+        if !self.call_window(ToWindow::Focus) {
             platform::launch_window();
         }
     }
 
-    fn focus_window(&self) -> bool {
+    /// Somebody else wants the user to see it. They may be writing something meanwhile.
+    pub(super) fn show_request(&self) {
+        if !self.call_window(ToWindow::Appear) {
+            platform::launch_window();
+        }
+    }
+
+    /// False if there is none.
+    fn call_window(&self, call: ToWindow) -> bool {
         let mut state = self.window.state.lock().unwrap();
-        state.focus = state.open.is_some();
+        let is_open = state.open.is_some();
+        state.call = is_open.then_some(call);
         self.window.changed.notify_all();
-        state.focus
+        is_open
     }
 
     /// Returns a number for the new window, or nothing if one is already open.
     pub fn window_opened(&self) -> Option<u64> {
-        if self.focus_window() {
+        if self.call_window(ToWindow::Focus) {
             return None;
         }
         self.look_around();
@@ -93,14 +104,14 @@ impl Engine {
                 .window
                 .changed
                 .wait_timeout_while(state, wait, |s| {
-                    s.open == Some(window) && !s.focus && s.version == s.sent
+                    s.open == Some(window) && s.call.is_none() && s.version == s.sent
                 })
                 .unwrap();
             if state.open != Some(window) {
                 return None;
             }
-            if std::mem::take(&mut state.focus) {
-                return Some(ToWindow::Focus);
+            if let Some(call) = state.call.take() {
+                return Some(call);
             }
             if state.version != state.sent || (busy && timeout.timed_out()) {
                 state.sent = state.version;

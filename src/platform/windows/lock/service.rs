@@ -2,7 +2,10 @@
 //! background process of whoever is at the screen, and starts a helper for it. What is typed goes
 //! straight to the helper. There is another pipe with a helper of its own for the picture.
 
-use super::{super::wide, PICTURE_PIPE, PIPE, SERVICE, camera, check, helper, interrupt, session};
+use super::{
+    super::{rights::with_access, wide},
+    PICTURE_PIPE, PIPE, SERVICE, camera, check, helper, interrupt, session,
+};
 use crate::lock::Session;
 use anyhow::Result;
 use std::{
@@ -30,15 +33,12 @@ use windows_sys::{
         Foundation::{
             ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_EXCEPTION_IN_SERVICE,
             ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-            LocalFree, NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
+            NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
         },
         Security::{
-            Authorization::{
-                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-            },
-            DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityIdentification, SetTokenInformation,
-            TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-            TOKEN_QUERY, TokenPrimary, TokenSessionId,
+            DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+            TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+            TokenPrimary, TokenSessionId,
         },
         Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
         System::{
@@ -313,26 +313,12 @@ pub(super) fn wait_for_client(pipe: &File) -> io::Result<Option<u32>> {
 
 /// This end waits when it reads. The first one only works if nobody else has a pipe with this name.
 pub(super) fn instance(name: &str, access: &str, is_first: bool) -> io::Result<File> {
-    let (access, mut descriptor) = (wide(access), null_mut());
-    check(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            access.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    })?;
-    let security = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
     let first = if is_first {
         FILE_FLAG_FIRST_PIPE_INSTANCE
     } else {
         0
     };
-    unsafe {
+    with_access(access, |security| unsafe {
         let pipe = CreateNamedPipeW(
             wide(name).as_ptr(),
             PIPE_ACCESS_DUPLEX | first,
@@ -341,15 +327,13 @@ pub(super) fn instance(name: &str, access: &str, is_first: bool) -> io::Result<F
             ROOM,
             ROOM,
             0,
-            &security,
+            security,
         );
-        let error = io::Error::last_os_error();
-        LocalFree(descriptor);
         if pipe == INVALID_HANDLE_VALUE {
-            return Err(error);
+            return Err(io::Error::last_os_error());
         }
         Ok(File::from_raw_handle(pipe))
-    }
+    })
 }
 
 pub(super) struct Helper {

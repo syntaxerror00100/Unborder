@@ -16,8 +16,9 @@ use crate::{
 };
 use anyhow::Result;
 use egui::{
-    self, Align, CentralPanel, Context, Frame, Key, Layout, Margin, Panel, Rect, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, Ui, ViewportBuilder, ViewportCommand, vec2,
+    self, Align, CentralPanel, Context, Event, Frame, Key, Layout, Margin, Panel, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, UserAttentionType, ViewportBuilder, ViewportCommand,
+    WindowLevel, vec2,
 };
 use std::{
     io::BufReader,
@@ -31,7 +32,8 @@ use std::{
 const ROW: f32 = 42.0;
 const TRANSFER: f32 = 46.0;
 const MAX_ROWS: usize = 3;
-/// A code has to be there for this long, in seconds, before anybody can say that it matches.
+/// A code has to be there for this long, in seconds, before anybody can say that it matches. With the
+/// keyboard, also since the last key.
 const READ_FOR: f64 = 1.0;
 
 /// Shows the window until it is closed.
@@ -39,12 +41,14 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
     let view = loop {
         match ipc::read_line(&mut updates)? {
             ToWindow::View(view) => break *view,
-            ToWindow::Focus => {}
+            ToWindow::Focus | ToWindow::Appear => {}
             ToWindow::Close => return Ok(()), // Another window just came to the front.
         }
     };
     let ctx = Context::default();
     theme::install(&ctx);
+    // If this opens because somebody asks to connect, the user is busy with something else.
+    let is_wanted = !view.asks();
     let mut window = Window {
         name: view.name.clone(),
         view: Arc::new(Mutex::new(view)),
@@ -53,6 +57,7 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
         address: None,
         dropped: None,
         newer: Default::default(),
+        is_on_top: false,
     };
     if window.view.lock().unwrap().settings.look_for_updates {
         window.look_for_updates(&ctx);
@@ -67,6 +72,10 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
                     context.send_viewport_cmd(ViewportCommand::Minimized(false));
                     context.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                // `window` also brings it back if it is minimised.
+                ToWindow::Appear => context.send_viewport_cmd(
+                    ViewportCommand::RequestUserAttention(UserAttentionType::Critical),
+                ),
                 ToWindow::Close => break,
             }
             context.request_repaint();
@@ -78,7 +87,8 @@ pub fn run(mut updates: BufReader<TcpStream>, commands: TcpStream) -> Result<()>
     let builder = ViewportBuilder::default()
         .with_title(concat!("Unborder ", env!("CARGO_PKG_VERSION")))
         .with_inner_size([820.0, 600.0])
-        .with_min_inner_size([560.0, 460.0]);
+        .with_min_inner_size([560.0, 460.0])
+        .with_active(is_wanted);
     let mut background = window.commands.lock().unwrap().try_clone()?;
     window::run(ctx, builder, |ui| window.show(ui))?;
     // This fails if the window closed because the background process has ended.
@@ -98,6 +108,8 @@ struct Window {
     dropped: Option<Vec<PathBuf>>,
     /// A version that is newer than this one, once it is known.
     newer: Arc<Mutex<Option<Version>>>,
+    /// Of all other windows, because there is a question that the user has to see.
+    is_on_top: bool,
 }
 
 impl Window {
@@ -123,6 +135,15 @@ impl Window {
             });
         }
         self.files(&ctx, &view);
+        // It does not get the keyboard: what the user is writing elsewhere could answer.
+        if self.is_on_top != view.asks() {
+            self.is_on_top = view.asks();
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.is_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            }));
+        }
         if let Some(pairing) = &view.pairing {
             self.pairing(&ctx, pairing);
         }
@@ -325,15 +346,27 @@ impl Window {
             return;
         };
         // A request can appear at any moment, also right under a click that was meant for something
-        // else.
-        let now = ctx.input(|input| input.time);
+        // else, and while the user is writing. What they write must not press the button.
+        let (now, is_typing) = ctx.input(|input| {
+            let is_key = |e: &Event| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_));
+            (input.time, input.events.iter().any(is_key))
+        });
         let key = egui::Id::unique("code since");
-        let (id, since) = ctx.data(|d| d.get_temp(key)).unwrap_or((0, now));
-        let since = if id == pairing.id { since } else { now };
-        ctx.data_mut(|d| d.insert_temp(key, (pairing.id, since)));
+        let shown = ctx.data(|d| d.get_temp::<(u64, f64, bool)>(key));
+        // Since when there is nothing new, and whether the last key was meant for this.
+        let (since, is_meant) = match shown {
+            Some((id, since, is_meant)) if id == pairing.id => (since, is_meant),
+            _ => (now, false),
+        };
         let left = since + READ_FOR - now;
-        if left > 0.0 {
-            ctx.request_repaint_after_secs(left as f32);
+        let (since, is_meant) = if is_typing {
+            (now, left <= 0.0)
+        } else {
+            (since, is_meant)
+        };
+        ctx.data_mut(|d| d.insert_temp(key, (pairing.id, since, is_meant)));
+        if since + READ_FOR > now {
+            ctx.request_repaint_after_secs((since + READ_FOR - now) as f32);
         }
         dialog(ctx, |ui| {
             let title = if pairing.incoming {
@@ -353,12 +386,20 @@ impl Window {
                 } else if pairing.asking {
                     ui.add(egui::Spinner::new());
                     ui.label("Now answer the question that has opened.");
-                } else if left > 0.0 {
-                    theme::button(ui, "Numbers match");
-                } else if theme::primary_button(ui, "Numbers match").clicked() {
-                    // The background process may have a question, which should not stay behind.
-                    platform::allow_focus_handover();
-                    self.send(Command::ConfirmPairing(pairing.id));
+                } else {
+                    let button = if left > 0.0 {
+                        theme::button(ui, "Numbers match")
+                    } else {
+                        theme::primary_button(ui, "Numbers match")
+                    };
+                    if !is_meant {
+                        button.surrender_focus();
+                    }
+                    if left <= 0.0 && button.clicked() {
+                        // The background process may have a question, which should not stay behind.
+                        platform::allow_focus_handover();
+                        self.send(Command::ConfirmPairing(pairing.id));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::button(ui, "Cancel").clicked() {
@@ -675,4 +716,98 @@ fn show_code(ui: &mut Ui, code: &str) {
         font,
         white,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{RawInput, pos2};
+    use std::{
+        io::Read,
+        net::{Shutdown, TcpListener},
+    };
+
+    /// Shows a request to connect for some seconds while these keys are pressed, and returns what
+    /// the window has answered.
+    fn answer_to(presses: &[(f64, Key)]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let commands = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut background, _) = listener.accept().unwrap();
+        let window = Window {
+            view: Default::default(),
+            commands: Arc::new(Mutex::new(commands)),
+            settings_open: false,
+            address: None,
+            name: String::new(),
+            dropped: None,
+            newer: Default::default(),
+            is_on_top: false,
+        };
+        let pairing = PairingView {
+            id: 7,
+            name: "stranger".into(),
+            code: Some("123456".into()),
+            incoming: true,
+            asking: false,
+            confirmed: false,
+        };
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 600.0));
+        for frame in 0..100 {
+            let time = frame as f64 / 20.0;
+            let mut input = RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            for (at, key) in presses {
+                for (at, pressed) in [(*at, true), (*at + 0.05, false)] {
+                    if (at - time).abs() < 0.01 {
+                        input.events.push(Event::Key {
+                            key: *key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+            }
+            let mut output = ctx.run_ui(input, |ui| window.pairing(ui.ctx(), &pairing));
+            output.textures_delta.clear();
+        }
+        let _ = window.commands.lock().unwrap().shutdown(Shutdown::Write);
+        let mut answer = String::new();
+        background.read_to_string(&mut answer).unwrap();
+        answer.trim().into()
+    }
+
+    /// The window can have the keyboard when somebody asks, and the user be writing something else.
+    #[test]
+    fn nobody_is_let_in_by_what_the_user_was_writing() {
+        use Key::{A, Enter, Space, Tab};
+        for presses in [
+            &[(0.3, A), (0.6, Space), (1.2, A), (1.5, Space), (2.0, Enter)][..],
+            &[(0.5, Tab), (1.5, Space)],
+            &[(0.5, Tab), (1.5, Enter)],
+            &[(0.5, Tab), (0.8, A), (3.0, Space)],
+            &[(1.3, Tab), (1.6, A), (2.0, Space)],
+            &[(1.3, Tab), (1.6, Space)],
+            &[(0.3, A), (1.2, Tab), (3.0, Space)],
+        ] {
+            assert_eq!(answer_to(presses), "", "{presses:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_can_be_answered_with_the_keyboard() {
+        for key in [Key::Space, Key::Enter] {
+            let answer = answer_to(&[(1.2, Key::Tab), (2.4, key)]);
+            assert_eq!(answer, r#"{"ConfirmPairing":7}"#);
+        }
+        // To say no, nobody has to wait.
+        let answer = answer_to(&[(1.2, Key::Tab), (1.4, Key::Tab), (1.6, Key::Space)]);
+        assert_eq!(answer, r#"{"CancelPairing":7}"#);
+    }
 }

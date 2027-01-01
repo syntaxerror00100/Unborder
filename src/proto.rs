@@ -21,10 +21,15 @@ pub struct Hello {
     pub purpose: Purpose,
 }
 
-/// Comes right after `Hello` in the same message, if only an announcement says where the other device
-/// is. That one knows whether it is there. Versions before 1.0.1 do not send it, and do not see it.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct AnnouncedAt(pub IpAddr);
+/// Comes right after `Hello` in the same message: where the sender has looked for the other device.
+/// That one knows whether it is there, or somebody in between who passes everything on. Versions
+/// before 1.0.1 do not send it, and do not see it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dialled {
+    pub at: IpAddr,
+    /// It has to be there itself. Otherwise, a router may be in between that the user knows about.
+    pub directly: bool,
+}
 
 /// Input, bulk data and pictures of screens use separate connections, so that neither a large
 /// file nor a busy screen delays the pointer.

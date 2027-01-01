@@ -15,10 +15,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{
-        LibraryLoader::GetModuleHandleW,
-        RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
-        Shutdown::LockWorkStation,
-        Threading::CREATE_NO_WINDOW,
+        LibraryLoader::GetModuleHandleW, Shutdown::LockWorkStation, Threading::CREATE_NO_WINDOW,
     },
     UI::{
         Shell::{
@@ -82,7 +79,7 @@ pub fn run(handler: Arc<dyn Handler>) {
             MSGFLT_ALLOW,
             null_mut(),
         );
-        WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        super::sessions::tell_about_locking(window);
         // Only now, so that the message about unlocking cannot be missed.
         follow_lock();
         notify_icon(NIM_ADD, |_| {});
@@ -203,6 +200,21 @@ fn show_menu(hwnd: HWND) {
 pub fn window_icon() -> Option<winit::window::Icon> {
     use winit::platform::windows::IconExtWindows;
     winit::window::Icon::from_resource(ICON, None).ok()
+}
+
+/// Brings the window back if it is minimised. The user goes on with what they are doing elsewhere.
+pub fn show_without_focus(window: &winit::window::Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        let window = handle.hwnd.get() as HWND;
+        unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
 }
 
 /// Starts this program again to show its window.

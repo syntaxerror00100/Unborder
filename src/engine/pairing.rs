@@ -232,7 +232,7 @@ impl Engine {
                     let is_wanted = e.pairing.lock().unwrap().get(id).is_some();
                     ensure!(is_wanted, "cancelled"); // Do not bother anybody over there.
                     let code = ask_for_code(&mut link)?;
-                    e.pair(id, link, code, &clean_name(&name), address, false)
+                    e.pair(id, link, code, &clean_name(&name), Some(address), false)
                 }
                 Reply::WrongVersion => bail!("It uses a different version of Unborder."),
                 _ => bail!(BUSY),
@@ -246,7 +246,7 @@ impl Engine {
         mut link: Link,
         welcome: Reply,
         name: String,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         greeting: Greeting,
     ) -> Result<()> {
         let is_open = self.config().settings.discoverable && self.pairing.lock().unwrap().is_open();
@@ -294,7 +294,7 @@ impl Engine {
         mut link: Link,
         code: String,
         name: &str,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         incoming: bool,
     ) -> Result<bool> {
         let name = &self.config().name_for(link.peer, name);
@@ -307,7 +307,7 @@ impl Engine {
             pairing.answers = Some(answers.clone());
         }
         self.refresh();
-        self.show_window();
+        self.show_request();
 
         link.rx.set_deadline(Instant::now() + TIMEOUT + EXCHANGE);
         let (peer, mut tx, mut rx) = (link.peer, link.tx, link.rx);
@@ -361,7 +361,7 @@ impl Engine {
         &self,
         id: DeviceId,
         name: &str,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         decides: bool,
     ) -> Result<()> {
         let layout = {
@@ -371,7 +371,7 @@ impl Engine {
                 id,
                 Paired {
                     name: name.into(),
-                    address: Some(address),
+                    address,
                     show: None,
                     show_offered: false,
                 },

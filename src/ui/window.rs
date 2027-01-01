@@ -159,6 +159,11 @@ impl<F: FnMut(&mut Ui)> Host<F> {
             if viewport.commands.contains(&ViewportCommand::Close) {
                 event_loop.exit();
             }
+            let attention =
+                |c: &ViewportCommand| matches!(c, ViewportCommand::RequestUserAttention(_));
+            if viewport.commands.iter().any(attention) {
+                crate::platform::show_without_focus(&shown.window);
+            }
             egui_winit::process_viewport_commands(
                 &self.ctx,
                 &mut shown.info,

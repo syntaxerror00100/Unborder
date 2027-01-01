@@ -382,7 +382,7 @@ mod tests {
         let known: Vec<_> = config.paired.keys().copied().collect();
         assert_eq!(known, [laptop]);
         assert!(!config.layout.cells.contains_key(&intruder));
-        assert_eq!(config.unapproved, ["Notyours"]);
+        assert_eq!(config.unapproved, ["Not yours"]);
         // And it does not come back when the program runs without special rights.
         let (config, _) = Config::load(&dir, None).unwrap();
         assert_eq!(config.paired.len(), 1);

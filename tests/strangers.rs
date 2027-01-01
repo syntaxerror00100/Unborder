@@ -19,7 +19,7 @@ use unborder::{
     log::now_ms,
     platform::{self, Handler},
     proto::{
-        AnnouncedAt, Bulk, ClipKind, ClipOffer, Hello, Input, Msg, PairMsg, Purpose, Reply, VERSION,
+        Bulk, ClipKind, ClipOffer, Dialled, Hello, Input, Msg, PairMsg, Purpose, Reply, VERSION,
     },
     router::Event,
     secure::{Identity, Link, commitment, new_nonce},
@@ -470,7 +470,19 @@ fn nobody_takes_the_place_of_another_device_unnoticed() {
     arrange([(me, (0, 0)), (below.id, (1, 0)), (right.id, (2, 0))]);
     assert_eq!(push_over_the_right_edge(&device), Some(below.id));
     let notice = device.until("a warning", |v| v.notice);
-    assert!(notice.contains("“right (2)” is on the right"), "{notice}");
+    let now = "On the right: “right (2)”, “right”.";
+    assert!(notice.starts_with(now), "{notice}");
+
+    // Changing it back before the user has read this is no way out.
+    thread::sleep(Duration::from_millis(5));
+    arrange([(me, (0, 0)), (below.id, (0, -1)), (right.id, (1, 0))]);
+    thread::sleep(Duration::from_millis(5));
+    arrange([(me, (0, 0)), (below.id, (0, 1)), (right.id, (1, 0))]);
+    let now =
+        "On the right: “right”. Below: “right (2)”. Before that: On the right: “right”. Above: ";
+    device.until("another warning", |v| {
+        v.notice?.starts_with(now).then_some(())
+    });
 }
 
 /// Somebody may have removed the other device there, but not here.
@@ -508,32 +520,47 @@ fn there_is_only_one_connection_for_files() {
     assert!(received(&device).is_empty());
 }
 
-/// A stranger can announce a device with an address of their own, and pass everything on to the
-/// real one. They cannot read it, but would be in between.
+/// A stranger can announce a device with an address of their own, or take over the one that it had,
+/// and pass everything on to the real one. They cannot read it, but would be in between.
 #[test]
-fn nobody_can_be_in_between_by_announcing_a_device() {
+fn nobody_can_be_in_between_unnoticed() {
     let me = Identity::generate();
     let device = Device::start_paired_with("alpha", me.id);
-    let dial = |announced: Ipv4Addr| {
+    let dial = |dialled: Option<(Ipv4Addr, bool)>, port| {
         let stream = TcpStream::connect(("127.0.0.1", device.engine.port())).unwrap();
         let mut link = Link::connect(stream, &me, soon()).unwrap();
         let hello = Hello {
             version: VERSION,
             name: "other".into(),
-            port: 1234,
+            port,
             purpose: Purpose::Control { session: 5 },
         };
-        link.tx
-            .send(&(hello, AnnouncedAt(announced.into())))
-            .unwrap();
+        match dialled {
+            Some((at, directly)) => {
+                let at = at.into();
+                link.tx.send(&(hello, Dialled { at, directly })).unwrap();
+            }
+            None => link.tx.send(&hello).unwrap(),
+        }
         (link.rx.recv::<Reply>().unwrap(), link)
     };
     let config = || fs::read_to_string(device.dir.join("config.json")).unwrap();
-    assert_eq!(dial(Ipv4Addr::new(127, 0, 0, 2)).0, Reply::Refused);
+    let elsewhere = Ipv4Addr::new(127, 0, 0, 2);
+    assert_eq!(dial(Some((elsewhere, true)), 1111).0, Reply::Refused);
     assert!(!device.other().online);
-    assert!(!config().contains("1234"), "where it came from is not kept");
 
-    let (reply, _link) = dial(Ipv4Addr::LOCALHOST);
+    // With a router in between, or from an older version. But that may be somebody else.
+    for (dialled, port) in [(Some((elsewhere, false)), 2222), (None, 3333)] {
+        let (reply, _link) = dial(dialled, port);
+        assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
+    }
+    let (reply, _link) = dial(Some((Ipv4Addr::LOCALHOST, true)), 4444);
     assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
-    assert!(config().contains("127.0.0.1:1234"));
+    let config = config();
+    assert!(config.contains("127.0.0.1:4444"));
+    assert!(
+        !["1111", "2222", "3333"]
+            .iter()
+            .any(|port| config.contains(&format!(":{port}\"")))
+    );
 }

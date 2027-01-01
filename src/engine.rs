@@ -13,12 +13,13 @@ use crate::{
     geometry::{Desktop, Side},
     guard::Guard,
     id::{DeviceId, clean_name, random_u64},
+    layout::Cell,
     log,
     log::now_ms,
     outbox::{Next, Outbox},
     pins, platform,
     proto::{
-        AnnouncedAt, Bulk, Button, ClipKind, ClipOffer, Hello, Input, Key, Msg, Purpose, Reply,
+        Bulk, Button, ClipKind, ClipOffer, Dialled, Hello, Input, Key, Msg, Purpose, Reply,
         VERSION, Video,
     },
     router::{Event, Outcome, Pointer, Router},
@@ -28,7 +29,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -154,12 +155,25 @@ struct Redial {
     next: Option<Instant>,
 }
 
+/// The other device does not want to be reached this way.
+#[derive(Debug)]
+struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("refused")
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Whether the user is being told that another device has changed the arrangement.
 #[derive(Default)]
 struct Telling {
     is_on: bool,
-    /// Who has done it since.
-    next: Option<DeviceId>,
+    /// Who has done it since, and how the arrangement was after each change. It may have been
+    /// changed back.
+    next: Option<(DeviceId, BTreeSet<String>)>,
 }
 
 /// A device that announces itself. Anybody can announce any device, so each address could be that of
@@ -510,29 +524,34 @@ impl Engine {
         // Anybody can announce any device. Where it was last time comes first, because there it has
         // proven who it is.
         let announced = announced.into_iter().filter(|a| Some(*a) != saved);
-        let announced = announced.map(|address| (address, true));
-        let addresses = saved.map(|address| (address, false)).into_iter();
+        let directly = saved.into_iter().chain(announced);
+        let directly = directly.map(|address| (address, true));
+        // The user may have typed in the address of a router that passes this on. But if the device
+        // can be reached without anybody in between, that is better.
+        let otherwise = saved.map(|address| (address, false));
 
         let mut last = anyhow!("no known address");
-        for (address, is_announced) in addresses.chain(announced) {
-            match self.dial_at(id, address, is_announced) {
+        let mut is_refused = false;
+        for (address, directly) in directly.chain(otherwise) {
+            if !directly && !is_refused {
+                break;
+            }
+            match self.dial_at(id, address, directly) {
                 Ok(()) => return Ok(()),
                 Err(_) if self.is_connected(id) => return Ok(()), // The other one was faster.
-                Err(e) => last = e,
+                Err(e) => {
+                    is_refused |= Some(address) == saved && e.is::<Refused>();
+                    last = e;
+                }
             }
         }
         Err(last)
     }
 
-    fn dial_at(
-        self: &Arc<Self>,
-        id: DeviceId,
-        address: SocketAddr,
-        is_announced: bool,
-    ) -> Result<()> {
+    fn dial_at(self: &Arc<Self>, id: DeviceId, address: SocketAddr, directly: bool) -> Result<()> {
         let session = random_u64();
         let purpose = Purpose::Control { session };
-        let (control, reply) = self.open(address, is_announced, Some(id), purpose)?;
+        let (control, reply) = self.open(address, directly, Some(id), purpose)?;
         match reply {
             Reply::Welcome { name } => self.remember(id, &name, Some(address)),
             Reply::NotPaired => {
@@ -549,7 +568,7 @@ impl Engine {
                 ));
                 bail!("different version");
             }
-            Reply::Refused => bail!("refused"),
+            Reply::Refused => return Err(Refused.into()),
         }
         self.add_peer(control, session, None)?;
 
@@ -574,11 +593,11 @@ impl Engine {
     }
 
     /// Connects and introduces this device.
-    /// `is_announced` if only an announcement says that it is there.
+    /// `directly` if nobody may be in between. See `Dialled`.
     fn open(
         &self,
         address: SocketAddr,
-        is_announced: bool,
+        directly: bool,
         expected: Option<DeviceId>,
         purpose: Purpose,
     ) -> Result<(Link, Reply)> {
@@ -598,11 +617,8 @@ impl Engine {
             port: self.port,
             purpose,
         };
-        if is_announced {
-            link.tx.send(&(hello, AnnouncedAt(address.ip())))?;
-        } else {
-            link.tx.send(&hello)?;
-        }
+        let at = address.ip();
+        link.tx.send(&(hello, Dialled { at, directly }))?;
         let reply = link.rx.recv()?;
         Ok((link, reply))
     }
@@ -648,20 +664,22 @@ impl Engine {
     fn greet(self: &Arc<Self>, stream: TcpStream, greeting: Greeting) -> Result<()> {
         let ip = stream.peer_addr()?.ip();
         let mut link = Link::accept(stream, &self.identity, Instant::now() + GREET_FOR)?;
-        let (hello, announced) = link.rx.recv_with::<Hello, AnnouncedAt>()?;
+        let (hello, dialled) = link.rx.recv_with::<Hello, Dialled>()?;
         if hello.version != VERSION {
             return link.tx.send(&Reply::WrongVersion);
         }
-        let here = link.stream().local_addr()?.ip();
-        if announced.is_some_and(|AnnouncedAt(ip)| ip.to_canonical() != here.to_canonical()) {
-            // Somebody else has announced this device, and passes everything on to it. They cannot
-            // read it, but could cut it off at any time, and both would look there again.
+        // Anybody can announce this device, or take over the address that it had before, and pass
+        // everything on to it. They cannot read it, but could cut it off at any time.
+        let here = link.stream().local_addr()?.ip().to_canonical();
+        let is_direct = dialled.is_some_and(|d| d.at.to_canonical() == here);
+        if !is_direct && dialled.is_some_and(|d| d.directly) {
             link.tx.send(&Reply::Refused)?;
             bail!("somebody is in between");
         }
         let id = link.peer;
         let name = clean_name(&hello.name);
-        let address = SocketAddr::new(ip, hello.port);
+        // Otherwise, this is where the one in between is.
+        let address = is_direct.then(|| SocketAddr::new(ip, hello.port));
         let welcome = Reply::Welcome {
             name: self.config().name.clone(),
         };
@@ -670,7 +688,7 @@ impl Engine {
             Purpose::Pair => self.accept_pairing(link, welcome, name, address, greeting),
             _ if !paired => link.tx.send(&Reply::NotPaired),
             Purpose::Control { session } => {
-                self.remember(id, &name, Some(address));
+                self.remember(id, &name, address);
                 self.add_peer(link, session, Some(welcome))
             }
             Purpose::Bulk { session } => self.add_bulk(link, session, Some(welcome)),
@@ -941,8 +959,13 @@ impl Engine {
     /// could type a password there. So they are told, whoever has changed it.
     fn tell_arrangement(self: &Arc<Self>, by: DeviceId) {
         {
+            let now = self.places();
             let mut telling = self.telling.lock().unwrap();
-            telling.next = Some(by);
+            let (who, seen) = telling.next.get_or_insert((by, BTreeSet::new()));
+            *who = by;
+            if seen.len() < 8 {
+                seen.insert(now);
+            }
             if std::mem::replace(&mut telling.is_on, true) {
                 return; // The user needs the time to read what they have just been told.
             }
@@ -954,39 +977,55 @@ impl Engine {
                     telling.is_on = telling.next.is_some();
                     telling.next.take()
                 };
-                let Some(by) = next else { return };
-                e.show_arrangement(by);
+                let Some((by, seen)) = next else { return };
+                e.show_arrangement(by, seen);
                 thread::sleep(TELL_EVERY);
             }
         });
     }
 
-    fn show_arrangement(&self, by: DeviceId) {
-        let text = {
-            let (config, me) = (self.config(), self.identity.id);
-            let name = |id: DeviceId| config.paired.get(&id).map(|paired| paired.name.as_str());
-            let sides = [
-                (Side::Left, "on the left"),
-                (Side::Right, "on the right"),
-                (Side::Up, "above"),
-                (Side::Down, "below"),
-            ];
-            let next = sides.iter().filter_map(|(side, place)| {
-                let next = name(config.layout.neighbor(me, *side, |_| true)?)?;
-                Some(format!("“{next}” is {place}"))
-            });
-            let next: Vec<_> = next.collect();
-            let next = if next.is_empty() {
-                "nothing is next to this one".into()
-            } else {
-                next.join(", ")
-            };
-            let by = name(by).unwrap_or("A computer");
-            format!(
-                "“{by}” has rearranged your computers. Now {next}. If that was not you, remove “{by}”."
-            )
+    /// What is on which side of this device, the nearest one first. The others count, too: the
+    /// pointer gets there if that one is off.
+    fn places(&self) -> String {
+        let config = self.config();
+        let places = config.layout.seen_from(self.identity.id);
+        let distance = |side, (x, y): Cell| match side {
+            Side::Left if y == 0 => -x,
+            Side::Right if y == 0 => x,
+            Side::Up if x == 0 => -y,
+            Side::Down if x == 0 => y,
+            _ => 0,
         };
-        let title = "The pointer leads somewhere else now";
+        let sides = [
+            (Side::Left, "On the left"),
+            (Side::Right, "On the right"),
+            (Side::Up, "Above"),
+            (Side::Down, "Below"),
+        ];
+        let sides = sides.into_iter().filter_map(|(side, label)| {
+            let there = places.iter().map(|(id, cell)| (distance(side, *cell), id));
+            let mut there: Vec<_> = there.filter(|(distance, _)| *distance > 0).collect();
+            there.sort();
+            let names = there.iter().filter_map(|(_, id)| config.paired.get(id));
+            let names: Vec<_> = names.map(|paired| format!("“{}”", paired.name)).collect();
+            (!names.is_empty()).then(|| format!("{label}: {}.", names.join(", ")))
+        });
+        let sides: Vec<_> = sides.collect();
+        if sides.is_empty() {
+            return "No computer is next to this one.".into();
+        }
+        sides.join(" ")
+    }
+
+    fn show_arrangement(&self, by: DeviceId, mut seen: BTreeSet<String>) {
+        let (by, now) = (self.name_of(by), self.places());
+        seen.remove(&now);
+        let meanwhile = seen.iter().map(|places| format!(" Before that: {places}"));
+        let text = format!(
+            "{now}{} “{by}” has changed this. If that was not you, remove “{by}”.",
+            meanwhile.collect::<String>(),
+        );
+        let title = "Your computers were rearranged";
         platform::notify(title, &text, |h| h.open_window());
         self.notice(text);
     }
@@ -1198,6 +1237,7 @@ fn now_us() -> u64 {
 mod tests {
     use super::*;
     use crate::id::encode_hex;
+    use std::net::Ipv4Addr;
 
     /// Anybody on the network can claim to be a paired device that is somewhere else.
     #[test]
@@ -1250,14 +1290,18 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Paired with a device that is part of the test, and of which it knows no address.
+    /// Paired with a device that is part of the test.
     fn paired_with(friend: DeviceId) -> (Arc<Engine>, PathBuf) {
+        paired_with_one_at(friend, None)
+    }
+
+    fn paired_with_one_at(friend: DeviceId, address: Option<SocketAddr>) -> (Arc<Engine>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("unborder-test-{:x}", random_u64()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = platform::protect(&Identity::generate().to_bytes()).unwrap();
         let config = serde_json::json!({
             "name": "alpha", "listen_on": "127.0.0.1", "port": 0, "key": encode_hex(&key),
-            "paired": { friend.to_string(): { "name": "beta", "address": null } },
+            "paired": { friend.to_string(): { "name": "beta", "address": address } },
         });
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         let engine = Engine::start(&dir, platform::input::desktop(), None).unwrap();
@@ -1305,6 +1349,34 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The user can have typed in the address of a router that passes everything on.
+    #[test]
+    fn somebody_in_between_is_only_fine_if_there_is_no_other_way() {
+        let friend = Identity::generate();
+        let there = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, dir) = paired_with_one_at(friend.id, Some(there.local_addr().unwrap()));
+        let dialled = |reply: Reply| {
+            let stream = accept_within(&there, Duration::from_secs(8)).expect("a connection");
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut link = Link::accept(stream, &friend, until).unwrap();
+            let (_, dialled) = link.rx.recv_with::<Hello, Dialled>().unwrap();
+            link.tx.send(&reply).unwrap();
+            dialled.unwrap()
+        };
+        let at = Ipv4Addr::LOCALHOST.into();
+        let first = dialled(Reply::Refused);
+        assert_eq!(first, Dialled { at, directly: true });
+        let second = dialled(Reply::Refused);
+        assert_eq!(
+            second,
+            Dialled {
+                at,
+                directly: false
+            }
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Somebody can hold up a connection until the two have found each other, and would be in between
     /// if it was still used then.
     #[test]
@@ -1324,7 +1396,8 @@ mod tests {
             port: 1,
             purpose: Purpose::Control { session: 1 },
         };
-        direct.tx.send(&hello).unwrap();
+        let (at, directly) = (Ipv4Addr::LOCALHOST.into(), true);
+        direct.tx.send(&(hello, Dialled { at, directly })).unwrap();
         let reply: Reply = direct.rx.recv().unwrap();
         assert!(matches!(reply, Reply::Welcome { .. }), "{reply:?}");
 

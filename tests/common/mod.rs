@@ -16,7 +16,7 @@ use unborder::{
     id::{DeviceId, encode_hex, random_u64},
     ipc::{Command, DeviceView, View},
     platform,
-    proto::{Bulk, Hello, Msg, Purpose, Reply, VERSION},
+    proto::{Bulk, Dialled, Hello, Msg, Purpose, Reply, VERSION},
     secure::{Identity, Link},
 };
 
@@ -153,6 +153,10 @@ pub fn introduce(device: &Device, me: &Identity, purpose: Purpose) -> (Link, Rep
 
 /// The same on a connection that may not lead anywhere.
 pub fn introduce_on(stream: TcpStream, me: &Identity, purpose: Purpose) -> Result<(Link, Reply)> {
+    let dialled = Dialled {
+        at: stream.peer_addr()?.ip(),
+        directly: true,
+    };
     let mut link = Link::connect(stream, me, Instant::now() + Duration::from_secs(5))?;
     let hello = Hello {
         version: VERSION,
@@ -160,7 +164,7 @@ pub fn introduce_on(stream: TcpStream, me: &Identity, purpose: Purpose) -> Resul
         port: 1,
         purpose,
     };
-    link.tx.send(&hello)?;
+    link.tx.send(&(hello, dialled))?;
     let reply = link.rx.recv::<Reply>()?;
     Ok((link, reply))
 }
